@@ -4,14 +4,18 @@ package auth
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -19,7 +23,13 @@ const (
 	bcryptCost        = 10
 	MinPasswordLength = 8
 	APIKeyPrefix      = "xphk_"
+	LegacyAPIKeyPfx   = "xph_"
 )
+
+// IsAPIKeyToken 判断给定令牌是否为 v2 (xphk_) 或历史 v1 (xph_) API Key。
+func IsAPIKeyToken(token string) bool {
+	return strings.HasPrefix(token, APIKeyPrefix) || strings.HasPrefix(token, LegacyAPIKeyPfx)
+}
 
 var (
 	ErrWeakPassword = errors.New("auth: 密码长度至少需要 8 个字符")
@@ -52,12 +62,60 @@ func HashSharePassword(plain string) (string, error) {
 	return string(hash), nil
 }
 
-// VerifyPassword 校验明文密码是否匹配哈希。
+// VerifyPassword 校验明文密码是否匹配哈希（同时兼容 v2 bcrypt 与 v1 argon2id 历史账号哈希）。
 func VerifyPassword(hash, plain string) bool {
 	if hash == "" || plain == "" {
 		return false
 	}
+	if strings.HasPrefix(hash, "$argon2id$") {
+		return verifyArgon2id(hash, plain)
+	}
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
+}
+
+func verifyArgon2id(encoded, plain string) bool {
+	parts := strings.Split(strings.TrimSpace(encoded), "$")
+	if len(parts) != 6 || parts[1] != "argon2id" || parts[2] != fmt.Sprintf("v=%d", argon2.Version) {
+		return false
+	}
+	var memory, iter uint32
+	var threads uint8
+	for _, kv := range strings.Split(parts[3], ",") {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			return false
+		}
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil {
+			return false
+		}
+		switch k {
+		case "m":
+			memory = uint32(n)
+		case "t":
+			iter = uint32(n)
+		case "p":
+			if n > 32 {
+				return false
+			}
+			threads = uint8(n)
+		default:
+			return false
+		}
+	}
+	if memory == 0 || memory > 512*1024 || iter == 0 || iter > 32 || threads == 0 {
+		return false
+	}
+	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
+	if err != nil || len(salt) == 0 || len(salt) > 64 {
+		return false
+	}
+	want, err := base64.RawStdEncoding.DecodeString(parts[5])
+	if err != nil || len(want) == 0 || len(want) > 64 {
+		return false
+	}
+	got := argon2.IDKey([]byte(plain), salt, iter, memory, threads, uint32(len(want)))
+	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
 // GenerateOpaqueToken 生成随机令牌及对应的 SHA-256 哈希。

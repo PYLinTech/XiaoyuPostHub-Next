@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -32,10 +33,11 @@ func envOr(key, fallback string) string {
 
 func loadOrCreateMasterKey(path string) ([]byte, error) {
 	if raw, err := os.ReadFile(path); err == nil {
-		if len(raw) == 32 {
-			return raw, nil
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) >= 16 {
+			return trimmed, nil
 		}
-		return nil, errors.New("master.key 长度必须为 32 字节")
+		return nil, errors.New("master.key 长度不能少于 16 字节")
 	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {

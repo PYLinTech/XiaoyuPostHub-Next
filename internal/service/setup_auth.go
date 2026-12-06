@@ -265,7 +265,7 @@ func (s *Service) Authenticate(ctx context.Context, token, ip, ua string) (Princ
 		return p, nil
 	}
 
-	if strings.HasPrefix(token, auth.APIKeyPrefix) {
+	if auth.IsAPIKeyToken(token) {
 		rt := s.Settings.Runtime(ctx)
 		if !rt.Site.APIEnabled {
 			return Principal{}, fmt.Errorf("%w: 站点未启用 API Key", ErrForbidden)

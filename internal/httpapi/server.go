@@ -163,7 +163,7 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 		origin := r.Header.Get("Origin")
 		if origin != "" {
 			rt := s.svc.Settings.Runtime(r.Context())
-			isSDK := strings.HasPrefix(r.URL.Path, "/api/sdk/") || strings.HasPrefix(extractToken(r), auth.APIKeyPrefix)
+			isSDK := strings.HasPrefix(r.URL.Path, "/api/sdk/") || auth.IsAPIKeyToken(extractToken(r))
 			allowed := false
 			var origins []string
 			if isSDK && rt.CORS.SDKEnabled {

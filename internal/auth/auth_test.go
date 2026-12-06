@@ -1,8 +1,12 @@
 package auth
 
 import (
+	"encoding/base64"
+	"fmt"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/argon2"
 )
 
 func TestPasswordTokensScopesAndThrottle(t *testing.T) {
@@ -46,5 +50,21 @@ func TestPasswordTokensScopesAndThrottle(t *testing.T) {
 	th.Reset("ip:1.2.3.4")
 	if rem := th.Check("ip:1.2.3.4", now); rem != 0 {
 		t.Fatalf("expected 0 after reset, got %v", rem)
+	}
+}
+
+func TestV1Argon2idAndAPIKeyCompat(t *testing.T) {
+	salt := []byte("0123456789abcdef")
+	dk := argon2.IDKey([]byte("legacy-pass-123"), salt, 3, 64*1024, 4, 32)
+	v1Hash := fmt.Sprintf("$argon2id$v=%d$m=65536,t=3,p=4$%s$%s",
+		argon2.Version,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(dk),
+	)
+	if !VerifyPassword(v1Hash, "legacy-pass-123") || VerifyPassword(v1Hash, "wrong-pass") {
+		t.Fatalf("v1 argon2id password verify failed")
+	}
+	if !IsAPIKeyToken("xphk_abc") || !IsAPIKeyToken("xph_legacy123") || IsAPIKeyToken("sess_tok") {
+		t.Fatalf("IsAPIKeyToken failed")
 	}
 }
