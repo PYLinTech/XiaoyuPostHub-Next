@@ -1,0 +1,201 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/perm"
+	_ "modernc.org/sqlite"
+)
+
+//go:embed schema.sql
+var schemaSQL string
+
+const (
+	busyTimeoutMS = 5000
+	maxReadConns  = 8
+)
+
+// DB 封装单写多读 SQLite 连接池（WAL + STRICT + 外键强约束）。
+type DB struct {
+	read  *sql.DB
+	write *sql.DB
+	path  string
+}
+
+// Open 打开或初始化数据库并应用 v2 Schema。
+func Open(path string) (*DB, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("数据库路径不能为空")
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." && !strings.HasPrefix(path, ":") {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("创建数据库目录失败: %w", err)
+		}
+	}
+
+	dsn := "file:" + path +
+		"?_pragma=journal_mode(WAL)" +
+		"&_pragma=busy_timeout(" + strconv.Itoa(busyTimeoutMS) + ")" +
+		"&_pragma=foreign_keys(1)" +
+		"&_pragma=synchronous(NORMAL)" +
+		"&_pragma=temp_store(MEMORY)" +
+		"&_pragma=cache_size(-65536)" +
+		"&_pragma=mmap_size(268435456)" +
+		"&_pragma=wal_autocheckpoint(1000)" +
+		"&_pragma=auto_vacuum(2)"
+
+	write, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("打开写连接池失败: %w", err)
+	}
+	write.SetMaxOpenConns(1)
+	write.SetMaxIdleConns(1)
+	write.SetConnMaxLifetime(0)
+
+	read, err := sql.Open("sqlite", dsn+"&_pragma=query_only(1)")
+	if err != nil {
+		_ = write.Close()
+		return nil, fmt.Errorf("打开读连接池失败: %w", err)
+	}
+	read.SetMaxOpenConns(maxReadConns)
+	read.SetMaxIdleConns(maxReadConns)
+	read.SetConnMaxLifetime(0)
+
+	db := &DB{read: read, write: write, path: path}
+	if err := db.write.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("数据库不可用: %w", err)
+	}
+	if _, err := db.write.Exec(schemaSQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("初始化数据库结构失败: %w", err)
+	}
+	return db, nil
+}
+
+// R 返回只读连接池。
+func (d *DB) R() *sql.DB { return d.read }
+
+// W 返回写连接池。
+func (d *DB) W() *sql.DB { return d.write }
+
+// Path 返回数据库文件路径。
+func (d *DB) Path() string { return d.path }
+
+// Close 关闭读写连接池。
+func (d *DB) Close() error {
+	var err1, err2 error
+	if d.read != nil {
+		err1 = d.read.Close()
+	}
+	if d.write != nil {
+		err2 = d.write.Close()
+	}
+	if err2 != nil {
+		return err2
+	}
+	return err1
+}
+
+// CheckpointWAL 执行 WAL 落盘检查点。
+func (d *DB) CheckpointWAL(ctx context.Context, truncate bool) error {
+	mode := "PASSIVE"
+	if truncate {
+		mode = "TRUNCATE"
+	}
+	_, err := d.write.ExecContext(ctx, "PRAGMA wal_checkpoint("+mode+")")
+	return err
+}
+
+// IntegrityCheck 执行 SQLite 完整性检查，返回检查结果行（正常为 ["ok"]）。
+func (d *DB) IntegrityCheck(ctx context.Context) ([]string, error) {
+	rows, err := d.read.QueryContext(ctx, "PRAGMA integrity_check")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// Optimize 执行 PRAGMA optimize 与增量回收。
+func (d *DB) Optimize(ctx context.Context, vacuum bool) error {
+	if _, err := d.write.ExecContext(ctx, "PRAGMA optimize"); err != nil {
+		return err
+	}
+	if vacuum {
+		if _, err := d.write.ExecContext(ctx, "VACUUM"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// BackupTo 使用 SQLite 原生 VACUUM INTO 在线生成一致的干净备份文件。
+func (d *DB) BackupTo(ctx context.Context, dstPath string) error {
+	if strings.TrimSpace(dstPath) == "" {
+		return fmt.Errorf("备份目标路径不能为空")
+	}
+	_ = os.Remove(dstPath)
+	_, err := d.write.ExecContext(ctx, "VACUUM INTO ?", dstPath)
+	return err
+}
+
+// DBStats 描述数据库文件与 WAL 指标。
+type DBStats struct {
+	Path      string `json:"path"`
+	SizeBytes int64  `json:"sizeBytes"`
+	WALBytes  int64  `json:"walBytes"`
+	SHMBytes  int64  `json:"shmBytes"`
+	PageSize  int64  `json:"pageSize"`
+	PageCount int64  `json:"pageCount"`
+}
+
+// Stats 返回数据库体积与页统计信息。
+func (d *DB) Stats(ctx context.Context) (DBStats, error) {
+	st := DBStats{Path: d.path}
+	if fi, err := os.Stat(d.path); err == nil {
+		st.SizeBytes = fi.Size()
+	}
+	if fi, err := os.Stat(d.path + "-wal"); err == nil {
+		st.WALBytes = fi.Size()
+	}
+	if fi, err := os.Stat(d.path + "-shm"); err == nil {
+		st.SHMBytes = fi.Size()
+	}
+	_ = d.read.QueryRowContext(ctx, "PRAGMA page_size").Scan(&st.PageSize)
+	_ = d.read.QueryRowContext(ctx, "PRAGMA page_count").Scan(&st.PageCount)
+	return st, nil
+}
+
+// EnsureBuiltinGroups 初始化 guest / normal / admin 预设用户组。
+func EnsureBuiltinGroups(ctx context.Context, exec interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}) error {
+	now := time.Now().Unix()
+	for _, g := range perm.BuiltinGroups() {
+		if _, err := exec.ExecContext(ctx, `
+			INSERT INTO user_groups (name, display_name, permissions, permission_ext, priority, created_at, updated_at)
+			VALUES (?, ?, ?, '', ?, ?, ?)
+			ON CONFLICT(name) DO NOTHING`,
+			g.Name, g.DisplayName, g.Permissions, g.Priority, now, now); err != nil {
+			return fmt.Errorf("初始化预设组 %s 失败: %w", g.Name, err)
+		}
+	}
+	return nil
+}
