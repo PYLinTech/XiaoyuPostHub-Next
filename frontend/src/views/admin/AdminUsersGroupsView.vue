@@ -1,144 +1,160 @@
 <template>
   <AdminLayout>
-    <div class="row" style="margin-bottom: var(--sp-3)">
-      <button class="btn btn--sm" :class="{ 'btn--primary': tab === 'users' }" type="button" @click="tab = 'users'">账号管理</button>
-      <button class="btn btn--sm" :class="{ 'btn--primary': tab === 'groups' }" type="button" @click="tab = 'groups'">用户组与配额</button>
-    </div>
-
-    <div v-if="tab === 'users'" class="card card--pad stack">
-      <div class="row--between">
-        <input v-model="userQ" class="input input--sm" style="max-width: 240px" placeholder="搜索账号/昵称..." @keydown.enter="loadUsers" />
-        <button class="btn btn--sm btn--primary" type="button" @click="createUserOpen = true">新建用户</button>
-      </div>
-      <table class="file-table">
-        <thead>
-          <tr>
-            <th>ID / 账号</th>
-            <th>昵称</th>
-            <th>用户组</th>
-            <th>用量（网盘 / 邮件）</th>
-            <th>状态</th>
-            <th style="text-align: right">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="u in users" :key="u.id" class="file-row">
-            <td><strong>#{{ u.id }}</strong> {{ u.account }}</td>
-            <td>{{ u.displayName }}</td>
-            <td>
-              <select :value="u.groupName" class="select select--sm" style="width: 110px" @change="changeUserGroup(u, ($event.target as HTMLSelectElement).value)">
-                <option v-for="g in groups" :key="g.Name" :value="g.Name">{{ g.DisplayName }} ({{ g.Name }})</option>
-              </select>
-            </td>
-            <td class="muted" style="font-size: var(--fs-xs)">{{ formatBytes(u.storageUsed) }} / {{ formatBytes(u.mailStorageUsed) }}</td>
-            <td>
-              <span class="badge" :class="u.status === 1 ? 'badge--success' : 'badge--danger'">{{ u.status === 1 ? '正常' : '禁用' }}</span>
-            </td>
-            <td>
-              <div class="row" style="justify-content: flex-end">
-                <button class="btn btn--sm" type="button" @click="resetUserPwd(u)">改密</button>
-                <button class="btn btn--sm" type="button" @click="toggleUserStatus(u)">{{ u.status === 1 ? '禁用' : '启用' }}</button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <div v-else class="stack">
-      <div class="row" style="justify-content: flex-end">
-        <button class="btn btn--sm btn--primary" type="button" @click="openGroupEditor()">新建用户组</button>
-      </div>
-      <div class="grid-2">
-        <div v-for="g in groups" :key="g.Name" class="card card--pad stack--sm">
-          <div class="row--between">
-            <div>
-              <strong>{{ g.DisplayName }}</strong>
-              <span class="mono muted" style="margin-left: 6px">({{ g.Name }})</span>
+    <FwbTabs v-model="tab" variant="underline">
+      <FwbTab name="users" title="账号管理">
+        <div class="mt-3 rounded-xl border border-gray-200 bg-white p-5 shadow-xs dark:border-gray-800 dark:bg-gray-900">
+          <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div class="w-64">
+              <FwbInput v-model="userQ" size="sm" placeholder="搜索账号/昵称..." @keydown.enter="loadUsers" />
             </div>
-            <button class="btn btn--sm" type="button" @click="openGroupEditor(g)">编辑权限与配额</button>
+            <FwbButton size="sm" color="blue" @click="createUserOpen = true">新建用户</FwbButton>
           </div>
-          <div class="muted" style="font-size: var(--fs-xs)">
-            默认写入存储池：<code>{{ g.DefaultStorageID || '跟随站点默认' }}</code>
-          </div>
-          <div class="row--wrap muted" style="font-size: 11px">
-            <span>存储上限: {{ formatQuota(g.quotas?.storage) }}</span>
-            <span>日流量: {{ formatQuota(g.quotas?.traffic_daily) }}</span>
-            <span>月流量: {{ formatQuota(g.quotas?.traffic_monthly) }}</span>
-            <span>邮箱配额: {{ formatQuota(g.quotas?.mail_storage) }}</span>
+
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
+              <thead class="border-b border-gray-200 bg-gray-50 text-xs font-semibold text-gray-500 uppercase dark:border-gray-800 dark:bg-gray-800/60">
+                <tr>
+                  <th class="px-3 py-2.5">ID / 账号</th>
+                  <th class="px-3 py-2.5">昵称</th>
+                  <th class="px-3 py-2.5">所属用户组</th>
+                  <th class="px-3 py-2.5">网盘 / 邮件占用</th>
+                  <th class="px-3 py-2.5">状态</th>
+                  <th class="px-3 py-2.5 text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
+                <tr v-for="u in users" :key="u.id" class="hover:bg-gray-50 dark:hover:bg-gray-800/40">
+                  <td class="px-3 py-2.5 font-medium text-gray-900 dark:text-white">#{{ u.id }} {{ u.account }}</td>
+                  <td class="px-3 py-2.5">{{ u.displayName }}</td>
+                  <td class="px-3 py-2.5">
+                    <FwbSelect
+                      size="sm"
+                      :model-value="u.groupName"
+                      :options="groupSelectOptions"
+                      class="w-40"
+                      @update:model-value="changeUserGroup(u, String($event))"
+                    />
+                  </td>
+                  <td class="px-3 py-2.5 text-xs text-gray-500">{{ formatBytes(u.storageUsed) }} / {{ formatBytes(u.mailStorageUsed) }}</td>
+                  <td class="px-3 py-2.5">
+                    <FwbBadge :type="u.status === 1 ? 'green' : 'red'">{{ u.status === 1 ? '正常' : '禁用' }}</FwbBadge>
+                  </td>
+                  <td class="px-3 py-2.5 text-right">
+                    <div class="inline-flex gap-1.5">
+                      <FwbButton size="xs" color="alternative" @click="resetUserPwd(u)">重设密码</FwbButton>
+                      <FwbButton size="xs" :color="u.status === 1 ? 'red' : 'green'" @click="toggleUserStatus(u)">
+                        {{ u.status === 1 ? '禁用' : '启用' }}
+                      </FwbButton>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
-      </div>
-    </div>
+      </FwbTab>
 
-    <Modal :open="createUserOpen" title="新建用户" @close="createUserOpen = false">
-      <form class="stack" @submit.prevent="submitCreateUser">
-        <input v-model="newUser.account" class="input" required placeholder="账号" />
-        <input v-model="newUser.displayName" class="input" placeholder="显示名称" />
-        <input v-model="newUser.password" class="input" type="password" minlength="8" required placeholder="密码 (至少 8 位)" />
-        <select v-model="newUser.groupName" class="select">
-          <option v-for="g in groups" :key="g.Name" :value="g.Name">{{ g.DisplayName }} ({{ g.Name }})</option>
-        </select>
-        <button class="btn btn--primary" type="submit">创建用户</button>
-      </form>
-    </Modal>
-
-    <Modal :open="groupModalOpen" title="编辑用户组" wide @close="groupModalOpen = false">
-      <form class="stack" @submit.prevent="saveGroup">
-        <div class="grid-3">
-          <div class="field">
-            <label class="field__label">组标识（英文）</label>
-            <input v-model="gForm.Name" class="input mono" required />
+      <FwbTab name="groups" title="用户组与配额">
+        <div class="mt-3 space-y-4">
+          <div class="flex justify-end">
+            <FwbButton size="sm" color="blue" @click="openGroupEditor()">新建用户组</FwbButton>
           </div>
-          <div class="field">
-            <label class="field__label">显示名称</label>
-            <input v-model="gForm.DisplayName" class="input" required />
-          </div>
-          <div class="field">
-            <label class="field__label">默认写入存储池</label>
-            <select v-model="gForm.DefaultStorageID" class="select">
-              <option value="">跟随站点默认池</option>
-              <option v-for="p in pools" :key="p.id" :value="p.id">{{ p.name }} ({{ p.driver }})</option>
-            </select>
+          <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div
+              v-for="g in groups"
+              :key="g.Name"
+              class="space-y-3 rounded-xl border border-gray-200 bg-white p-5 shadow-xs dark:border-gray-800 dark:bg-gray-900"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <strong class="text-base text-gray-900 dark:text-white">{{ g.DisplayName }}</strong>
+                  <span class="ml-1.5 font-mono text-xs text-gray-400">({{ g.Name }})</span>
+                </div>
+                <FwbButton size="xs" color="blue" outline @click="openGroupEditor(g)">编辑权限与配额</FwbButton>
+              </div>
+              <div class="text-xs text-gray-500">
+                默认写入存储池：<FwbBadge type="default" size="xs">{{ g.DefaultStorageID || '跟随站点默认' }}</FwbBadge>
+              </div>
+              <div class="flex flex-wrap gap-3 text-xs text-gray-600 dark:text-gray-400">
+                <span>存储: {{ formatQuota(g.quotas?.storage) }}</span>
+                <span>日流量: {{ formatQuota(g.quotas?.traffic_daily) }}</span>
+                <span>月流量: {{ formatQuota(g.quotas?.traffic_monthly) }}</span>
+                <span>邮箱: {{ formatQuota(g.quotas?.mail_storage) }}</span>
+              </div>
+            </div>
           </div>
         </div>
+      </FwbTab>
+    </FwbTabs>
 
-        <div class="grid-4">
-          <div class="field"><label class="field__label">网盘空间 (MiB, -1不限)</label><input v-model.number="qMiB.storage" class="input" type="number" /></div>
-          <div class="field"><label class="field__label">日流量 (MiB, -1不限)</label><input v-model.number="qMiB.traffic_daily" class="input" type="number" /></div>
-          <div class="field"><label class="field__label">月流量 (MiB, -1不限)</label><input v-model.number="qMiB.traffic_monthly" class="input" type="number" /></div>
-          <div class="field"><label class="field__label">邮箱空间 (MiB, -1不限)</label><input v-model.number="qMiB.mail_storage" class="input" type="number" /></div>
+    <FwbModal v-if="createUserOpen" size="md" @close="createUserOpen = false">
+      <template #header><div class="text-base font-semibold">新建用户</div></template>
+      <template #body>
+        <form id="create-user-form" class="space-y-3" @submit.prevent="submitCreateUser">
+          <FwbInput v-model="newUser.account" label="账号" required />
+          <FwbInput v-model="newUser.displayName" label="显示名称" />
+          <FwbInput v-model="newUser.password" label="密码（至少 8 位）" type="password" minlength="8" required />
+          <FwbSelect v-model="newUser.groupName" label="用户组" :options="groupSelectOptions" />
+        </form>
+      </template>
+      <template #footer>
+        <div class="flex w-full justify-end gap-2">
+          <FwbButton color="alternative" @click="createUserOpen = false">取消</FwbButton>
+          <FwbButton color="blue" type="submit" form="create-user-form">创建</FwbButton>
         </div>
+      </template>
+    </FwbModal>
 
-        <div class="field">
-          <label class="field__label">权限矩阵</label>
-          <div class="grid-3">
-            <label v-for="pl in PermLabels" :key="pl.key" class="check">
-              <input type="checkbox" :checked="hasPermMask(gForm.Permissions, pl.bit)" @change="toggleGroupPerm(pl.bit)" />
-              <span style="font-size: var(--fs-xs)">{{ pl.label }}</span>
-            </label>
+    <FwbModal v-if="groupModalOpen" size="3xl" @close="groupModalOpen = false">
+      <template #header><div class="text-base font-semibold">编辑用户组</div></template>
+      <template #body>
+        <form id="edit-group-form" class="space-y-4" @submit.prevent="saveGroup">
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <FwbInput v-model="gForm.Name" label="组标识（英文）" required />
+            <FwbInput v-model="gForm.DisplayName" label="显示名称" required />
+            <FwbSelect v-model="gForm.DefaultStorageID" label="默认写入存储池" :options="storageSelectOptions" />
           </div>
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <FwbInput v-model.number="qMiB.storage" label="网盘 (MiB, -1不限)" type="number" />
+            <FwbInput v-model.number="qMiB.traffic_daily" label="日流量 (MiB, -1不限)" type="number" />
+            <FwbInput v-model.number="qMiB.traffic_monthly" label="月流量 (MiB, -1不限)" type="number" />
+            <FwbInput v-model.number="qMiB.mail_storage" label="邮箱 (MiB, -1不限)" type="number" />
+          </div>
+          <div>
+            <div class="mb-2 text-xs font-semibold text-gray-600 dark:text-gray-400">权限矩阵</div>
+            <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <FwbCheckbox
+                v-for="pl in PermLabels"
+                :key="pl.key"
+                :model-value="hasPermMask(gForm.Permissions, pl.bit)"
+                :label="pl.label"
+                @update:model-value="toggleGroupPerm(pl.bit)"
+              />
+            </div>
+          </div>
+        </form>
+      </template>
+      <template #footer>
+        <div class="flex w-full justify-end gap-2">
+          <FwbButton color="alternative" @click="groupModalOpen = false">取消</FwbButton>
+          <FwbButton color="blue" type="submit" form="edit-group-form">保存用户组</FwbButton>
         </div>
-
-        <div class="row" style="justify-content: flex-end">
-          <button class="btn" type="button" @click="groupModalOpen = false">取消</button>
-          <button class="btn btn--primary" type="submit">保存用户组</button>
-        </div>
-      </form>
-    </Modal>
+      </template>
+    </FwbModal>
   </AdminLayout>
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { FwbBadge, FwbButton, FwbCheckbox, FwbInput, FwbModal, FwbSelect, FwbTab, FwbTabs } from 'flowbite-vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../../api/client'
 import { hasPermMask, PermLabels, type GroupWithQuotas, type PublicUser, type StoragePoolView } from '../../api/types'
-import Modal from '../../components/Modal.vue'
+import { promptDialog } from '../../stores/dialog'
 import { toast } from '../../stores/toast'
 import { formatBytes } from '../../utils/format'
 import AdminLayout from './AdminLayout.vue'
 
-const tab = ref<'users' | 'groups'>('users')
+const tab = ref('users')
 const userQ = ref('')
 const users = ref<PublicUser[]>([])
 const groups = ref<GroupWithQuotas[]>([])
@@ -158,6 +174,12 @@ const gForm = reactive<GroupWithQuotas>({
   quotas: {},
 })
 const qMiB = reactive({ storage: -1, traffic_daily: -1, traffic_monthly: -1, mail_storage: -1 })
+
+const groupSelectOptions = computed(() => groups.value.map((g) => ({ name: `${g.DisplayName} (${g.Name})`, value: g.Name })))
+const storageSelectOptions = computed(() => [
+  { name: '跟随站点默认池', value: '' },
+  ...pools.value.map((p) => ({ name: `${p.name} (${p.driver})`, value: p.id })),
+])
 
 function formatQuota(v?: number): string {
   if (v === undefined || v < 0) return '不限'
@@ -202,7 +224,12 @@ async function toggleUserStatus(u: PublicUser) {
 }
 
 async function resetUserPwd(u: PublicUser) {
-  const pwd = window.prompt(`为 ${u.account} 设置新密码（至少 8 位）`)
+  const pwd = await promptDialog({
+    title: `重设 ${u.account} 密码`,
+    label: '新密码（至少 8 位）',
+    inputType: 'password',
+    placeholder: '输入新密码',
+  })
   if (!pwd) return
   try {
     await api.patch(`/api/admin/users/${u.id}`, { password: pwd })

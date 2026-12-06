@@ -12,7 +12,11 @@
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
+    "@tailwindcss/vite": "^4.3.5",
     "dompurify": "^3.4.16",
+    "flowbite": "^4.0.2",
+    "flowbite-vue": "^0.5.0",
+    "tailwindcss": "^4.3.5",
     "vue": "^3.5.13",
     "vue-router": "^4.5.0"
   },

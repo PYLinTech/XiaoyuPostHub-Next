@@ -1,93 +1,99 @@
 <template>
   <AppShell page-title="API 密钥与集成">
-    <div class="stack">
-      <div class="card card--pad">
-        <div class="row--between" style="margin-bottom: var(--sp-3)">
+    <div class="space-y-4">
+      <div class="rounded-xl border border-gray-200 bg-white p-5 shadow-xs dark:border-gray-800 dark:bg-gray-900">
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 style="margin: 0; font-size: var(--fs-md)">我的 API Keys</h3>
-            <p class="muted" style="margin: 2px 0 0; font-size: var(--fs-xs)">支持按作用域与根目录工作区隔离（适用于备份脚本、CLI 与外部应用）</p>
+            <h2 class="text-base font-semibold text-gray-900 dark:text-white">我的 API Keys</h2>
+            <p class="text-xs text-gray-500 dark:text-gray-400">支持按作用域与根目录工作区隔离，适用于脚本、CLI 与外部程序集成</p>
           </div>
-          <button class="btn btn--primary btn--sm" type="button" @click="createOpen = true">新建 API Key</button>
+          <FwbButton size="sm" color="blue" @click="createOpen = true">新建 API Key</FwbButton>
         </div>
 
-        <table v-if="keys.length > 0" class="file-table">
-          <thead>
-            <tr>
-              <th>名称</th>
-              <th>前缀</th>
-              <th>工作区</th>
-              <th>作用域</th>
-              <th>最近使用</th>
-              <th style="text-align: right">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="k in keys" :key="k.id" class="file-row">
-              <td><strong>{{ k.name }}</strong></td>
-              <td class="mono muted">{{ k.keyPrefix }}...</td>
-              <td class="mono muted">{{ k.workspace }}</td>
-              <td><span class="badge">{{ k.scopes || '全部' }}</span></td>
-              <td class="muted" style="font-size: var(--fs-xs)">{{ formatTime(k.lastUsedAt) }}</td>
-              <td style="text-align: right">
-                <button class="btn btn--sm btn--danger" type="button" @click="revoke(k.id)">吊销</button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-        <div v-else class="muted" style="padding: 24px; text-align: center">暂无 API Key</div>
+        <div v-if="keys.length === 0" class="py-8 text-center text-sm text-gray-500">暂无 API Key</div>
+        <div v-else class="overflow-x-auto">
+          <table class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
+            <thead class="border-b border-gray-200 bg-gray-50 text-xs font-semibold text-gray-500 uppercase dark:border-gray-800 dark:bg-gray-800/60 dark:text-gray-400">
+              <tr>
+                <th class="px-3 py-2.5">名称</th>
+                <th class="px-3 py-2.5">前缀</th>
+                <th class="px-3 py-2.5">工作区</th>
+                <th class="px-3 py-2.5">作用域</th>
+                <th class="px-3 py-2.5">最近使用</th>
+                <th class="px-3 py-2.5 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
+              <tr v-for="k in keys" :key="k.id" class="hover:bg-gray-50 dark:hover:bg-gray-800/40">
+                <td class="px-3 py-2.5 font-medium text-gray-900 dark:text-white">{{ k.name }}</td>
+                <td class="px-3 py-2.5 font-mono text-xs text-gray-500">{{ k.keyPrefix }}...</td>
+                <td class="px-3 py-2.5 font-mono text-xs text-gray-500">{{ k.workspace }}</td>
+                <td class="px-3 py-2.5"><FwbBadge type="default">{{ k.scopes || '全部能力' }}</FwbBadge></td>
+                <td class="px-3 py-2.5 text-xs text-gray-500">{{ formatTime(k.lastUsedAt) }}</td>
+                <td class="px-3 py-2.5 text-right">
+                  <FwbButton size="xs" color="red" @click="revoke(k)">吊销</FwbButton>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
 
-      <div class="card card--pad">
-        <h3 style="margin: 0 0 8px; font-size: var(--fs-md)">快速接入示例</h3>
-        <pre class="mono" style="margin: 0; padding: 12px; background: var(--c-surface-sunken); border-radius: var(--r-md); overflow-x: auto; font-size: var(--fs-xs)">curl -H "Authorization: Bearer xphk_..." "{{ origin }}/api/fs/list?path=/"
+      <div class="rounded-xl border border-gray-200 bg-white p-5 shadow-xs dark:border-gray-800 dark:bg-gray-900">
+        <h3 class="mb-2 text-sm font-semibold text-gray-900 dark:text-white">快速接入示例</h3>
+        <pre class="overflow-x-auto rounded-lg bg-gray-50 p-3.5 font-mono text-xs text-gray-800 dark:bg-gray-950 dark:text-gray-200">curl -H "Authorization: Bearer xphk_..." "{{ origin }}/api/fs/list?path=/"
 curl -X POST -H "Authorization: Bearer xphk_..." "{{ origin }}/api/fs/upload?parentPath=/&fileName=demo.txt" --data-binary @demo.txt</pre>
       </div>
     </div>
 
-    <Modal :open="createOpen" title="新建 API Key" @close="createOpen = false">
-      <form class="stack" @submit.prevent="submitCreate">
-        <div class="field">
-          <label class="field__label">密钥名称</label>
-          <input v-model="form.name" class="input" required placeholder="例如 backup-cli" />
+    <FwbModal v-if="createOpen" size="md" @close="createOpen = false">
+      <template #header>
+        <div class="text-base font-semibold text-gray-900 dark:text-white">新建 API Key</div>
+      </template>
+      <template #body>
+        <form id="create-ak-form" class="space-y-4" @submit.prevent="submitCreate">
+          <FwbInput v-model="form.name" label="密钥名称" placeholder="例如 backup-cli" required />
+          <FwbInput v-model="form.workspace" label="限定目录工作区" placeholder="/ 或 /backups" required />
+          <div>
+            <div class="mb-2 text-xs font-semibold text-gray-600 dark:text-gray-400">作用域（留空表示随用户组）</div>
+            <div class="grid grid-cols-2 gap-2">
+              <FwbCheckbox v-for="sc in allScopes" :key="sc" v-model="form.scopes" :value="sc" :label="sc" />
+            </div>
+          </div>
+        </form>
+      </template>
+      <template #footer>
+        <div class="flex w-full justify-end gap-2">
+          <FwbButton color="alternative" @click="createOpen = false">取消</FwbButton>
+          <FwbButton color="blue" type="submit" form="create-ak-form">生成</FwbButton>
         </div>
-        <div class="field">
-          <label class="field__label">限定目录工作区</label>
-          <input v-model="form.workspace" class="input mono" required placeholder="/ 或 /backups" />
-        </div>
-        <div class="field">
-          <label class="field__label">作用域（不勾选表示不限制用户组内权限）</label>
-          <div class="row--wrap">
-            <label v-for="sc in allScopes" :key="sc" class="check">
-              <input v-model="form.scopes" type="checkbox" :value="sc" />
-              <span class="mono" style="font-size: var(--fs-xs)">{{ sc }}</span>
-            </label>
+      </template>
+    </FwbModal>
+
+    <FwbModal v-if="!!createdSecret" size="md" @close="createdSecret = ''">
+      <template #header>
+        <div class="text-base font-semibold text-gray-900 dark:text-white">请立即保存 API Key</div>
+      </template>
+      <template #body>
+        <div class="space-y-3">
+          <p class="text-sm text-gray-600 dark:text-gray-300">完整密钥仅显示这一次，关闭窗口后将无法再次查看：</p>
+          <div class="flex items-center gap-2">
+            <FwbInput :model-value="createdSecret" readonly class="flex-1" input-class="font-mono text-xs" />
+            <FwbButton color="blue" @click="copyCreated">复制</FwbButton>
           </div>
         </div>
-        <div class="row" style="justify-content: flex-end">
-          <button class="btn" type="button" @click="createOpen = false">取消</button>
-          <button class="btn btn--primary" type="submit">生成</button>
-        </div>
-      </form>
-    </Modal>
-
-    <Modal :open="!!createdSecret" title="请妥善保存密钥" @close="createdSecret = ''">
-      <div class="stack">
-        <p class="muted" style="margin: 0; font-size: var(--fs-sm)">完整密钥仅显示这一次，关闭窗口后将无法再次查看：</p>
-        <div class="row">
-          <input :value="createdSecret" class="input mono" readonly />
-          <button class="btn btn--primary" type="button" @click="copyText(createdSecret).then(() => toast.success('已复制'))">复制</button>
-        </div>
-      </div>
-    </Modal>
+      </template>
+    </FwbModal>
   </AppShell>
 </template>
 
 <script setup lang="ts">
+import { FwbBadge, FwbButton, FwbCheckbox, FwbInput, FwbModal } from 'flowbite-vue'
 import { onMounted, reactive, ref } from 'vue'
 import { api } from '../api/client'
 import type { APIKeyRecord } from '../api/types'
 import AppShell from '../components/AppShell.vue'
-import Modal from '../components/Modal.vue'
+import { confirmDialog } from '../stores/dialog'
 import { toast } from '../stores/toast'
 import { copyText, formatTime } from '../utils/format'
 
@@ -115,9 +121,20 @@ async function submitCreate() {
   }
 }
 
-async function revoke(id: string) {
-  if (!window.confirm('确认吊销该 API Key？')) return
-  await api.del(`/api/apikeys/${id}`)
+async function copyCreated() {
+  await copyText(createdSecret.value)
+  toast.success('已复制密钥')
+}
+
+async function revoke(k: APIKeyRecord) {
+  const ok = await confirmDialog({
+    title: '吊销 API Key',
+    message: `确定吊销密钥「${k.name}」吗？使用该密钥的自动化脚本将立即失效。`,
+    confirmText: '确认吊销',
+    danger: true,
+  })
+  if (!ok) return
+  await api.del(`/api/apikeys/${k.id}`)
   await load()
 }
 

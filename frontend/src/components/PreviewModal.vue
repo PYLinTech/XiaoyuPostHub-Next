@@ -1,78 +1,95 @@
 <template>
-  <Modal :open="open" :title="fileName || '文件预览'" wide @close="handleClose">
-    <div v-if="loading" class="muted" style="padding: 48px; text-align: center">
-      <i class="ri-loader-4-line"></i> 正在准备安全预览...
-    </div>
-    <div v-else-if="errorMsg" class="stack" style="padding: 24px; text-align: center">
-      <p style="color: var(--c-danger); margin: 0">{{ errorMsg }}</p>
-      <div class="row" style="justify-content: center">
-        <button v-if="allowFallback" class="btn btn--primary" type="button" @click="$emit('fallbackProxyDecrypt')">
-          切换服务端流式兼容预览
-        </button>
-        <button class="btn" type="button" @click="$emit('download')">直接下载</button>
+  <FwbModal v-if="open" size="5xl" @close="handleClose">
+    <template #header>
+      <div class="flex min-w-0 items-center gap-2.5">
+        <FileKindIcon v-if="fileName" :name="fileName" :size="20" />
+        <span class="truncate text-base font-semibold text-gray-900 dark:text-white">{{ fileName || '文件预览' }}</span>
+        <FwbBadge v-if="plan" type="indigo" class="shrink-0">{{ modeLabel(currentMode) }}</FwbBadge>
       </div>
-    </div>
-    <div v-else class="stack">
-      <div class="row--between">
-        <span class="badge badge--accent">{{ modeLabel(currentMode) }}</span>
-        <div class="row">
-          <button
-            v-if="(kind === 'video' || kind === 'audio') && currentMode !== 'proxy_decrypt'"
-            class="btn btn--sm"
-            type="button"
-            @click="$emit('fallbackProxyDecrypt')"
-          >
-            切换兼容流 (proxy_decrypt)
-          </button>
-          <button class="btn btn--sm btn--primary" type="button" @click="$emit('download')">
-            <i class="ri-download-2-line"></i> 下载原文
-          </button>
+    </template>
+
+    <template #body>
+      <div v-if="loading" class="flex flex-col items-center justify-center gap-3 py-16 text-sm text-gray-500 dark:text-gray-400">
+        <FwbSpinner size="8" color="blue" />
+        <span>正在安全解密并准备预览...</span>
+      </div>
+
+      <div v-else-if="errorMsg" class="space-y-4 py-8 text-center">
+        <p class="text-sm text-red-600 dark:text-red-400">{{ errorMsg }}</p>
+        <div class="flex justify-center gap-2">
+          <FwbButton v-if="allowFallback" color="blue" @click="$emit('fallbackProxyDecrypt')">
+            切换服务端流式兼容预览
+          </FwbButton>
+          <FwbButton color="alternative" @click="$emit('download')">直接下载原文</FwbButton>
         </div>
       </div>
 
-      <div v-if="kind === 'image'" style="text-align: center; background: var(--c-surface-sunken); padding: 12px; border-radius: var(--r-md)">
-        <img :src="srcUrl" :alt="fileName" style="max-width: 100%; max-height: 70vh; object-fit: contain; border-radius: var(--r-sm)" />
-      </div>
+      <div v-else>
+        <div v-if="kind === 'image'" class="flex justify-center rounded-lg bg-gray-100 p-3 dark:bg-gray-900">
+          <img :src="srcUrl" :alt="fileName" class="max-h-[68vh] max-w-full rounded object-contain" />
+        </div>
 
-      <div v-else-if="kind === 'video'">
-        <video :src="srcUrl" controls autoplay playsinline style="width: 100%; max-height: 70vh; background: #000; border-radius: var(--r-md)" />
-      </div>
+        <div v-else-if="kind === 'video'">
+          <video :src="srcUrl" controls autoplay playsinline class="max-h-[68vh] w-full rounded-lg bg-black" />
+        </div>
 
-      <div v-else-if="kind === 'audio'" style="padding: 24px; background: var(--c-surface-2); border-radius: var(--r-md)">
-        <audio :src="srcUrl" controls autoplay style="width: 100%" />
-      </div>
+        <div v-else-if="kind === 'audio'" class="rounded-lg bg-gray-50 p-6 dark:bg-gray-900">
+          <audio :src="srcUrl" controls autoplay class="w-full" />
+        </div>
 
-      <div v-else-if="kind === 'pdf'">
-        <iframe :src="srcUrl" style="width: 100%; height: 72vh; border: 1px solid var(--c-border); border-radius: var(--r-md)" />
-      </div>
+        <div v-else-if="kind === 'pdf'">
+          <iframe :src="srcUrl" class="h-[70vh] w-full rounded-lg border border-gray-200 dark:border-gray-700" />
+        </div>
 
-      <div v-else-if="kind === 'markdown' || kind === 'text'">
         <div
-          v-if="kind === 'markdown'"
-          style="padding: 16px; background: var(--c-surface-2); border-radius: var(--r-md); max-height: 70vh; overflow-y: auto"
-          v-html="sanitizedHtml"
-        ></div>
-        <pre
-          v-else
-          class="mono"
-          style="margin: 0; padding: 16px; background: var(--c-surface-sunken); border-radius: var(--r-md); max-height: 70vh; overflow: auto; font-size: var(--fs-xs); white-space: pre-wrap; word-break: break-word"
-        >{{ textContent }}</pre>
-      </div>
+          v-else-if="kind === 'markdown'"
+          class="thin-scroll max-h-[68vh] overflow-y-auto rounded-lg border border-gray-200 bg-white p-5 dark:border-gray-700 dark:bg-gray-900"
+        >
+          <MarkdownView :source="textContent" />
+        </div>
 
-      <div v-else class="muted" style="padding: 36px; text-align: center">
-        该文件类型暂不支持在线预览，请点击右上角下载原文。
+        <pre
+          v-else-if="kind === 'text'"
+          class="thin-scroll max-h-[68vh] overflow-auto rounded-lg border border-gray-200 bg-gray-50 p-4 font-mono text-xs leading-relaxed text-gray-800 whitespace-pre-wrap break-words dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
+        >{{ textContent }}</pre>
+
+        <div v-else class="py-12 text-center text-sm text-gray-500 dark:text-gray-400">
+          该文件类型暂不支持在线预览，请直接下载到本地打开。
+        </div>
       </div>
-    </div>
-  </Modal>
+    </template>
+
+    <template #footer>
+      <div class="flex w-full flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <FwbButton
+            v-if="(kind === 'video' || kind === 'audio') && currentMode !== 'proxy_decrypt' && allowFallback"
+            size="sm"
+            color="alternative"
+            @click="$emit('fallbackProxyDecrypt')"
+          >
+            切换服务端兼容流 (proxy_decrypt)
+          </FwbButton>
+        </div>
+        <div class="flex items-center gap-2">
+          <FwbButton color="alternative" @click="handleClose">关闭</FwbButton>
+          <FwbButton color="blue" @click="$emit('download')">
+            <i class="ri-download-2-line mr-1"></i> 下载原文
+          </FwbButton>
+        </div>
+      </div>
+    </template>
+  </FwbModal>
 </template>
 
 <script setup lang="ts">
-import DOMPurify from 'dompurify'
+import { FwbBadge, FwbButton, FwbModal, FwbSpinner } from 'flowbite-vue'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import type { DeliveryMode, DeliveryPlan } from '../api/types'
 import { preparePreviewSource } from '../delivery/transfer'
 import { classifyFile } from '../utils/format'
-import Modal from './Modal.vue'
+import FileKindIcon from './FileKindIcon.vue'
+import MarkdownView from './MarkdownView.vue'
 
 const props = defineProps<{
   open: boolean
@@ -96,19 +113,10 @@ let activeCleanup: (() => void) | null = null
 const fileName = computed(() => props.plan?.fileName || '')
 const kind = computed(() => classifyFile(fileName.value))
 
-const sanitizedHtml = computed(() => {
-  const esc = textContent.value
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replace(/\n/g, '<br/>')
-  return DOMPurify.sanitize(esc)
-})
-
 function modeLabel(m: DeliveryMode): string {
-  if (m === 'direct') return 'COS 直连前端解密'
-  if (m === 'proxy') return '中转密文前端解密'
-  return '服务端流式解密'
+  if (m === 'direct') return 'COS 直连解密'
+  if (m === 'proxy') return '中转密文解密'
+  return '服务端兼容流'
 }
 
 function releaseActive() {

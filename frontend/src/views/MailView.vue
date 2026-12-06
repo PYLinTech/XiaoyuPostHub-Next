@@ -1,224 +1,306 @@
 <template>
   <AppShell page-title="我的邮箱">
-    <div class="mail-shell">
-      <!-- 左栏：文件夹与我的收件地址 -->
-      <aside class="mail-folders">
-        <div class="row--between">
-          <strong style="font-size: var(--fs-sm)">邮箱目录</strong>
-          <button class="btn btn--sm" type="button" @click="addrModalOpen = true">管理地址</button>
+    <div class="grid min-h-[560px] grid-cols-1 overflow-hidden rounded-xl border border-gray-200 bg-white shadow-xs dark:border-gray-800 dark:bg-gray-900 lg:h-[calc(100dvh-7rem)] lg:grid-cols-[230px_350px_minmax(0,1fr)]">
+      <!-- 左栏：文件夹 + 收件地址筛选 + 邮箱空间 -->
+      <aside class="flex flex-col justify-between border-b border-gray-200 bg-gray-50 p-3.5 dark:border-gray-800 dark:bg-gray-900/60 lg:border-r lg:border-b-0">
+        <div class="space-y-4">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-semibold tracking-wider text-gray-400 uppercase">邮箱视图</span>
+            <FwbButton size="xs" color="alternative" @click="addrModalOpen = true">管理地址</FwbButton>
+          </div>
+
+          <div class="space-y-1">
+            <button
+              type="button"
+              class="flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition-colors"
+              :class="folder === 'inbox' ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300' : 'text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800'"
+              @click="selectFolder('inbox')"
+            >
+              <span class="flex items-center gap-2"><i class="ri-inbox-line"></i> 收件箱</span>
+              <FwbBadge v-if="unreadCount > 0" type="indigo" size="xs">{{ unreadCount }}</FwbBadge>
+            </button>
+            <button
+              type="button"
+              class="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors"
+              :class="folder === 'starred' ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300' : 'text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800'"
+              @click="selectFolder('starred')"
+            >
+              <i class="ri-star-line text-amber-500"></i> 星标邮件
+            </button>
+            <button
+              type="button"
+              class="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors"
+              :class="folder === 'archived' ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300' : 'text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800'"
+              @click="selectFolder('archived')"
+            >
+              <i class="ri-archive-line"></i> 已归档
+            </button>
+          </div>
+
+          <div class="border-t border-gray-200 pt-3 dark:border-gray-800">
+            <div class="mb-2 flex items-center justify-between text-xs text-gray-500">
+              <span>我的地址 ({{ addresses.length }})</span>
+              <button v-if="filterAddress" type="button" class="text-blue-600 hover:underline" @click="filterAddress = ''">全部</button>
+            </div>
+            <div v-if="addresses.length === 0" class="text-xs text-gray-400">尚未绑定收件地址</div>
+            <div class="space-y-1">
+              <button
+                v-for="a in addresses"
+                :key="a.address"
+                type="button"
+                class="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors"
+                :class="filterAddress === a.address ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300' : 'text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800'"
+                @click="filterAddress = filterAddress === a.address ? '' : a.address"
+              >
+                <span class="truncate font-mono" :title="a.address">{{ a.address }}</span>
+                <FwbBadge :type="a.status === 'active' ? 'green' : 'yellow'" size="xs">
+                  {{ a.status === 'active' ? '收信' : '冻结' }}
+                </FwbBadge>
+              </button>
+            </div>
+          </div>
         </div>
 
-        <div class="stack--sm">
-          <button
-            type="button"
-            class="nav-item"
-            :class="{ active: folder === 'inbox' }"
-            style="border: none; background: transparent; text-align: left"
-            @click="selectFolder('inbox')"
-          >
-            <i class="ri-inbox-line"></i> 收件箱
-          </button>
-          <button
-            type="button"
-            class="nav-item"
-            :class="{ active: folder === 'starred' }"
-            style="border: none; background: transparent; text-align: left"
-            @click="selectFolder('starred')"
-          >
-            <i class="ri-star-line"></i> 星标邮件
-          </button>
-          <button
-            type="button"
-            class="nav-item"
-            :class="{ active: folder === 'archived' }"
-            style="border: none; background: transparent; text-align: left"
-            @click="selectFolder('archived')"
-          >
-            <i class="ri-archive-line"></i> 已归档
-          </button>
-        </div>
-
-        <div style="border-top: 1px solid var(--c-border-line); padding-top: var(--sp-3)">
-          <div class="muted" style="font-size: 11px; margin-bottom: 6px">我的邮箱地址 ({{ addresses.length }})</div>
-          <div v-if="addresses.length === 0" class="muted" style="font-size: var(--fs-xs)">
-            尚未绑定收件地址
+        <div v-if="session.user" class="mt-4 border-t border-gray-200 pt-3 dark:border-gray-800">
+          <div class="mb-1 flex justify-between text-[11px] text-gray-500">
+            <span>邮件空间</span>
+            <span>{{ formatBytes(session.user.mailStorageUsed) }} / {{ mailLimit > 0 ? formatBytes(mailLimit) : '不限' }}</span>
           </div>
-          <div v-for="a in addresses" :key="a.address" class="row--between" style="padding: 4px 0; font-size: var(--fs-xs)">
-            <span class="mono truncate" :title="a.address">{{ a.address }}</span>
-            <span class="badge" :class="a.status === 'active' ? 'badge--success' : 'badge--warn'">
-              {{ a.status === 'active' ? '收信' : '冻结' }}
-            </span>
-          </div>
+          <FwbProgress size="sm" :progress="mailPct" color="blue" />
         </div>
       </aside>
 
       <!-- 中栏：紧凑邮件列表 -->
-      <section class="mail-list">
-        <div class="mail-list__head">
-          <div class="row">
-            <input v-model="query" class="input input--sm" placeholder="搜索主题、发件人..." @keydown.enter="loadMessages" />
-            <button class="btn btn--sm" type="button" @click="loadMessages"><i class="ri-search-line"></i></button>
+      <section class="flex min-h-0 flex-col border-b border-gray-200 dark:border-gray-800 lg:border-r lg:border-b-0">
+        <div class="space-y-2 border-b border-gray-200 p-3 dark:border-gray-800">
+          <div class="flex items-center gap-1.5">
+            <FwbInput v-model="query" size="sm" placeholder="搜索主题、发件人..." class="flex-1" @keydown.enter="loadMessages" />
+            <FwbButton size="sm" color="alternative" @click="loadMessages"><i class="ri-search-line"></i></FwbButton>
           </div>
-          <div class="row--between">
-            <label class="check" style="font-size: var(--fs-xs)">
-              <input v-model="unreadOnly" type="checkbox" @change="loadMessages" />
-              <span>仅看未读</span>
-            </label>
-            <span class="muted" style="font-size: 11px">共 {{ total }} 封</span>
+          <div class="flex items-center justify-between text-xs">
+            <FwbCheckbox v-model="unreadOnly" label="仅看未读" @change="loadMessages" />
+            <span class="text-gray-500">共 {{ total }} 封</span>
           </div>
         </div>
 
-        <div class="mail-list__scroll">
-          <div v-if="loadingList" class="muted" style="padding: 24px; text-align: center">加载中...</div>
-          <div v-else-if="items.length === 0" class="muted" style="padding: 36px 16px; text-align: center; font-size: var(--fs-sm)">
-            当前视图下暂无邮件
+        <div class="thin-scroll flex-1 divide-y divide-gray-100 overflow-y-auto dark:divide-gray-800">
+          <div v-if="loadingList" class="flex items-center justify-center gap-2 py-10 text-xs text-gray-500">
+            <FwbSpinner size="4" color="blue" /> 加载中...
+          </div>
+          <div v-else-if="visibleItems.length === 0" class="py-12 text-center text-sm text-gray-500">
+            暂无符合条件的邮件
           </div>
           <div
-            v-for="it in items"
+            v-for="it in visibleItems"
             :key="it.messageId"
-            class="mail-item"
-            :class="{ active: activeDetail?.mailbox.messageId === it.messageId }"
+            class="cursor-pointer space-y-1 px-3.5 py-3 transition-colors"
+            :class="
+              activeDetail?.mailbox.messageId === it.messageId
+                ? 'bg-blue-50/80 dark:bg-blue-950/50'
+                : 'hover:bg-gray-50 dark:hover:bg-gray-800/50'
+            "
             @click="openMessage(it.messageId)"
           >
-            <div class="row--between">
-              <div class="row truncate" style="min-width: 0">
-                <span v-if="!it.isRead" class="mail-dot"></span>
-                <strong class="truncate" style="font-size: var(--fs-sm)">{{ it.message.fromName || it.message.fromAddress }}</strong>
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex min-w-0 items-center gap-1.5">
+                <span v-if="!it.isRead" class="h-2 w-2 shrink-0 rounded-full bg-blue-600"></span>
+                <span class="truncate text-xs font-semibold text-gray-900 dark:text-white">
+                  {{ it.message.fromName || it.message.fromAddress }}
+                </span>
               </div>
-              <span class="muted" style="font-size: 11px; flex-shrink: 0">{{ formatTime(it.message.sentAt) }}</span>
+              <span class="shrink-0 text-[11px] text-gray-400">{{ formatTime(it.message.sentAt) }}</span>
             </div>
-            <div class="row--between">
-              <span class="truncate" :style="{ fontWeight: it.isRead ? 400 : 600, fontSize: 'var(--fs-sm)' }">
+            <div class="flex items-center justify-between gap-2">
+              <span class="truncate text-sm text-gray-800 dark:text-gray-200" :class="{ 'font-semibold': !it.isRead }">
                 {{ it.message.subject || '(无主题)' }}
               </span>
-              <i
-                :class="it.isStarred ? 'ri-star-fill' : 'ri-star-line'"
-                :style="{ color: it.isStarred ? 'var(--c-audio)' : 'var(--c-text-faint)' }"
-                @click.stop="toggleStar(it)"
-              ></i>
+              <button type="button" class="shrink-0 text-sm" @click.stop="toggleStar(it)">
+                <i :class="it.isStarred ? 'ri-star-fill text-amber-400' : 'ri-star-line text-gray-300 dark:text-gray-600'"></i>
+              </button>
             </div>
-            <div class="row--between muted" style="font-size: var(--fs-xs)">
+            <div class="flex items-center justify-between gap-2 text-xs text-gray-500 dark:text-gray-400">
               <span class="truncate">{{ it.message.snippet || '...' }}</span>
-              <span v-if="it.message.attachmentCount > 0" class="row" style="gap: 2px; flex-shrink: 0">
-                <i class="ri-attachment-2"></i>{{ it.message.attachmentCount }}
+              <span v-if="it.message.attachmentCount > 0" class="flex shrink-0 items-center gap-0.5 text-[11px]">
+                <i class="ri-attachment-2"></i> {{ it.message.attachmentCount }}
               </span>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- 右栏：常驻阅读窗格 -->
-      <section class="mail-reader">
-        <div v-if="!activeDetail" class="muted" style="margin: auto; text-align: center; padding: 32px">
-          <i class="ri-mail-open-line" style="font-size: 36px; display: block; margin-bottom: 8px"></i>
-          选择左侧一封邮件开始阅读
+      <!-- 右栏：常驻阅读窗格（HTML 邮件跑在隔离沙箱 iframe 内） -->
+      <section class="flex min-h-0 min-w-0 flex-col">
+        <div v-if="!activeDetail" class="m-auto flex flex-col items-center gap-2 p-8 text-center text-gray-400">
+          <i class="ri-mail-open-line text-4xl"></i>
+          <span class="text-sm">选择左侧一封邮件开始阅读</span>
         </div>
+
         <template v-else>
-          <div class="mail-reader__toolbar">
-            <div class="row">
-              <button class="btn btn--sm" type="button" @click="toggleStar(activeDetail.mailbox)">
-                <i :class="activeDetail.mailbox.isStarred ? 'ri-star-fill' : 'ri-star-line'"></i>
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 px-4 py-2.5 dark:border-gray-800">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <FwbButton size="xs" color="alternative" @click="toggleStar(activeDetail.mailbox)">
+                <i :class="activeDetail.mailbox.isStarred ? 'ri-star-fill text-amber-400' : 'ri-star-line'" class="mr-1"></i>
                 {{ activeDetail.mailbox.isStarred ? '取消星标' : '标星' }}
-              </button>
-              <button class="btn btn--sm" type="button" @click="toggleRead(activeDetail.mailbox)">
+              </FwbButton>
+              <FwbButton size="xs" color="alternative" @click="toggleRead(activeDetail.mailbox)">
                 {{ activeDetail.mailbox.isRead ? '标为未读' : '标为已读' }}
-              </button>
-              <button
+              </FwbButton>
+              <FwbButton
                 v-if="activeDetail.mailbox.status === 'normal'"
-                class="btn btn--sm"
-                type="button"
+                size="xs"
+                color="alternative"
                 @click="setStatus(activeDetail.mailbox.messageId, 'archived')"
               >
                 归档
-              </button>
-              <button
+              </FwbButton>
+              <FwbButton
                 v-else
-                class="btn btn--sm"
-                type="button"
+                size="xs"
+                color="alternative"
                 @click="setStatus(activeDetail.mailbox.messageId, 'normal')"
               >
                 移回收件箱
-              </button>
-              <button class="btn btn--sm btn--danger" type="button" @click="setStatus(activeDetail.mailbox.messageId, 'released')">
-                删除
-              </button>
+              </FwbButton>
+              <FwbButton size="xs" color="red" @click="confirmDeleteMail(activeDetail.mailbox.messageId)">删除</FwbButton>
             </div>
-            <button
-              v-if="activeDetail.htmlBody && activeDetail.textBody"
-              class="btn btn--sm btn--ghost"
-              type="button"
-              @click="preferText = !preferText"
-            >
-              {{ preferText ? '切换 HTML 视图' : '查看纯文本' }}
-            </button>
+
+            <div class="flex items-center gap-1.5">
+              <FwbButton
+                v-if="activeDetail.htmlBody && !preferText"
+                size="xs"
+                color="alternative"
+                @click="lightPaperMail = !lightPaperMail"
+              >
+                {{ lightPaperMail ? '自适应暗色' : '白底信纸' }}
+              </FwbButton>
+              <FwbButton
+                v-if="activeDetail.htmlBody && activeDetail.textBody"
+                size="xs"
+                color="alternative"
+                @click="preferText = !preferText"
+              >
+                {{ preferText ? '切换 HTML' : '纯文本' }}
+              </FwbButton>
+            </div>
           </div>
 
-          <div class="mail-reader__header stack--sm">
-            <h3 style="margin: 0; font-size: var(--fs-lg)">{{ activeDetail.mailbox.message.subject || '(无主题)' }}</h3>
-            <div class="row--between" style="font-size: var(--fs-xs)">
-              <div class="row--wrap">
-                <span>发件人：<strong>{{ activeDetail.mailbox.message.fromName }}</strong> &lt;{{ activeDetail.mailbox.message.fromAddress }}&gt;</span>
-                <span v-if="activeDetail.mailbox.message.spfResult" class="badge" :class="spfBadge(activeDetail.mailbox.message.spfResult)">
-                  SPF: {{ activeDetail.mailbox.message.spfResult.toUpperCase() }}
+          <div class="space-y-1.5 border-b border-gray-200 px-5 py-3.5 dark:border-gray-800">
+            <h2 class="text-base font-bold text-gray-900 dark:text-white">{{ activeDetail.mailbox.message.subject || '(无主题)' }}</h2>
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div class="flex flex-wrap items-center gap-2 text-gray-700 dark:text-gray-300">
+                <span>
+                  发件人：<strong>{{ activeDetail.mailbox.message.fromName }}</strong> &lt;{{ activeDetail.mailbox.message.fromAddress }}&gt;
                 </span>
+                <FwbBadge v-if="activeDetail.mailbox.message.spfResult" :type="spfBadge(activeDetail.mailbox.message.spfResult)" size="xs">
+                  SPF: {{ activeDetail.mailbox.message.spfResult.toUpperCase() }}
+                </FwbBadge>
               </div>
-              <span class="muted">{{ formatDateFull(activeDetail.mailbox.message.sentAt) }}</span>
+              <span class="text-gray-500">{{ formatDateFull(activeDetail.mailbox.message.sentAt) }}</span>
             </div>
-            <div class="muted" style="font-size: var(--fs-xs)">
+            <div class="text-xs text-gray-500">
               收件人：{{ activeDetail.recipients.map((r) => r.address).join(', ') || '-' }}
             </div>
           </div>
 
-          <div class="mail-reader__body">
-            <div v-if="activeDetail.htmlBody && !preferText" v-html="sanitizedMailHtml"></div>
-            <pre v-else class="mono" style="margin: 0; white-space: pre-wrap; font-size: var(--fs-sm)">{{ activeDetail.textBody || '(空正文)' }}</pre>
+          <div class="thin-scroll flex-1 overflow-y-auto p-4">
+            <iframe
+              v-if="activeDetail.htmlBody && !preferText"
+              :srcdoc="sandboxedMailSrcdoc"
+              sandbox="allow-same-origin"
+              class="h-full min-h-[320px] w-full rounded-lg border border-gray-200 dark:border-gray-700"
+            />
+            <pre
+              v-else
+              class="whitespace-pre-wrap font-sans text-sm leading-relaxed text-gray-800 dark:text-gray-200"
+            >{{ activeDetail.textBody || '(空正文)' }}</pre>
           </div>
 
-          <div v-if="attachments.length > 0" class="mail-reader__attachments">
-            <div v-for="pt in attachments" :key="pt.id" class="att-chip">
-              <i class="ri-attachment-2" style="color: var(--c-accent)"></i>
-              <div>
-                <div style="font-weight: 500">{{ pt.fileName || `part-${pt.id}` }}</div>
-                <div class="muted" style="font-size: 11px">{{ formatBytes(pt.sizePlain) }}</div>
+          <div
+            v-if="attachments.length > 0"
+            class="flex flex-wrap gap-2.5 border-t border-gray-200 bg-gray-50 px-4 py-3 dark:border-gray-800 dark:bg-gray-900/70"
+          >
+            <div
+              v-for="pt in attachments"
+              :key="pt.id"
+              class="flex items-center gap-3 rounded-lg border border-gray-200 bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-800"
+            >
+              <FileKindIcon :name="pt.fileName || 'file.bin'" :size="20" />
+              <div class="text-xs">
+                <div class="font-medium text-gray-900 dark:text-white">{{ pt.fileName || `part-${pt.id}` }}</div>
+                <div class="text-gray-500">{{ formatBytes(pt.sizePlain) }}</div>
               </div>
-              <button class="btn btn--sm" type="button" @click="previewPart(pt)">预览</button>
-              <button class="btn btn--sm" type="button" @click="downloadPart(pt)">下载</button>
-              <button class="btn btn--sm btn--primary" type="button" @click="openSavePart(pt)">转存网盘</button>
+              <div class="flex items-center gap-1">
+                <FwbButton size="xs" color="alternative" @click="previewPart(pt)">预览</FwbButton>
+                <FwbButton size="xs" color="alternative" @click="downloadPart(pt)">下载</FwbButton>
+                <FwbButton size="xs" color="blue" @click="openSavePart(pt)">转存网盘</FwbButton>
+              </div>
             </div>
           </div>
         </template>
       </section>
     </div>
 
-    <!-- 地址绑定与解绑 Modal -->
-    <Modal :open="addrModalOpen" title="我的邮箱地址与解绑申请" @close="addrModalOpen = false">
-      <div class="stack">
-        <form class="row" @submit.prevent="bindAddress">
-          <input v-model="bindForm.localPart" class="input" required placeholder="前缀如 hello" />
-          <span>@</span>
-          <select v-model="bindForm.domain" class="select" required>
-            <option v-for="d in domains" :key="d" :value="d">{{ d }}</option>
-          </select>
-          <button class="btn btn--primary" type="submit">绑定</button>
-        </form>
+    <!-- 地址管理弹窗（内置表单，支持内联申请解绑） -->
+    <FwbModal v-if="addrModalOpen" size="lg" @close="addrModalOpen = false">
+      <template #header>
+        <div class="text-base font-semibold text-gray-900 dark:text-white">邮箱地址与解绑管理</div>
+      </template>
+      <template #body>
+        <FwbTabs v-model="addrTab" variant="underline">
+          <FwbTab name="bind" title="绑定新地址">
+            <form class="mt-3 space-y-3" @submit.prevent="bindAddress">
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto_1fr] sm:items-end">
+                <FwbInput v-model="bindForm.localPart" label="邮箱前缀" placeholder="如 hello" required />
+                <span class="hidden pb-2.5 text-gray-400 sm:inline">@</span>
+                <FwbSelect v-model="bindForm.domain" label="域名" :options="domainSelectOptions" required />
+              </div>
+              <FwbButton color="blue" type="submit">立即绑定地址</FwbButton>
+            </form>
+          </FwbTab>
 
-        <div class="stack--sm">
-          <div class="field__label">已绑定地址</div>
-          <div v-for="a in addresses" :key="a.address" class="row--between card" style="padding: 10px 12px">
-            <span class="mono">{{ a.address }}</span>
-            <button class="btn btn--sm" type="button" @click="requestUnbind(a.address)">申请解绑</button>
-          </div>
-        </div>
+          <FwbTab name="list" title="已绑定地址">
+            <div class="mt-3 space-y-2.5">
+              <div v-if="addresses.length === 0" class="py-4 text-center text-sm text-gray-500">暂无已绑定地址</div>
+              <div
+                v-for="a in addresses"
+                :key="a.address"
+                class="space-y-2 rounded-lg border border-gray-200 p-3 dark:border-gray-700"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-mono text-sm font-medium text-gray-900 dark:text-white">{{ a.address }}</span>
+                  <FwbButton size="xs" color="alternative" @click="unbindTarget = unbindTarget === a.address ? '' : a.address">
+                    申请解绑
+                  </FwbButton>
+                </div>
+                <form v-if="unbindTarget === a.address" class="flex items-center gap-2" @submit.prevent="submitUnbind(a.address)">
+                  <FwbInput v-model="unbindReason" size="sm" placeholder="填写解绑说明（可选）" class="flex-1" />
+                  <FwbButton size="sm" color="red" type="submit">提交申请</FwbButton>
+                </form>
+              </div>
+            </div>
+          </FwbTab>
 
-        <div v-if="unbindRequests.length > 0" class="stack--sm">
-          <div class="field__label">解绑审核记录</div>
-          <div v-for="u in unbindRequests" :key="u.id" class="row--between" style="font-size: var(--fs-xs)">
-            <span class="mono">{{ u.address }}</span>
-            <span class="badge">{{ u.status }}</span>
-          </div>
-        </div>
-      </div>
-    </Modal>
+          <FwbTab name="requests" title="解绑审核记录">
+            <div class="mt-3 space-y-2">
+              <div v-if="unbindRequests.length === 0" class="py-4 text-center text-sm text-gray-500">暂无记录</div>
+              <div
+                v-for="u in unbindRequests"
+                :key="u.id"
+                class="flex items-center justify-between rounded-lg border border-gray-200 px-3 py-2 text-xs dark:border-gray-700"
+              >
+                <div>
+                  <span class="font-mono font-medium">{{ u.address }}</span>
+                  <span v-if="u.reason" class="ml-2 text-gray-500">{{ u.reason }}</span>
+                </div>
+                <FwbBadge :type="u.status === 'approved' ? 'green' : u.status === 'rejected' ? 'red' : 'yellow'" size="xs">
+                  {{ u.status }}
+                </FwbBadge>
+              </div>
+            </div>
+          </FwbTab>
+        </FwbTabs>
+      </template>
+    </FwbModal>
 
     <FolderPickerModal :open="saveModal.open" title="选择附件转存目录" @close="saveModal.open = false" @confirm="confirmSavePart" />
     <PreviewModal
@@ -234,32 +316,40 @@
 
 <script setup lang="ts">
 import DOMPurify from 'dompurify'
+import { FwbBadge, FwbButton, FwbCheckbox, FwbInput, FwbModal, FwbProgress, FwbSelect, FwbSpinner, FwbTab, FwbTabs } from 'flowbite-vue'
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { api } from '../api/client'
 import type { DeliveryPlan, MailAddress, MailboxItem, MailDetailView, MailPart, MailUnbindRequest } from '../api/types'
 import AppShell from '../components/AppShell.vue'
+import FileKindIcon from '../components/FileKindIcon.vue'
 import FolderPickerModal from '../components/FolderPickerModal.vue'
-import Modal from '../components/Modal.vue'
 import PreviewModal from '../components/PreviewModal.vue'
 import { getClientJWK } from '../crypto/clientkey'
 import { downloadByPlan, preparePreviewSource } from '../delivery/transfer'
+import { confirmDialog } from '../stores/dialog'
+import { session } from '../stores/session'
 import { toast } from '../stores/toast'
 import { formatBytes, formatDateFull, formatTime } from '../utils/format'
 
 const folder = ref<'inbox' | 'starred' | 'archived'>('inbox')
 const query = ref('')
 const unreadOnly = ref(false)
+const filterAddress = ref('')
 const loadingList = ref(false)
 const items = ref<MailboxItem[]>([])
 const total = ref(0)
 const activeDetail = ref<MailDetailView | null>(null)
 const preferText = ref(false)
+const lightPaperMail = ref(true)
 
 const domains = ref<string[]>([])
 const addresses = ref<MailAddress[]>([])
 const unbindRequests = ref<MailUnbindRequest[]>([])
 const addrModalOpen = ref(false)
+const addrTab = ref('bind')
 const bindForm = reactive({ localPart: '', domain: '' })
+const unbindTarget = ref('')
+const unbindReason = ref('')
 
 const saveModal = reactive<{ open: boolean; part: MailPart | null }>({ open: false, part: null })
 const preview = reactive<{ open: boolean; part: MailPart | null; plan: DeliveryPlan | null }>({ open: false, part: null, plan: null })
@@ -267,26 +357,51 @@ const preview = reactive<{ open: boolean; part: MailPart | null; plan: DeliveryP
 const cidUrls = reactive<Record<string, string>>({})
 let cidCleanups: Array<() => void> = []
 
-function clearCidResources() {
-  for (const fn of cidCleanups) fn()
-  cidCleanups = []
-  for (const k of Object.keys(cidUrls)) delete cidUrls[k]
-}
+const domainSelectOptions = computed(() => domains.value.map((d) => ({ name: d, value: d })))
+const unreadCount = computed(() => items.value.filter((i) => !i.isRead).length)
+const visibleItems = computed(() => {
+  if (!filterAddress.value) return items.value
+  const target = filterAddress.value.toLowerCase()
+  return items.value.filter(
+    (it) =>
+      it.message.snippet.toLowerCase().includes(target) ||
+      it.message.subject.toLowerCase().includes(target) ||
+      activeDetail.value?.recipients.some((r) => r.address.toLowerCase() === target),
+  )
+})
+
+const mailLimit = computed(() => session.user?.quotas?.mail_storage ?? -1)
+const mailPct = computed(() => {
+  if (!session.user || mailLimit.value <= 0) return 0
+  return Math.min(100, Math.round((session.user.mailStorageUsed / mailLimit.value) * 100))
+})
 
 const attachments = computed(() => (activeDetail.value?.parts || []).filter((p) => p.kind === 'attachment'))
 
-const sanitizedMailHtml = computed(() => {
+const sandboxedMailSrcdoc = computed(() => {
   let html = activeDetail.value?.htmlBody || ''
   for (const [cid, url] of Object.entries(cidUrls)) {
     html = html.replaceAll(`cid:${cid}`, url)
   }
-  return DOMPurify.sanitize(html, { FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed'] })
+  const clean = DOMPurify.sanitize(html, { FORBID_TAGS: ['script', 'iframe', 'object', 'embed'] })
+  const bg = lightPaperMail.value || session.theme === 'light' ? '#ffffff' : '#111827'
+  const fg = lightPaperMail.value || session.theme === 'light' ? '#1f2937' : '#e5e7eb'
+  return `<!doctype html><html><head><meta charset="utf-8"><style>
+    body{margin:16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px;line-height:1.6;background:${bg};color:${fg};word-break:break-word}
+    img{max-width:100%;height:auto} a{color:#2563eb}
+  </style></head><body>${clean}</body></html>`
 })
 
-function spfBadge(res: string): string {
-  if (res === 'pass') return 'badge--success'
-  if (res === 'fail' || res === 'permerror') return 'badge--danger'
-  return 'badge--warn'
+function spfBadge(res: string): 'green' | 'red' | 'yellow' {
+  if (res === 'pass') return 'green'
+  if (res === 'fail' || res === 'permerror') return 'red'
+  return 'yellow'
+}
+
+function clearCidResources() {
+  for (const fn of cidCleanups) fn()
+  cidCleanups = []
+  for (const k of Object.keys(cidUrls)) delete cidUrls[k]
 }
 
 async function loadMeta() {
@@ -350,8 +465,6 @@ async function openMessage(messageId: string) {
   }
 }
 
-onUnmounted(clearCidResources)
-
 async function toggleStar(mb: MailboxItem) {
   const next = !mb.isStarred
   await api.patch(`/api/mail/messages/${mb.messageId}`, { isStarred: next })
@@ -373,6 +486,16 @@ async function setStatus(messageId: string, status: 'normal' | 'archived' | 'rel
   activeDetail.value = null
   toast.success(status === 'archived' ? '已归档' : status === 'released' ? '已删除' : '已移回收件箱')
   await loadMessages()
+}
+
+async function confirmDeleteMail(messageId: string) {
+  const ok = await confirmDialog({
+    title: '删除邮件',
+    message: '确定将此邮件移出收件箱并释放邮箱配额吗？',
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (ok) await setStatus(messageId, 'released')
 }
 
 async function previewPart(pt: MailPart, forceProxyDecrypt = false) {
@@ -431,11 +554,11 @@ async function bindAddress() {
   }
 }
 
-async function requestUnbind(address: string) {
-  const reason = window.prompt(`申请解绑 ${address}，请填写原因`)
-  if (reason === null) return
+async function submitUnbind(address: string) {
   try {
-    await api.post('/api/mail/unbind-requests', { address, reason })
+    await api.post('/api/mail/unbind-requests', { address, reason: unbindReason.value })
+    unbindTarget.value = ''
+    unbindReason.value = ''
     toast.success('解绑申请已提交，等待管理员审核')
     await loadMeta()
   } catch (e) {
@@ -447,4 +570,5 @@ onMounted(() => {
   void loadMeta()
   void loadMessages()
 })
+onUnmounted(clearCidResources)
 </script>

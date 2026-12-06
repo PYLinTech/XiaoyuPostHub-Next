@@ -1,108 +1,78 @@
 <template>
-  <div style="min-height: 100vh; display: grid; place-items: center; padding: var(--sp-5)">
-    <div class="card card--pad" style="width: 100%; max-width: 420px">
-      <div class="row--between" style="margin-bottom: var(--sp-4)">
-        <div class="row">
-          <div class="brand__logo"><i class="ri-cloud-line"></i></div>
+  <div class="flex min-h-screen items-center justify-center bg-gray-50 p-4 dark:bg-gray-950">
+    <div class="w-full max-w-md rounded-2xl border border-gray-200 bg-white p-6 shadow-sm dark:border-gray-800 dark:bg-gray-900 sm:p-8">
+      <div class="mb-5 flex items-center justify-between">
+        <div class="flex items-center gap-3">
+          <img :src="logoUrl" alt="Logo" class="h-9 w-9" />
           <div>
-            <h2 style="margin: 0; font-size: var(--fs-lg)">{{ session.setup?.siteName || 'XiaoyuPostHub' }}</h2>
-            <p class="muted" style="margin: 0; font-size: var(--fs-xs)">加密网盘与邮箱工作台</p>
+            <h1 class="text-lg font-bold text-gray-900 dark:text-white">{{ session.setup?.siteName || 'XiaoyuPostHub' }}</h1>
+            <p class="text-xs text-gray-500 dark:text-gray-400">加密网盘与域名邮箱工作台</p>
           </div>
         </div>
-        <button class="btn btn--ghost btn--icon" type="button" @click="toggleTheme">
+        <FwbButton size="sm" color="alternative" @click="toggleTheme">
           <i :class="session.theme === 'dark' ? 'ri-sun-line' : 'ri-moon-line'"></i>
-        </button>
+        </FwbButton>
       </div>
 
-      <div class="row" style="margin-bottom: var(--sp-4); background: var(--c-surface-sunken); padding: 4px; border-radius: var(--r-md)">
-        <button
-          type="button"
-          class="btn btn--sm"
-          :class="{ 'btn--primary': tab === 'login', 'btn--ghost': tab !== 'login' }"
-          style="flex: 1"
-          @click="tab = 'login'"
-        >
-          登录
-        </button>
-        <button
-          v-if="session.setup?.registerMode !== 'closed'"
-          type="button"
-          class="btn btn--sm"
-          :class="{ 'btn--primary': tab === 'register', 'btn--ghost': tab !== 'register' }"
-          style="flex: 1"
-          @click="tab = 'register'"
-        >
-          注册
-        </button>
-        <button
-          type="button"
-          class="btn btn--sm"
-          :class="{ 'btn--primary': tab === 'pickup', 'btn--ghost': tab !== 'pickup' }"
-          style="flex: 1"
-          @click="tab = 'pickup'"
-        >
-          取件码
-        </button>
-      </div>
+      <FwbTabs v-model="tab" variant="pills" class="mb-4" @update:model-value="errorMsg = ''">
+        <FwbTab name="login" title="登录">
+          <FwbAlert v-if="errorMsg" type="danger" class="mb-3">{{ errorMsg }}</FwbAlert>
+          <form class="space-y-4 pt-2" @submit.prevent="doLogin">
+            <FwbInput v-model="loginForm.account" label="账号" autocomplete="username" required placeholder="输入账号" />
+            <FwbInput v-model="loginForm.password" label="密码" type="password" autocomplete="current-password" required placeholder="输入密码" />
+            <FwbButton color="blue" size="lg" class="w-full justify-center" type="submit" :loading="busy" :disabled="busy">
+              登录
+            </FwbButton>
+          </form>
+        </FwbTab>
 
-      <form v-if="tab === 'login'" class="stack" @submit.prevent="doLogin">
-        <div class="field">
-          <label class="field__label">账号</label>
-          <input v-model="loginForm.account" class="input" autocomplete="username" required placeholder="输入账号" />
-        </div>
-        <div class="field">
-          <label class="field__label">密码</label>
-          <input v-model="loginForm.password" class="input" type="password" autocomplete="current-password" required placeholder="输入密码" />
-        </div>
-        <button class="btn btn--primary" type="submit" :disabled="busy" style="height: 40px">
-          {{ busy ? '登录中...' : '登录' }}
-        </button>
-      </form>
+        <FwbTab v-if="session.setup?.registerMode !== 'closed'" name="register" title="注册">
+          <FwbAlert v-if="errorMsg" type="danger" class="mb-3">{{ errorMsg }}</FwbAlert>
+          <form class="space-y-3.5 pt-2" @submit.prevent="doRegister">
+            <FwbInput v-model="regForm.account" label="账号（3~40 位字母/数字/._-）" required />
+            <FwbInput v-model="regForm.displayName" label="显示昵称" />
+            <FwbInput v-model="regForm.password" label="密码（至少 8 位）" type="password" minlength="8" required />
+            <FwbInput v-if="session.setup?.registerMode === 'invite'" v-model="regForm.inviteCode" label="邀请码" required placeholder="XPH-..." />
+            <FwbButton color="blue" size="lg" class="w-full justify-center" type="submit" :loading="busy" :disabled="busy">
+              创建账号并登录
+            </FwbButton>
+          </form>
+        </FwbTab>
 
-      <form v-else-if="tab === 'register'" class="stack" @submit.prevent="doRegister">
-        <div class="field">
-          <label class="field__label">账号（3~40 位字母/数字/._-）</label>
-          <input v-model="regForm.account" class="input" required />
-        </div>
-        <div class="field">
-          <label class="field__label">显示昵称</label>
-          <input v-model="regForm.displayName" class="input" />
-        </div>
-        <div class="field">
-          <label class="field__label">密码（至少 8 位）</label>
-          <input v-model="regForm.password" class="input" type="password" minlength="8" required />
-        </div>
-        <div v-if="session.setup?.registerMode === 'invite'" class="field">
-          <label class="field__label">邀请码</label>
-          <input v-model="regForm.inviteCode" class="input mono" required placeholder="XPH-..." />
-        </div>
-        <button class="btn btn--primary" type="submit" :disabled="busy" style="height: 40px">
-          {{ busy ? '注册中...' : '创建账号并登录' }}
-        </button>
-      </form>
-
-      <form v-else class="stack" @submit.prevent="doPickup">
-        <div class="field">
-          <label class="field__label">6 位数字取件码</label>
-          <input v-model="pickupCode" class="input mono" maxlength="6" required placeholder="例如 123456" style="text-align: center; font-size: var(--fs-lg); letter-spacing: 4px" />
-        </div>
-        <button class="btn btn--primary" type="submit" style="height: 40px">立即提取分享文件</button>
-      </form>
+        <FwbTab name="pickup" title="取件码">
+          <form class="space-y-4 pt-2" @submit.prevent="doPickup">
+            <FwbInput
+              v-model="pickupCode"
+              label="6 位数字取件码"
+              maxlength="6"
+              input-class="text-center font-mono text-lg tracking-[0.4em]"
+              placeholder="123456"
+              required
+            />
+            <FwbButton color="blue" size="lg" class="w-full justify-center" type="submit">
+              立即提取分享文件
+            </FwbButton>
+          </form>
+        </FwbTab>
+      </FwbTabs>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
+import { FwbAlert, FwbButton, FwbInput, FwbTab, FwbTabs } from 'flowbite-vue'
 import { reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api/client'
+import logoUrl from '../assets/logo.svg'
 import { refreshSession, session, toggleTheme } from '../stores/session'
 import { toast } from '../stores/toast'
 
 const route = useRoute()
 const router = useRouter()
-const tab = ref<'login' | 'register' | 'pickup'>(route.path === '/register' ? 'register' : 'login')
+const tab = ref(route.path === '/register' ? 'register' : 'login')
 const busy = ref(false)
+const errorMsg = ref('')
 const pickupCode = ref('')
 
 const loginForm = reactive({ account: '', password: '' })
@@ -110,13 +80,14 @@ const regForm = reactive({ account: '', displayName: '', password: '', inviteCod
 
 async function doLogin() {
   busy.value = true
+  errorMsg.value = ''
   try {
     await api.post('/api/auth/login', loginForm)
     await refreshSession()
     const next = (route.query.redirect as string) || '/files'
     await router.push(next)
   } catch (e) {
-    toast.error(e instanceof Error ? e.message : '登录失败')
+    errorMsg.value = e instanceof Error ? e.message : '登录失败'
   } finally {
     busy.value = false
   }
@@ -124,13 +95,14 @@ async function doLogin() {
 
 async function doRegister() {
   busy.value = true
+  errorMsg.value = ''
   try {
     await api.post('/api/auth/register', regForm)
     await refreshSession()
     toast.success('注册成功')
     await router.push('/files')
   } catch (e) {
-    toast.error(e instanceof Error ? e.message : '注册失败')
+    errorMsg.value = e instanceof Error ? e.message : '注册失败'
   } finally {
     busy.value = false
   }

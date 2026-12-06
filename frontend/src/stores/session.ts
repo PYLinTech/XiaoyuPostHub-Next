@@ -7,7 +7,8 @@ export type ThemeMode = 'light' | 'dark'
 const THEME_KEY = 'xph_theme'
 
 function applyTheme(theme: ThemeMode): void {
-  document.documentElement.setAttribute('data-theme', theme)
+  document.documentElement.classList.toggle('dark', theme === 'dark')
+  document.documentElement.dataset.theme = theme
   localStorage.setItem(THEME_KEY, theme)
 }
 
