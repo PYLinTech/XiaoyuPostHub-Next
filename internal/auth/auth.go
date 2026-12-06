@@ -40,6 +40,18 @@ func HashPassword(plain string) (string, error) {
 	return string(hash), nil
 }
 
+// HashSharePassword 对分享访问密码执行 bcrypt 哈希（允许 4 位及以上的短访问口令）。
+func HashSharePassword(plain string) (string, error) {
+	if len(plain) < 4 || len(plain) > 72 {
+		return "", fmt.Errorf("%w: 分享密码长度需为 4~72 个字符", ErrWeakPassword)
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(plain), bcryptCost)
+	if err != nil {
+		return "", err
+	}
+	return string(hash), nil
+}
+
 // VerifyPassword 校验明文密码是否匹配哈希。
 func VerifyPassword(hash, plain string) bool {
 	if hash == "" || plain == "" {
@@ -202,5 +214,15 @@ func (t *LoginThrottle) RecordFailure(key string, now time.Time) time.Duration {
 func (t *LoginThrottle) Reset(key string) {
 	t.mu.Lock()
 	delete(t.entries, key)
+	t.mu.Unlock()
+}
+
+// SetMaxWait 动态调整最大登录退避时间。
+func (t *LoginThrottle) SetMaxWait(d time.Duration) {
+	if d <= 0 {
+		d = 30 * time.Second
+	}
+	t.mu.Lock()
+	t.maxWait = d
 	t.mu.Unlock()
 }

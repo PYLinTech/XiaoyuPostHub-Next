@@ -1,0 +1,650 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"time"
+)
+
+type MailDomain struct {
+	Domain    string `json:"domain"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+type GroupMailDomain struct {
+	GroupName      string `json:"groupName"`
+	Domain         string `json:"domain"`
+	ReceiveEnabled bool   `json:"receiveEnabled"`
+	CreatedAt      int64  `json:"createdAt"`
+	UpdatedAt      int64  `json:"updatedAt"`
+}
+
+type MailAddress struct {
+	Address   string `json:"address"`
+	LocalPart string `json:"localPart"`
+	Domain    string `json:"domain"`
+	UserID    int64  `json:"userId"`
+	Status    string `json:"status"`
+	CreatedAt int64  `json:"createdAt"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+type MailUnbindRequest struct {
+	ID         int64  `json:"id"`
+	Address    string `json:"address"`
+	UserID     int64  `json:"userId"`
+	Status     string `json:"status"`
+	Reason     string `json:"reason"`
+	Note       string `json:"note"`
+	ReviewedBy int64  `json:"reviewedBy"`
+	CreatedAt  int64  `json:"createdAt"`
+	ReviewedAt int64  `json:"reviewedAt"`
+}
+
+type MailMessage struct {
+	ID              string `json:"id"`
+	MessageID       string `json:"messageId"`
+	FromName        string `json:"fromName"`
+	FromAddress     string `json:"fromAddress"`
+	Subject         string `json:"subject"`
+	Snippet         string `json:"snippet"`
+	SentAt          int64  `json:"sentAt"`
+	CreatedAt       int64  `json:"createdAt"`
+	ThreadRoot      string `json:"threadRoot"`
+	InReplyTo       string `json:"inReplyTo"`
+	SizePlain       int64  `json:"sizePlain"`
+	AttachmentCount int    `json:"attachmentCount"`
+	SPFResult       string `json:"spfResult"`
+}
+
+type MailRecipient struct {
+	ID        int64  `json:"id"`
+	MessageID string `json:"messageId"`
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+	Address   string `json:"address"`
+	Seq       int    `json:"seq"`
+}
+
+type MailPart struct {
+	ID           int64  `json:"id"`
+	MessageID    string `json:"messageId"`
+	Seq          int    `json:"seq"`
+	Kind         string `json:"kind"`
+	FileName     string `json:"fileName"`
+	ContentType  string `json:"contentType"`
+	ContentID    string `json:"contentId"`
+	SizePlain    int64  `json:"sizePlain"`
+	FileChecksum string `json:"fileChecksum"`
+}
+
+type MailboxItem struct {
+	ID           int64       `json:"id"`
+	MessageID    string      `json:"messageId"`
+	UserID       int64       `json:"userId"`
+	Role         string      `json:"role"`
+	IsRead       bool        `json:"isRead"`
+	IsStarred    bool        `json:"isStarred"`
+	Status       string      `json:"status"`
+	ChargedBytes int64       `json:"chargedBytes"`
+	ArchivedAt   int64       `json:"archivedAt"`
+	PurgeAt      int64       `json:"purgeAt"`
+	CreatedAt    int64       `json:"createdAt"`
+	Message      MailMessage `json:"message"`
+}
+
+func (db *DB) CreateMailDomain(ctx context.Context, domain string) error {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	_, err := db.write.ExecContext(ctx, `INSERT INTO mail_domains (domain, created_at) VALUES (?, ?)`, domain, time.Now().Unix())
+	if err != nil && isUniqueConstraint(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (db *DB) ListMailDomains(ctx context.Context) ([]MailDomain, error) {
+	rows, err := db.read.QueryContext(ctx, `SELECT domain, created_at FROM mail_domains ORDER BY domain ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MailDomain
+	for rows.Next() {
+		var d MailDomain
+		if err := rows.Scan(&d.Domain, &d.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (db *DB) DeleteMailDomain(ctx context.Context, domain string) error {
+	var cnt int
+	if err := db.read.QueryRowContext(ctx, `SELECT COUNT(1) FROM mail_addresses WHERE domain = ?`, domain).Scan(&cnt); err != nil {
+		return err
+	}
+	if cnt > 0 {
+		return ErrConflict
+	}
+	res, err := db.write.ExecContext(ctx, `DELETE FROM mail_domains WHERE domain = ?`, domain)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (db *DB) SetGroupMailDomain(ctx context.Context, groupName, domain string, receiveEnabled bool) error {
+	now := time.Now().Unix()
+	_, err := db.write.ExecContext(ctx, `
+		INSERT INTO group_mail_domains (group_name, domain, receive_enabled, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(group_name, domain) DO UPDATE SET
+			receive_enabled = excluded.receive_enabled,
+			updated_at = excluded.updated_at`,
+		groupName, strings.ToLower(strings.TrimSpace(domain)), boolToInt(receiveEnabled), now, now,
+	)
+	return err
+}
+
+func (db *DB) ListGroupMailDomains(ctx context.Context, groupName string) ([]GroupMailDomain, error) {
+	rows, err := db.read.QueryContext(ctx, `
+		SELECT group_name, domain, receive_enabled, created_at, updated_at
+		FROM group_mail_domains WHERE (? = '' OR group_name = ?) ORDER BY group_name ASC, domain ASC`, groupName, groupName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []GroupMailDomain
+	for rows.Next() {
+		var item GroupMailDomain
+		var en int
+		if err := rows.Scan(&item.GroupName, &item.Domain, &en, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		item.ReceiveEnabled = en == 1
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (db *DB) BindMailAddress(ctx context.Context, userID int64, localPart, domain string) (MailAddress, error) {
+	localPart = strings.ToLower(strings.TrimSpace(localPart))
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	address := localPart + "@" + domain
+	now := time.Now().Unix()
+	_, err := db.write.ExecContext(ctx, `
+		INSERT INTO mail_addresses (address, local_part, domain, user_id, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, 'active', ?, ?)`, address, localPart, domain, userID, now, now)
+	if err != nil {
+		if isUniqueConstraint(err) {
+			return MailAddress{}, ErrConflict
+		}
+		return MailAddress{}, err
+	}
+	return MailAddress{
+		Address: address, LocalPart: localPart, Domain: domain, UserID: userID,
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}, nil
+}
+
+func (db *DB) GetMailAddress(ctx context.Context, address string) (MailAddress, error) {
+	var a MailAddress
+	err := db.read.QueryRowContext(ctx, `
+		SELECT address, local_part, domain, user_id, status, created_at, updated_at
+		FROM mail_addresses WHERE address = ?`, strings.ToLower(strings.TrimSpace(address)),
+	).Scan(&a.Address, &a.LocalPart, &a.Domain, &a.UserID, &a.Status, &a.CreatedAt, &a.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return MailAddress{}, ErrNotFound
+		}
+		return MailAddress{}, err
+	}
+	return a, nil
+}
+
+func (db *DB) ListMailAddressesByUser(ctx context.Context, userID int64) ([]MailAddress, error) {
+	rows, err := db.read.QueryContext(ctx, `
+		SELECT address, local_part, domain, user_id, status, created_at, updated_at
+		FROM mail_addresses WHERE (? <= 0 OR user_id = ?) ORDER BY created_at DESC`, userID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MailAddress
+	for rows.Next() {
+		var a MailAddress
+		if err := rows.Scan(&a.Address, &a.LocalPart, &a.Domain, &a.UserID, &a.Status, &a.CreatedAt, &a.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (db *DB) UpdateMailAddressStatus(ctx context.Context, address, status string) error {
+	res, err := db.write.ExecContext(ctx, `
+		UPDATE mail_addresses SET status = ?, updated_at = ? WHERE address = ?`,
+		status, time.Now().Unix(), strings.ToLower(strings.TrimSpace(address)))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (db *DB) DeleteMailAddress(ctx context.Context, address string) error {
+	res, err := db.write.ExecContext(ctx, `DELETE FROM mail_addresses WHERE address = ?`, strings.ToLower(strings.TrimSpace(address)))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (db *DB) CreateUnbindRequest(ctx context.Context, userID int64, address, reason string) (MailUnbindRequest, error) {
+	now := time.Now().Unix()
+	address = strings.ToLower(strings.TrimSpace(address))
+	res, err := db.write.ExecContext(ctx, `
+		INSERT INTO mail_unbind_requests (address, user_id, status, reason, note, reviewed_by, created_at, reviewed_at)
+		VALUES (?, ?, 'pending', ?, '', 0, ?, 0)`, address, userID, reason, now)
+	if err != nil {
+		return MailUnbindRequest{}, err
+	}
+	id, _ := res.LastInsertId()
+	return MailUnbindRequest{ID: id, Address: address, UserID: userID, Status: "pending", Reason: reason, CreatedAt: now}, nil
+}
+
+func (db *DB) ListUnbindRequests(ctx context.Context, userID int64, status string) ([]MailUnbindRequest, error) {
+	rows, err := db.read.QueryContext(ctx, `
+		SELECT id, address, user_id, status, reason, note, reviewed_by, created_at, reviewed_at
+		FROM mail_unbind_requests
+		WHERE (? <= 0 OR user_id = ?) AND (? = '' OR status = ?)
+		ORDER BY id DESC`, userID, userID, status, status)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MailUnbindRequest
+	for rows.Next() {
+		var r MailUnbindRequest
+		if err := rows.Scan(&r.ID, &r.Address, &r.UserID, &r.Status, &r.Reason, &r.Note, &r.ReviewedBy, &r.CreatedAt, &r.ReviewedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (db *DB) ReviewUnbindRequest(ctx context.Context, id int64, approve bool, reviewerID int64, note string) error {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var address, curStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT address, status FROM mail_unbind_requests WHERE id = ?`, id).Scan(&address, &curStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if curStatus != "pending" {
+		return ErrConflict
+	}
+	nextStatus := "rejected"
+	if approve {
+		nextStatus = "approved"
+	}
+	now := time.Now().Unix()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE mail_unbind_requests SET status = ?, note = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?`,
+		nextStatus, note, reviewerID, now, id); err != nil {
+		return err
+	}
+	if approve {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM mail_addresses WHERE address = ?`, address); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// FindMessageByRFCID 根据 RFC Message-ID 查找已落库邮件（用于 SMTP 幂等去重）。
+func (db *DB) FindMessageByRFCID(ctx context.Context, rfcMsgID string) (MailMessage, error) {
+	var m MailMessage
+	err := db.read.QueryRowContext(ctx, `
+		SELECT id, message_id, from_name, from_address, subject, snippet, sent_at, created_at, thread_root, in_reply_to, size_plain, attachment_count, spf_result
+		FROM mail_messages WHERE message_id = ? LIMIT 1`, rfcMsgID).Scan(
+		&m.ID, &m.MessageID, &m.FromName, &m.FromAddress, &m.Subject, &m.Snippet, &m.SentAt, &m.CreatedAt,
+		&m.ThreadRoot, &m.InReplyTo, &m.SizePlain, &m.AttachmentCount, &m.SPFResult,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return MailMessage{}, ErrNotFound
+		}
+		return MailMessage{}, err
+	}
+	return m, nil
+}
+
+// StoreInboundMailTx 在单事务内写入 mail_messages, mail_message_recipients, mail_parts 并投递 mailboxes；同时递增 files.ref_count。
+func (db *DB) StoreInboundMailTx(ctx context.Context, msg MailMessage, recips []MailRecipient, parts []MailPart, userIDs []int64) (MailMessage, error) {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return MailMessage{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().Unix()
+	if msg.ID == "" {
+		msg.ID = NewID("msg")
+	}
+	if msg.CreatedAt == 0 {
+		msg.CreatedAt = now
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO mail_messages (id, message_id, from_name, from_address, subject, snippet, sent_at, created_at, thread_root, in_reply_to, size_plain, attachment_count, spf_result)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		msg.ID, msg.MessageID, msg.FromName, msg.FromAddress, msg.Subject, msg.Snippet,
+		msg.SentAt, msg.CreatedAt, msg.ThreadRoot, msg.InReplyTo, msg.SizePlain, msg.AttachmentCount, msg.SPFResult,
+	); err != nil {
+		return MailMessage{}, err
+	}
+
+	for _, r := range recips {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO mail_message_recipients (message_id, kind, name, address, seq)
+			VALUES (?, ?, ?, ?, ?)`,
+			msg.ID, r.Kind, r.Name, r.Address, r.Seq,
+		); err != nil {
+			return MailMessage{}, err
+		}
+	}
+
+	for _, p := range parts {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO mail_parts (message_id, seq, kind, file_name, content_type, content_id, size_plain, file_checksum)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			msg.ID, p.Seq, p.Kind, p.FileName, p.ContentType, p.ContentID, p.SizePlain, p.FileChecksum,
+		); err != nil {
+			return MailMessage{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE files SET ref_count = ref_count + 1, status = CASE WHEN status = ? THEN ? ELSE status END, archive_purge_at = 0, updated_at = ?
+			WHERE checksum = ?`, FileArchive, FileNormal, now, p.FileChecksum,
+		); err != nil {
+			return MailMessage{}, err
+		}
+	}
+
+	seenUser := make(map[int64]bool, len(userIDs))
+	for _, uid := range userIDs {
+		if uid <= 0 || seenUser[uid] {
+			continue
+		}
+		seenUser[uid] = true
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO mailboxes (message_id, user_id, role, is_read, is_starred, status, charged_bytes, archived_at, purge_at, created_at)
+			VALUES (?, ?, 'inbox', 0, 0, 'normal', ?, 0, 0, ?)`,
+			msg.ID, uid, msg.SizePlain, now,
+		); err != nil {
+			return MailMessage{}, err
+		}
+	}
+	return msg, tx.Commit()
+}
+
+func (db *DB) EnsureMailboxDelivery(ctx context.Context, messageID string, userID int64, chargedBytes int64) error {
+	_, err := db.write.ExecContext(ctx, `
+		INSERT OR IGNORE INTO mailboxes (message_id, user_id, role, is_read, is_starred, status, charged_bytes, archived_at, purge_at, created_at)
+		VALUES (?, ?, 'inbox', 0, 0, 'normal', ?, 0, 0, ?)`,
+		messageID, userID, chargedBytes, time.Now().Unix(),
+	)
+	return err
+}
+
+func (db *DB) UserMailStorageUsed(ctx context.Context, userID int64) (int64, error) {
+	var total int64
+	err := db.read.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(charged_bytes), 0) FROM mailboxes WHERE user_id = ? AND status IN ('normal', 'archived')`,
+		userID).Scan(&total)
+	return total, err
+}
+
+func (db *DB) ListMailboxMessages(ctx context.Context, userID int64, status string, starredOnly, unreadOnly bool, query string, limit, offset int) ([]MailboxItem, int64, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	like := "%" + strings.TrimSpace(query) + "%"
+	var total int64
+	if err := db.read.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM mailboxes mb
+		JOIN mail_messages mm ON mm.id = mb.message_id
+		WHERE mb.user_id = ?
+			AND (? = '' OR mb.status = ?)
+			AND (? = 0 OR mb.is_starred = 1)
+			AND (? = 0 OR mb.is_read = 0)
+			AND (? = '%%' OR mm.subject LIKE ? OR mm.from_address LIKE ? OR mm.snippet LIKE ?)`,
+		userID, status, status, boolToInt(starredOnly), boolToInt(unreadOnly), like, like, like, like,
+	).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := db.read.QueryContext(ctx, `
+		SELECT mb.id, mb.message_id, mb.user_id, mb.role, mb.is_read, mb.is_starred, mb.status, mb.charged_bytes, mb.archived_at, mb.purge_at, mb.created_at,
+			mm.id, mm.message_id, mm.from_name, mm.from_address, mm.subject, mm.snippet, mm.sent_at, mm.created_at, mm.thread_root, mm.in_reply_to, mm.size_plain, mm.attachment_count, mm.spf_result
+		FROM mailboxes mb
+		JOIN mail_messages mm ON mm.id = mb.message_id
+		WHERE mb.user_id = ?
+			AND (? = '' OR mb.status = ?)
+			AND (? = 0 OR mb.is_starred = 1)
+			AND (? = 0 OR mb.is_read = 0)
+			AND (? = '%%' OR mm.subject LIKE ? OR mm.from_address LIKE ? OR mm.snippet LIKE ?)
+		ORDER BY mm.sent_at DESC, mb.id DESC
+		LIMIT ? OFFSET ?`,
+		userID, status, status, boolToInt(starredOnly), boolToInt(unreadOnly), like, like, like, like, limit, offset,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var out []MailboxItem
+	for rows.Next() {
+		var it MailboxItem
+		var isRead, isStar int
+		if err := rows.Scan(
+			&it.ID, &it.MessageID, &it.UserID, &it.Role, &isRead, &isStar, &it.Status, &it.ChargedBytes, &it.ArchivedAt, &it.PurgeAt, &it.CreatedAt,
+			&it.Message.ID, &it.Message.MessageID, &it.Message.FromName, &it.Message.FromAddress, &it.Message.Subject, &it.Message.Snippet,
+			&it.Message.SentAt, &it.Message.CreatedAt, &it.Message.ThreadRoot, &it.Message.InReplyTo, &it.Message.SizePlain, &it.Message.AttachmentCount, &it.Message.SPFResult,
+		); err != nil {
+			return nil, 0, err
+		}
+		it.IsRead = isRead == 1
+		it.IsStarred = isStar == 1
+		out = append(out, it)
+	}
+	return out, total, rows.Err()
+}
+
+func (db *DB) GetMailboxDetail(ctx context.Context, userID int64, messageID string) (MailboxItem, []MailRecipient, []MailPart, error) {
+	var it MailboxItem
+	var isRead, isStar int
+	err := db.read.QueryRowContext(ctx, `
+		SELECT mb.id, mb.message_id, mb.user_id, mb.role, mb.is_read, mb.is_starred, mb.status, mb.charged_bytes, mb.archived_at, mb.purge_at, mb.created_at,
+			mm.id, mm.message_id, mm.from_name, mm.from_address, mm.subject, mm.snippet, mm.sent_at, mm.created_at, mm.thread_root, mm.in_reply_to, mm.size_plain, mm.attachment_count, mm.spf_result
+		FROM mailboxes mb
+		JOIN mail_messages mm ON mm.id = mb.message_id
+		WHERE mb.user_id = ? AND mb.message_id = ?`, userID, messageID,
+	).Scan(
+		&it.ID, &it.MessageID, &it.UserID, &it.Role, &isRead, &isStar, &it.Status, &it.ChargedBytes, &it.ArchivedAt, &it.PurgeAt, &it.CreatedAt,
+		&it.Message.ID, &it.Message.MessageID, &it.Message.FromName, &it.Message.FromAddress, &it.Message.Subject, &it.Message.Snippet,
+		&it.Message.SentAt, &it.Message.CreatedAt, &it.Message.ThreadRoot, &it.Message.InReplyTo, &it.Message.SizePlain, &it.Message.AttachmentCount, &it.Message.SPFResult,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return MailboxItem{}, nil, nil, ErrNotFound
+		}
+		return MailboxItem{}, nil, nil, err
+	}
+	it.IsRead = isRead == 1
+	it.IsStarred = isStar == 1
+
+	rRows, err := db.read.QueryContext(ctx, `
+		SELECT id, message_id, kind, name, address, seq FROM mail_message_recipients WHERE message_id = ? ORDER BY seq ASC`, messageID)
+	if err != nil {
+		return MailboxItem{}, nil, nil, err
+	}
+	defer rRows.Close()
+	var recips []MailRecipient
+	for rRows.Next() {
+		var r MailRecipient
+		if err := rRows.Scan(&r.ID, &r.MessageID, &r.Kind, &r.Name, &r.Address, &r.Seq); err != nil {
+			return MailboxItem{}, nil, nil, err
+		}
+		recips = append(recips, r)
+	}
+
+	pRows, err := db.read.QueryContext(ctx, `
+		SELECT id, message_id, seq, kind, file_name, content_type, content_id, size_plain, file_checksum
+		FROM mail_parts WHERE message_id = ? ORDER BY seq ASC`, messageID)
+	if err != nil {
+		return MailboxItem{}, nil, nil, err
+	}
+	defer pRows.Close()
+	var parts []MailPart
+	for pRows.Next() {
+		var p MailPart
+		if err := pRows.Scan(&p.ID, &p.MessageID, &p.Seq, &p.Kind, &p.FileName, &p.ContentType, &p.ContentID, &p.SizePlain, &p.FileChecksum); err != nil {
+			return MailboxItem{}, nil, nil, err
+		}
+		parts = append(parts, p)
+	}
+	return it, recips, parts, nil
+}
+
+func (db *DB) GetMailPartForUser(ctx context.Context, userID int64, messageID string, partID int64) (MailPart, error) {
+	var p MailPart
+	err := db.read.QueryRowContext(ctx, `
+		SELECT mp.id, mp.message_id, mp.seq, mp.kind, mp.file_name, mp.content_type, mp.content_id, mp.size_plain, mp.file_checksum
+		FROM mail_parts mp
+		JOIN mailboxes mb ON mb.message_id = mp.message_id
+		WHERE mb.user_id = ? AND mp.message_id = ? AND mp.id = ? AND mb.status != 'released'`,
+		userID, messageID, partID,
+	).Scan(&p.ID, &p.MessageID, &p.Seq, &p.Kind, &p.FileName, &p.ContentType, &p.ContentID, &p.SizePlain, &p.FileChecksum)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return MailPart{}, ErrNotFound
+		}
+		return MailPart{}, err
+	}
+	return p, nil
+}
+
+func (db *DB) UpdateMailboxFlags(ctx context.Context, userID int64, messageID string, isRead, isStarred *bool) error {
+	if isRead != nil {
+		res, err := db.write.ExecContext(ctx, `UPDATE mailboxes SET is_read = ? WHERE user_id = ? AND message_id = ?`, boolToInt(*isRead), userID, messageID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+	}
+	if isStarred != nil {
+		res, err := db.write.ExecContext(ctx, `UPDATE mailboxes SET is_starred = ? WHERE user_id = ? AND message_id = ?`, boolToInt(*isStarred), userID, messageID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+	}
+	return nil
+}
+
+func (db *DB) UpdateMailboxStatus(ctx context.Context, userID int64, messageID, status string, purgeDays int) error {
+	now := time.Now().Unix()
+	var archivedAt, purgeAt int64
+	if status == "archived" {
+		archivedAt = now
+		if purgeDays > 0 {
+			purgeAt = now + int64(purgeDays)*86400
+		} else {
+			purgeAt = now
+		}
+	}
+	res, err := db.write.ExecContext(ctx, `
+		UPDATE mailboxes SET status = ?, archived_at = ?, purge_at = ?
+		WHERE user_id = ? AND message_id = ?`, status, archivedAt, purgeAt, userID, messageID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// PurgeDueMailboxes 清理已到期的 archived 邮件记录，并在没有剩余非 released 收件箱引用时释放 mail_parts 及 files.ref_count。
+func (db *DB) PurgeDueMailboxes(ctx context.Context, now int64, retentionDays int) (int64, error) {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE mailboxes SET status = 'released', charged_bytes = 0
+		WHERE status = 'archived' AND purge_at > 0 AND purge_at <= ?`, now)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+
+	// 找出所有邮箱均已 released 且仍有 mail_parts 的邮件
+	rows, err := tx.QueryContext(ctx, `
+		SELECT mp.file_checksum, mm.id
+		FROM mail_messages mm
+		JOIN mail_parts mp ON mp.message_id = mm.id
+		WHERE NOT EXISTS (
+			SELECT 1 FROM mailboxes mb WHERE mb.message_id = mm.id AND mb.status != 'released'
+		)`)
+	if err != nil {
+		return 0, err
+	}
+	type pair struct{ cs, msgID string }
+	var toRelease []pair
+	for rows.Next() {
+		var p pair
+		if err := rows.Scan(&p.cs, &p.msgID); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		toRelease = append(toRelease, p)
+	}
+	_ = rows.Close()
+
+	seenMsg := map[string]bool{}
+	for _, p := range toRelease {
+		if err := decrFileRefTx(ctx, tx, p.cs, retentionDays); err != nil {
+			return 0, err
+		}
+		if !seenMsg[p.msgID] {
+			seenMsg[p.msgID] = true
+			if _, err := tx.ExecContext(ctx, `DELETE FROM mail_parts WHERE message_id = ?`, p.msgID); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return n, tx.Commit()
+}
