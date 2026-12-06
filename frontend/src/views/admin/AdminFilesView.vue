@@ -1,95 +1,111 @@
 <template>
   <AdminLayout>
-    <FwbTabs v-model="tab" variant="underline">
-      <FwbTab name="files" title="物理对象池">
-        <div class="mt-3 space-y-3">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2">
-              <div class="w-56">
-                <FwbInput v-model="fileQ" size="sm" placeholder="按 checksum / 对象键过滤..." @keydown.enter="loadFiles" />
-              </div>
-              <div class="w-48">
-                <FwbSelect v-model="storageFilter" size="sm" :options="storageFilterOptions" @update:model-value="loadFiles" />
-              </div>
+    <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <header class="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-gray-200 px-4 dark:border-gray-800">
+        <div class="flex items-center gap-1 rounded-lg bg-gray-100 p-0.5 dark:bg-gray-800">
+          <button
+            type="button"
+            class="rounded-md px-3 py-1 text-xs font-medium transition-colors"
+            :class="tab === 'files' ? 'bg-white text-gray-900 shadow-2xs dark:bg-gray-700 dark:text-white' : 'text-gray-600 hover:text-gray-900 dark:text-gray-400'"
+            @click="tab = 'files'"
+          >
+            物理对象池 ({{ files.length }})
+          </button>
+          <button
+            type="button"
+            class="rounded-md px-3 py-1 text-xs font-medium transition-colors"
+            :class="tab === 'archive' ? 'bg-white text-gray-900 shadow-2xs dark:bg-gray-700 dark:text-white' : 'text-gray-600 hover:text-gray-900 dark:text-gray-400'"
+            @click="tab = 'archive'"
+          >
+            全站归档回收 ({{ archive.length }})
+          </button>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <template v-if="tab === 'files'">
+            <div class="w-40 sm:w-52">
+              <FwbInput v-model="fileQ" size="sm" placeholder="checksum / 对象键..." @keydown.enter="loadFiles" />
             </div>
-            <FwbButton size="sm" color="alternative" @click="loadFiles">刷新</FwbButton>
-          </div>
-
-          <div class="overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-xs dark:border-gray-800 dark:bg-gray-900">
-            <table class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
-              <thead class="border-b border-gray-200 bg-gray-50 text-xs font-semibold text-gray-500 uppercase dark:border-gray-800 dark:bg-gray-800/60">
-                <tr>
-                  <th class="px-4 py-3">Checksum / ObjectKey</th>
-                  <th class="px-3 py-3">存储池</th>
-                  <th class="px-3 py-3">明文 / 密文</th>
-                  <th class="px-3 py-3">引用</th>
-                  <th class="px-3 py-3">状态</th>
-                  <th class="px-4 py-3 text-right">操作</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
-                <tr v-for="f in files" :key="f.Checksum" class="hover:bg-gray-50 dark:hover:bg-gray-800/40">
-                  <td class="px-4 py-2.5">
-                    <div class="font-mono text-xs text-gray-900 dark:text-white">{{ f.Checksum.slice(0, 20) }}...</div>
-                    <div class="font-mono text-[11px] text-gray-500">{{ f.ObjectKey }}</div>
-                  </td>
-                  <td class="px-3 py-2.5 font-mono text-xs">{{ f.StorageID }}</td>
-                  <td class="px-3 py-2.5 text-xs text-gray-500">{{ formatBytes(f.SizePlain) }} / {{ formatBytes(f.SizeWire) }}</td>
-                  <td class="px-3 py-2.5 text-xs">{{ f.RefCount }}</td>
-                  <td class="px-3 py-2.5">
-                    <FwbBadge :type="f.Status === 1 ? 'green' : f.Status === 2 ? 'red' : 'yellow'" size="xs">
-                      {{ statusLabel(f.Status) }}
-                    </FwbBadge>
-                  </td>
-                  <td class="px-4 py-2.5 text-right">
-                    <div class="inline-flex gap-1.5">
-                      <FwbButton size="xs" color="alternative" @click="toggleDisable(f)">{{ f.Status === 2 ? '解封' : '封禁' }}</FwbButton>
-                      <FwbButton v-if="f.RefCount === 0 && f.Status !== 4" size="xs" color="red" @click="purgeFile(f.Checksum)">
-                        彻底删除
-                      </FwbButton>
-                    </div>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+            <div class="hidden w-40 sm:block">
+              <FwbSelect v-model="storageFilter" size="sm" :options="storageFilterOptions" @update:model-value="loadFiles" />
+            </div>
+            <FwbButton size="xs" color="alternative" @click="loadFiles">刷新</FwbButton>
+          </template>
+          <template v-else>
+            <FwbButton size="xs" color="alternative" @click="loadAll">刷新</FwbButton>
+          </template>
         </div>
-      </FwbTab>
+      </header>
 
-      <FwbTab name="archive" title="全站归档回收">
-        <div class="mt-3 overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-xs dark:border-gray-800 dark:bg-gray-900">
-          <table class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
-            <thead class="border-b border-gray-200 bg-gray-50 text-xs font-semibold text-gray-500 uppercase dark:border-gray-800 dark:bg-gray-800/60">
-              <tr>
-                <th class="px-4 py-3">用户</th>
-                <th class="px-3 py-3">节点名称</th>
-                <th class="px-3 py-3">原路径</th>
-                <th class="px-3 py-3">大小</th>
-                <th class="px-3 py-3">状态</th>
-                <th class="px-4 py-3 text-right">操作</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
-              <tr v-for="b in archive" :key="b.id" class="hover:bg-gray-50 dark:hover:bg-gray-800/40">
-                <td class="px-4 py-2.5">{{ b.userAccount }}</td>
-                <td class="px-3 py-2.5 font-medium text-gray-900 dark:text-white">{{ b.rootName }}</td>
-                <td class="px-3 py-2.5 font-mono text-xs text-gray-500">{{ b.rootPath }}</td>
-                <td class="px-3 py-2.5 text-xs text-gray-500">{{ formatBytes(b.sizeTotal) }}</td>
-                <td class="px-3 py-2.5"><FwbBadge type="default" size="xs">{{ b.state === 1 ? '保留期' : '已清理' }}</FwbBadge></td>
-                <td class="px-4 py-2.5 text-right">
-                  <FwbButton v-if="b.state === 1" size="xs" color="blue" @click="restoreArchive(b.id)">代为恢复</FwbButton>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </FwbTab>
-    </FwbTabs>
+      <div class="thin-scroll flex-1 overflow-auto">
+        <table v-if="tab === 'files'" class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
+          <thead class="sticky top-0 z-10 border-b border-gray-200 bg-gray-50/95 text-xs font-semibold text-gray-500 uppercase backdrop-blur dark:border-gray-800 dark:bg-gray-900/95 dark:text-gray-400">
+            <tr>
+              <th class="px-4 py-2.5">Checksum / ObjectKey</th>
+              <th class="px-3 py-2.5">存储池</th>
+              <th class="px-3 py-2.5">明文 / 密文</th>
+              <th class="px-3 py-2.5">引用</th>
+              <th class="px-3 py-2.5">状态</th>
+              <th class="px-4 py-2.5 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
+            <tr v-for="f in files" :key="f.Checksum" class="hover:bg-gray-50 dark:hover:bg-gray-800/40">
+              <td class="px-4 py-2">
+                <div class="font-mono text-xs text-gray-900 dark:text-white">{{ f.Checksum.slice(0, 20) }}...</div>
+                <div class="font-mono text-[11px] text-gray-500">{{ f.ObjectKey }}</div>
+              </td>
+              <td class="px-3 py-2 font-mono text-xs">{{ f.StorageID }}</td>
+              <td class="px-3 py-2 text-xs text-gray-500">{{ formatBytes(f.SizePlain) }} / {{ formatBytes(f.SizeWire) }}</td>
+              <td class="px-3 py-2 text-xs">{{ f.RefCount }}</td>
+              <td class="px-3 py-2">
+                <FwbBadge :type="f.Status === 1 ? 'green' : f.Status === 2 ? 'red' : 'yellow'" size="xs">
+                  {{ statusLabel(f.Status) }}
+                </FwbBadge>
+              </td>
+              <td class="px-4 py-2 text-right">
+                <div class="inline-flex gap-1.5">
+                  <FwbButton size="xs" color="alternative" @click="toggleDisable(f)">{{ f.Status === 2 ? '解封' : '封禁' }}</FwbButton>
+                  <FwbButton v-if="f.RefCount === 0 && f.Status !== 4" size="xs" color="red" @click="purgeFile(f.Checksum)">
+                    彻底删除
+                  </FwbButton>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <table v-else class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
+          <thead class="sticky top-0 z-10 border-b border-gray-200 bg-gray-50/95 text-xs font-semibold text-gray-500 uppercase backdrop-blur dark:border-gray-800 dark:bg-gray-900/95 dark:text-gray-400">
+            <tr>
+              <th class="px-4 py-2.5">用户</th>
+              <th class="px-3 py-2.5">节点名称</th>
+              <th class="px-3 py-2.5">原路径</th>
+              <th class="px-3 py-2.5">大小</th>
+              <th class="px-3 py-2.5">状态</th>
+              <th class="px-4 py-2.5 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
+            <tr v-for="b in archive" :key="b.id" class="hover:bg-gray-50 dark:hover:bg-gray-800/40">
+              <td class="px-4 py-2">{{ b.userAccount }}</td>
+              <td class="px-3 py-2 font-medium text-gray-900 dark:text-white">{{ b.rootName }}</td>
+              <td class="px-3 py-2 font-mono text-xs text-gray-500">{{ b.rootPath }}</td>
+              <td class="px-3 py-2 text-xs text-gray-500">{{ formatBytes(b.sizeTotal) }}</td>
+              <td class="px-3 py-2"><FwbBadge type="default" size="xs">{{ b.state === 1 ? '保留期' : '已清理' }}</FwbBadge></td>
+              <td class="px-4 py-2 text-right">
+                <FwbButton v-if="b.state === 1" size="xs" color="blue" @click="restoreArchive(b.id)">代为恢复</FwbButton>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
   </AdminLayout>
 </template>
 
 <script setup lang="ts">
-import { FwbBadge, FwbButton, FwbInput, FwbSelect, FwbTab, FwbTabs } from 'flowbite-vue'
+import { FwbBadge, FwbButton, FwbInput, FwbSelect } from 'flowbite-vue'
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../../api/client'
 import type { AdminFileRecord, ArchiveBatch, StoragePoolView } from '../../api/types'
@@ -98,7 +114,7 @@ import { toast } from '../../stores/toast'
 import { formatBytes } from '../../utils/format'
 import AdminLayout from './AdminLayout.vue'
 
-const tab = ref('files')
+const tab = ref<'files' | 'archive'>('files')
 const storageFilter = ref('')
 const fileQ = ref('')
 const pools = ref<StoragePoolView[]>([])

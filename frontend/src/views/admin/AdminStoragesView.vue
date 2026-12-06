@@ -1,68 +1,64 @@
 <template>
   <AdminLayout>
-    <div class="space-y-5">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 class="text-lg font-bold text-gray-900 dark:text-white">多存储池管理（Local / COS）</h2>
-          <p class="text-xs text-gray-500 dark:text-gray-400">
-            支持多存储池额度上限、优先级溢出调度、独立分片/并发、以及直连或中转交付策略热更新。
-          </p>
+    <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <!-- 顶部单层命令栏（合并汇总指标，去除 4 张嵌套摘要卡片） -->
+      <header class="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-gray-200 px-4 dark:border-gray-800">
+        <div class="flex min-w-0 items-center gap-3">
+          <h1 class="text-sm font-semibold text-gray-900 dark:text-white">存储池管理</h1>
+          <div class="hidden items-center gap-2 text-xs text-gray-500 sm:flex">
+            <span>{{ pools.length }} 池</span>
+            <span>·</span>
+            <span class="text-emerald-600 dark:text-emerald-400">{{ activeCount }} 启用</span>
+            <span>·</span>
+            <span>{{ totalObjects }} 对象</span>
+            <span>·</span>
+            <span>占用 {{ formatBytes(totalUsed) }}</span>
+          </div>
         </div>
-        <FwbButton color="blue" @click="openCreate">
+        <FwbButton size="xs" color="blue" @click="openCreate">
           <i class="ri-add-line mr-1"></i> 新建存储池
         </FwbButton>
-      </div>
+      </header>
 
-      <!-- 顶部汇总条 -->
-      <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div class="rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900">
-          <div class="text-xs text-gray-500">存储池总数</div>
-          <div class="mt-1 text-xl font-bold text-gray-900 dark:text-white">{{ pools.length }}</div>
+      <div class="thin-scroll flex-1 overflow-auto">
+        <div v-if="pools.length === 0" class="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
+          <p class="text-sm text-gray-500 dark:text-gray-400">当前尚未配置任何存储池。系统至少需要一个处于「启用」状态的存储池。</p>
+          <FwbButton size="sm" color="blue" @click="openCreate">创建第一个存储池</FwbButton>
         </div>
-        <div class="rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900">
-          <div class="text-xs text-gray-500">活跃可写池</div>
-          <div class="mt-1 text-xl font-bold text-emerald-600 dark:text-emerald-400">{{ activeCount }}</div>
-        </div>
-        <div class="rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900">
-          <div class="text-xs text-gray-500">总物理对象数</div>
-          <div class="mt-1 text-xl font-bold text-gray-900 dark:text-white">{{ totalObjects }}</div>
-        </div>
-        <div class="rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900">
-          <div class="text-xs text-gray-500">总密文占用</div>
-          <div class="mt-1 text-xl font-bold text-gray-900 dark:text-white">{{ formatBytes(totalUsed) }}</div>
-        </div>
-      </div>
 
-      <div
-        v-if="pools.length === 0"
-        class="rounded-xl border border-dashed border-gray-300 bg-white p-12 text-center dark:border-gray-700 dark:bg-gray-900"
-      >
-        <p class="mb-4 text-sm text-gray-500 dark:text-gray-400">当前尚未配置任何存储池。系统至少需要一个处于「启用」状态的存储池。</p>
-        <FwbButton color="blue" @click="openCreate">创建第一个存储池</FwbButton>
-      </div>
-
-      <div v-else class="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <div
-          v-for="p in pools"
-          :key="p.id"
-          class="flex flex-col justify-between gap-4 rounded-xl border border-gray-200 bg-white p-5 shadow-xs dark:border-gray-800 dark:bg-gray-900"
-        >
-          <div class="space-y-3">
-            <div class="flex flex-wrap items-center justify-between gap-2">
+        <!-- 贴合全宽通栏列表（零卡片嵌套，清晰对比各存储池配额与分片参数） -->
+        <div v-else class="divide-y divide-gray-200 dark:divide-gray-800">
+          <div
+            v-for="p in pools"
+            :key="p.id"
+            class="flex flex-col gap-3 px-4 py-4 transition-colors hover:bg-gray-50/70 dark:hover:bg-gray-800/30 xl:flex-row xl:items-center xl:justify-between xl:gap-6"
+          >
+            <!-- 左区：名称、驱动、状态、路径/桶 -->
+            <div class="min-w-0 flex-1 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
-                <strong class="text-base text-gray-900 dark:text-white">{{ p.name }}</strong>
+                <strong class="text-sm text-gray-900 dark:text-white">{{ p.name }}</strong>
                 <FwbBadge type="indigo" size="xs">{{ p.driver.toUpperCase() }}</FwbBadge>
                 <FwbBadge v-if="p.isDefault" type="green" size="xs">默认写入池</FwbBadge>
                 <FwbBadge :type="p.status === 'active' ? 'green' : p.status === 'readonly' ? 'yellow' : 'red'" size="xs">
                   {{ p.status === 'active' ? '启用' : p.status === 'readonly' ? '只读' : '停用' }}
                 </FwbBadge>
+                <span class="font-mono text-[11px] text-gray-400">优先级 {{ p.priority }}</span>
               </div>
-              <span class="font-mono text-xs text-gray-400">优先级 {{ p.priority }}</span>
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-gray-500 dark:text-gray-400">
+                <span class="font-mono">
+                  <template v-if="p.driver === 'local'">路径：{{ p.local?.rootDir }}</template>
+                  <template v-else>桶：{{ p.cos?.bucket }} ({{ p.cos?.region }}) · 通道：{{ p.cos?.serverFetchMode }}</template>
+                </span>
+                <span>分片 {{ formatBytes(p.uploadChunkBytes) }}</span>
+                <span>并发 ↑{{ p.uploadConcurrency }} / ↓{{ p.downloadConcurrency }}</span>
+                <span>策略：{{ policyLabel(p.deliveryPolicy) }}</span>
+              </div>
             </div>
 
-            <div class="space-y-1">
+            <!-- 中区：容量额度进度 -->
+            <div class="w-full space-y-1 xl:w-64 xl:shrink-0">
               <div class="flex justify-between text-xs text-gray-500 dark:text-gray-400">
-                <span>已用容量（{{ p.objectCount }} 对象）</span>
+                <span>{{ p.objectCount }} 对象</span>
                 <span class="font-medium text-gray-800 dark:text-gray-200">
                   {{ formatBytes(p.usedBytes) }} / {{ p.quotaBytes > 0 ? formatBytes(p.quotaBytes) : '不限' }}
                 </span>
@@ -70,31 +66,21 @@
               <FwbProgress size="sm" :progress="pct(p)" :color="pct(p) > 90 ? 'red' : 'blue'" />
             </div>
 
-            <div class="grid grid-cols-3 gap-2 rounded-lg bg-gray-50 p-2.5 text-xs text-gray-600 dark:bg-gray-800/70 dark:text-gray-300">
-              <div>分片：<strong>{{ formatBytes(p.uploadChunkBytes) }}</strong></div>
-              <div>并发：<strong>↑{{ p.uploadConcurrency }} / ↓{{ p.downloadConcurrency }}</strong></div>
-              <div class="truncate" :title="p.deliveryPolicy">策略：<strong>{{ policyLabel(p.deliveryPolicy) }}</strong></div>
+            <!-- 右区：动作按钮 -->
+            <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+              <FwbButton size="xs" color="alternative" @click="probeExisting(p.id)">连通性探针</FwbButton>
+              <FwbButton v-if="!p.isDefault && p.status === 'active'" size="xs" color="alternative" @click="setDefault(p.id)">设为默认</FwbButton>
+              <FwbButton size="xs" color="blue" outline @click="openEdit(p)">编辑</FwbButton>
+              <FwbButton
+                size="xs"
+                color="red"
+                :disabled="p.objectCount > 0"
+                :title="p.objectCount > 0 ? '池内仍有对象，禁止删除' : ''"
+                @click="removePool(p)"
+              >
+                删除
+              </FwbButton>
             </div>
-
-            <div class="truncate font-mono text-[11px] text-gray-500 dark:text-gray-400">
-              <template v-if="p.driver === 'local'">路径：{{ p.local?.rootDir }}</template>
-              <template v-else>桶：{{ p.cos?.bucket }} ({{ p.cos?.region }}) · 通道：{{ p.cos?.serverFetchMode }}</template>
-            </div>
-          </div>
-
-          <div class="flex flex-wrap items-center justify-end gap-2 border-t border-gray-100 pt-3 dark:border-gray-800">
-            <FwbButton size="xs" color="alternative" @click="probeExisting(p.id)">连通性探针</FwbButton>
-            <FwbButton v-if="!p.isDefault && p.status === 'active'" size="xs" color="alternative" @click="setDefault(p.id)">设为默认</FwbButton>
-            <FwbButton size="xs" color="blue" outline @click="openEdit(p)">编辑配置</FwbButton>
-            <FwbButton
-              size="xs"
-              color="red"
-              :disabled="p.objectCount > 0"
-              :title="p.objectCount > 0 ? '池内仍有对象，禁止删除' : ''"
-              @click="removePool(p)"
-            >
-              删除
-            </FwbButton>
           </div>
         </div>
       </div>
@@ -151,7 +137,7 @@
           </div>
 
           <template v-if="form.driver === 'local' && form.local">
-            <div class="rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-gray-700 dark:bg-gray-800/50 space-y-3">
+            <div class="space-y-3 border-t border-gray-200 pt-4 dark:border-gray-700">
               <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <FwbInput
                   v-model="form.local.rootDir"
@@ -167,7 +153,7 @@
           </template>
 
           <template v-else-if="form.driver === 'cos' && form.cos">
-            <div class="rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-gray-700 dark:bg-gray-800/50 space-y-3">
+            <div class="space-y-3 border-t border-gray-200 pt-4 dark:border-gray-700">
               <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <FwbInput v-model="form.cos.secretId" label="SecretId（留空或 *** 保持原值）" :required="!editingId" />
                 <FwbInput v-model="form.cos.secretKey" label="SecretKey（留空或 *** 保持原值）" type="password" :required="!editingId" />

@@ -1,152 +1,238 @@
 <template>
   <AppShell page-title="我的网盘">
-    <!-- 顶部工具栏：面包屑 + 搜索/排序/视图 + 上传/新建 -->
-    <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-      <FwbBreadcrumb>
-        <FwbBreadcrumbItem home href="#" @click.prevent="goDir('/')">
-          全部文件
-        </FwbBreadcrumbItem>
-        <FwbBreadcrumbItem
-          v-for="seg in segments"
-          :key="seg.path"
-          href="#"
-          @click.prevent="goDir(seg.path)"
-        >
-          {{ seg.name }}
-        </FwbBreadcrumbItem>
-      </FwbBreadcrumb>
-
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="w-48 sm:w-56">
-          <FwbInput
-            v-model="searchQuery"
-            size="sm"
-            placeholder="搜索全部文件 (回车)..."
-            @keydown.enter="runSearch"
-          >
-            <template #prefix>
-              <i class="ri-search-line text-gray-400"></i>
-            </template>
-          </FwbInput>
-        </div>
-
-        <div class="w-28">
-          <FwbSelect v-model="sortKey" size="sm" :options="sortOptions" />
-        </div>
-
-        <FwbButton size="sm" color="alternative" :title="sortAsc ? '升序' : '降序'" @click="sortAsc = !sortAsc">
-          <i :class="sortAsc ? 'ri-sort-asc' : 'ri-sort-desc'"></i>
-        </FwbButton>
-
-        <div class="inline-flex rounded-lg border border-gray-200 bg-white p-0.5 dark:border-gray-700 dark:bg-gray-800">
-          <button
-            type="button"
-            class="rounded-md px-2 py-1 text-xs"
-            :class="viewMode === 'list' ? 'bg-blue-50 text-blue-600 dark:bg-blue-900/50 dark:text-blue-300' : 'text-gray-500'"
-            @click="setViewMode('list')"
-          >
-            <i class="ri-list-check"></i>
-          </button>
-          <button
-            type="button"
-            class="rounded-md px-2 py-1 text-xs"
-            :class="viewMode === 'grid' ? 'bg-blue-50 text-blue-600 dark:bg-blue-900/50 dark:text-blue-300' : 'text-gray-500'"
-            @click="setViewMode('grid')"
-          >
-            <i class="ri-grid-fill"></i>
-          </button>
-        </div>
-
-        <FwbButton
-          size="sm"
-          :color="drawerOpen ? 'blue' : 'alternative'"
-          :outline="drawerOpen"
-          title="详情抽屉"
-          @click="drawerOpen = !drawerOpen"
-        >
-          <i class="ri-layout-right-line"></i>
-        </FwbButton>
-
-        <FwbButton v-if="hasPerm(Perm.ManageOwnNodes)" size="sm" color="alternative" @click="createFolderPrompt">
-          <i class="ri-folder-add-line mr-1"></i> 新建文件夹
-        </FwbButton>
-
-        <FwbDropdown v-if="hasPerm(Perm.Upload)" text="上传" color="blue" size="sm" align-to-end>
-          <div class="w-40 divide-y divide-gray-100 rounded-lg bg-white py-1 text-sm text-gray-700 shadow dark:divide-gray-700 dark:bg-gray-800 dark:text-gray-200">
-            <button
-              type="button"
-              class="flex w-full items-center gap-2 px-3.5 py-2 hover:bg-gray-100 dark:hover:bg-gray-700"
-              @click="fileInput?.click()"
-            >
-              <i class="ri-file-upload-line text-blue-600"></i> 上传文件
-            </button>
-            <button
-              type="button"
-              class="flex w-full items-center gap-2 px-3.5 py-2 hover:bg-gray-100 dark:hover:bg-gray-700"
+    <div class="flex min-h-0 flex-1 overflow-hidden">
+      <!-- 左列：网盘动作与视图筛选栏（贴边分割线，无嵌套卡片） -->
+      <aside class="hidden w-52 shrink-0 flex-col border-r border-gray-200 bg-gray-50/60 dark:border-gray-800 dark:bg-gray-950/60 md:flex">
+        <div class="shrink-0 space-y-2 border-b border-gray-200 p-3 dark:border-gray-800">
+          <FwbButton v-if="hasPerm(Perm.Upload)" size="sm" color="blue" class="w-full justify-center" @click="fileInput?.click()">
+            <i class="ri-upload-cloud-2-line mr-1.5"></i> 上传文件
+          </FwbButton>
+          <div class="flex items-center gap-1.5">
+            <FwbButton
+              v-if="hasPerm(Perm.Upload)"
+              size="xs"
+              color="alternative"
+              class="flex-1 justify-center"
               @click="dirInput?.click()"
             >
-              <i class="ri-folder-upload-line text-blue-600"></i> 上传文件夹
-            </button>
+              <i class="ri-folder-upload-line mr-1"></i> 传目录
+            </FwbButton>
+            <FwbButton
+              v-if="hasPerm(Perm.ManageOwnNodes)"
+              size="xs"
+              color="alternative"
+              class="flex-1 justify-center"
+              @click="createFolderPrompt"
+            >
+              <i class="ri-folder-add-line mr-1"></i> 新建
+            </FwbButton>
           </div>
-        </FwbDropdown>
+        </div>
 
-        <input ref="fileInput" type="file" multiple hidden @change="onFilePicked" />
-        <input ref="dirInput" type="file" webkitdirectory directory multiple hidden @change="onDirPicked" />
-      </div>
-    </div>
+        <nav class="thin-scroll flex-1 space-y-0.5 overflow-y-auto px-2 py-2.5 text-sm">
+          <div class="px-2.5 pb-1 text-[11px] font-semibold tracking-wider text-gray-400 uppercase dark:text-gray-500">
+            文件视图
+          </div>
+          <button
+            v-for="cat in categoryItems"
+            :key="cat.key"
+            type="button"
+            class="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium transition-colors"
+            :class="
+              activeCategory === cat.key
+                ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300'
+                : 'text-gray-700 hover:bg-gray-200/60 dark:text-gray-300 dark:hover:bg-gray-800/80'
+            "
+            @click="selectCategory(cat.key)"
+          >
+            <i :class="cat.icon" class="text-base"></i>
+            <span>{{ cat.label }}</span>
+          </button>
 
-    <!-- 多选批量操作栏 -->
-    <div
-      v-if="selectedPaths.size > 0"
-      class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 dark:border-blue-800 dark:bg-blue-950/50"
-    >
-      <div class="flex items-center gap-2 text-sm font-medium text-blue-900 dark:text-blue-200">
-        <span>已选择 {{ selectedPaths.size }} 项</span>
-        <span class="hidden text-xs font-normal text-blue-700/80 dark:text-blue-300/70 sm:inline">
-          （快捷键：F2 重命名 · Delete 回收站 · Esc 取消）
-        </span>
-      </div>
-      <div class="flex items-center gap-2">
-        <FwbButton v-if="hasPerm(Perm.ManageOwnNodes)" size="xs" color="alternative" @click="openBatchMove">移动</FwbButton>
-        <FwbButton v-if="hasPerm(Perm.ManageOwnNodes)" size="xs" color="red" @click="batchDelete">移入回收站</FwbButton>
-        <FwbButton size="xs" color="alternative" @click="selectedPaths.clear()">取消选择</FwbButton>
-      </div>
-    </div>
+          <div class="my-2.5 border-t border-gray-200 dark:border-gray-800"></div>
+          <div class="px-2.5 pb-1 text-[11px] font-semibold tracking-wider text-gray-400 uppercase dark:text-gray-500">
+            快捷工作区
+          </div>
+          <router-link
+            v-if="hasPerm(Perm.Share)"
+            to="/shares"
+            class="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium text-gray-700 hover:bg-gray-200/60 dark:text-gray-300 dark:hover:bg-gray-800/80"
+          >
+            <i class="ri-share-line text-base text-gray-500"></i>
+            <span>我的分享</span>
+          </router-link>
+          <router-link
+            v-if="session.setup?.directLinkEnabled && hasPerm(Perm.DirectLink)"
+            to="/direct-links"
+            class="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium text-gray-700 hover:bg-gray-200/60 dark:text-gray-300 dark:hover:bg-gray-800/80"
+          >
+            <i class="ri-links-line text-base text-gray-500"></i>
+            <span>直链管理</span>
+          </router-link>
+          <router-link
+            to="/archive"
+            class="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium text-gray-700 hover:bg-gray-200/60 dark:text-gray-300 dark:hover:bg-gray-800/80"
+          >
+            <i class="ri-delete-bin-line text-base text-gray-500"></i>
+            <span>回收站</span>
+          </router-link>
+        </nav>
 
-    <!-- 主内容 + 可选右侧详情抽屉 -->
-    <div class="flex items-start gap-4">
-      <div
-        class="min-w-0 flex-1 overflow-hidden rounded-xl border border-gray-200 bg-white shadow-xs dark:border-gray-800 dark:bg-gray-900"
-        :class="{ 'drag-drop-active': dragOver }"
-        @dragover.prevent="dragOver = true"
-        @dragleave.prevent="dragOver = false"
-        @drop.prevent="onDropFiles"
-      >
+        <div v-if="session.user" class="shrink-0 border-t border-gray-200 px-3 py-2.5 dark:border-gray-800">
+          <div class="mb-1 flex items-center justify-between text-[11px]">
+            <span class="text-gray-500 dark:text-gray-400">空间配额</span>
+            <span class="font-medium text-gray-800 dark:text-gray-200">
+              {{ formatBytes(session.user.storageUsed) }}
+              <template v-if="storageLimit > 0"> / {{ formatBytes(storageLimit) }}</template>
+              <template v-else> / 不限</template>
+            </span>
+          </div>
+          <FwbProgress size="sm" :progress="quotaPct" :color="quotaPct > 90 ? 'red' : quotaPct > 75 ? 'yellow' : 'blue'" />
+          <div class="mt-1.5 flex items-center justify-between text-[11px] text-gray-500 dark:text-gray-400">
+            <span class="truncate">{{ session.user.displayName || session.user.account }}</span>
+            <span class="font-medium text-gray-600 dark:text-gray-300">{{ session.user.groupName }}</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- 中列：全幅文件工作画布 -->
+      <section class="flex min-w-0 flex-1 flex-col overflow-hidden bg-white dark:bg-gray-900">
+        <!-- 单层 52px 命令栏 -->
+        <header class="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-gray-200 px-4 dark:border-gray-800">
+          <div class="flex min-w-0 items-center gap-2 overflow-x-auto">
+            <FwbBreadcrumb>
+              <FwbBreadcrumbItem home href="#" @click.prevent="goDir('/')">
+                全部文件
+              </FwbBreadcrumbItem>
+              <FwbBreadcrumbItem
+                v-for="seg in segments"
+                :key="seg.path"
+                href="#"
+                @click.prevent="goDir(seg.path)"
+              >
+                {{ seg.name }}
+              </FwbBreadcrumbItem>
+            </FwbBreadcrumb>
+          </div>
+
+          <div class="flex shrink-0 items-center gap-1.5">
+            <!-- 移动端快捷上传与新建（桌面端已在左侧栏提供） -->
+            <FwbButton v-if="hasPerm(Perm.ManageOwnNodes)" size="xs" color="alternative" class="md:hidden" title="新建文件夹" @click="createFolderPrompt">
+              <i class="ri-folder-add-line"></i>
+            </FwbButton>
+            <FwbButton v-if="hasPerm(Perm.Upload)" size="xs" color="blue" class="md:hidden" title="上传文件" @click="fileInput?.click()">
+              <i class="ri-upload-cloud-2-line"></i>
+            </FwbButton>
+
+            <div class="w-36 sm:w-52">
+              <FwbInput
+                v-model="searchQuery"
+                size="sm"
+                placeholder="搜索全部文件 (回车)"
+                @keydown.enter="runSearch"
+              >
+                <template #prefix>
+                  <i class="ri-search-line text-gray-400"></i>
+                </template>
+              </FwbInput>
+            </div>
+
+            <div class="hidden w-24 sm:block">
+              <FwbSelect v-model="sortKey" size="sm" :options="sortOptions" />
+            </div>
+
+            <FwbButton size="sm" color="alternative" :title="sortAsc ? '升序' : '降序'" @click="sortAsc = !sortAsc">
+              <i :class="sortAsc ? 'ri-sort-asc' : 'ri-sort-desc'"></i>
+            </FwbButton>
+
+            <div class="inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-gray-700 dark:bg-gray-800">
+              <button
+                type="button"
+                class="rounded-md px-2 py-1 text-xs"
+                :class="viewMode === 'list' ? 'bg-white text-blue-600 shadow-2xs dark:bg-gray-700 dark:text-blue-300' : 'text-gray-500'"
+                title="列表视图"
+                @click="setViewMode('list')"
+              >
+                <i class="ri-list-check"></i>
+              </button>
+              <button
+                type="button"
+                class="rounded-md px-2 py-1 text-xs"
+                :class="viewMode === 'grid' ? 'bg-white text-blue-600 shadow-2xs dark:bg-gray-700 dark:text-blue-300' : 'text-gray-500'"
+                title="网格视图"
+                @click="setViewMode('grid')"
+              >
+                <i class="ri-grid-fill"></i>
+              </button>
+            </div>
+
+            <FwbButton
+              size="sm"
+              :color="drawerOpen ? 'blue' : 'alternative'"
+              :outline="drawerOpen"
+              title="右侧详情栏"
+              @click="drawerOpen = !drawerOpen"
+            >
+              <i class="ri-layout-right-line"></i>
+            </FwbButton>
+          </div>
+        </header>
+
+        <!-- 上下文状态条：搜索 / 分类筛选（无外边距贴合条） -->
         <div
-          v-if="searchActive"
-          class="flex items-center justify-between border-b border-gray-200 bg-gray-50 px-4 py-2.5 text-sm dark:border-gray-800 dark:bg-gray-800/60"
+          v-if="searchActive || activeCategory !== 'all'"
+          class="flex shrink-0 items-center justify-between border-b border-gray-200 bg-gray-50 px-4 py-1.5 text-xs text-gray-700 dark:border-gray-800 dark:bg-gray-800/60 dark:text-gray-300"
         >
-          <span>
-            全盘搜索：<strong>{{ searchQuery }}</strong>（共 {{ sortedNodes.length }} 项）
-          </span>
-          <FwbButton size="xs" color="alternative" @click="clearSearch">返回当前目录</FwbButton>
+          <div class="flex items-center gap-2">
+            <span v-if="searchActive">全盘搜索「<strong>{{ searchQuery }}</strong>」</span>
+            <span v-if="activeCategory !== 'all'">类型筛选：<strong>{{ categoryLabel }}</strong></span>
+            <span class="text-gray-500">（{{ sortedNodes.length }} 项）</span>
+          </div>
+          <button type="button" class="font-medium text-blue-600 hover:underline dark:text-blue-400" @click="resetFilters">
+            重置视图
+          </button>
         </div>
 
-        <div v-if="loading" class="flex items-center justify-center gap-2 py-16 text-sm text-gray-500">
-          <FwbSpinner size="5" color="blue" /> 正在加载目录...
+        <!-- 上下文批量选择条（贴合条，无圆角框） -->
+        <div
+          v-if="selectedPaths.size > 0"
+          class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-blue-200 bg-blue-50/90 px-4 py-1.5 text-xs dark:border-blue-900 dark:bg-blue-950/60"
+        >
+          <div class="flex items-center gap-2 font-medium text-blue-900 dark:text-blue-200">
+            <span>已选择 {{ selectedPaths.size }} 项</span>
+            <span class="hidden font-normal text-blue-700/80 dark:text-blue-300/70 sm:inline">
+              · F2 重命名 · Delete 回收站 · Esc 取消
+            </span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <FwbButton v-if="hasPerm(Perm.ManageOwnNodes)" size="xs" color="alternative" @click="openBatchMove">移动</FwbButton>
+            <FwbButton v-if="hasPerm(Perm.ManageOwnNodes)" size="xs" color="red" @click="batchDelete">移入回收站</FwbButton>
+            <FwbButton size="xs" color="alternative" @click="selectedPaths.clear()">取消</FwbButton>
+          </div>
         </div>
 
-        <div v-else-if="sortedNodes.length === 0" class="flex flex-col items-center justify-center gap-3 py-16 text-center">
-          <i class="ri-folder-open-line text-4xl text-gray-300 dark:text-gray-600"></i>
-          <div class="text-sm text-gray-500 dark:text-gray-400">当前目录为空，支持将本地文件拖拽到此处加密上传</div>
-        </div>
+        <!-- 主列表/网格区域（全高可滚动 + 拖拽上传目标） -->
+        <div
+          class="thin-scroll flex-1 overflow-auto"
+          :class="{ 'drag-drop-active': dragOver }"
+          @dragover.prevent="dragOver = true"
+          @dragleave.prevent="dragOver = false"
+          @drop.prevent="onDropFiles"
+        >
+          <div v-if="loading" class="flex h-full items-center justify-center gap-2 text-sm text-gray-500">
+            <FwbSpinner size="5" color="blue" /> 正在加载目录...
+          </div>
 
-        <!-- 列表视图 -->
-        <div v-else-if="viewMode === 'list'" class="overflow-x-auto">
-          <table class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
-            <thead class="border-b border-gray-200 bg-gray-50 text-xs font-semibold text-gray-500 uppercase dark:border-gray-800 dark:bg-gray-800/60 dark:text-gray-400">
+          <div v-else-if="sortedNodes.length === 0" class="flex h-full flex-col items-center justify-center gap-2.5 p-8 text-center">
+            <i class="ri-folder-open-line text-4xl text-gray-300 dark:text-gray-600"></i>
+            <div class="text-sm text-gray-500 dark:text-gray-400">当前视图为空，可将本地文件拖拽到此处直接加密上传</div>
+          </div>
+
+          <!-- 贴合全宽列表视图（粘性表头 + 紧凑行高） -->
+          <table v-else-if="viewMode === 'list'" class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
+            <thead class="sticky top-0 z-10 border-b border-gray-200 bg-gray-50/95 text-xs font-semibold text-gray-500 uppercase backdrop-blur dark:border-gray-800 dark:bg-gray-900/95 dark:text-gray-400">
               <tr>
-                <th class="w-10 px-4 py-3">
+                <th class="w-10 px-4 py-2.5">
                   <input
                     type="checkbox"
                     class="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
@@ -154,13 +240,13 @@
                     @change="toggleSelectAll"
                   />
                 </th>
-                <th class="px-3 py-3">名称</th>
-                <th class="w-28 px-3 py-3">大小</th>
-                <th class="hidden w-40 px-3 py-3 sm:table-cell">修改时间</th>
-                <th class="w-36 px-4 py-3 text-right">操作</th>
+                <th class="px-3 py-2.5">名称</th>
+                <th class="w-28 px-3 py-2.5">大小</th>
+                <th class="hidden w-40 px-3 py-2.5 sm:table-cell">修改时间</th>
+                <th class="w-32 px-4 py-2.5 text-right">操作</th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
+            <tbody class="divide-y divide-gray-100 dark:divide-gray-800/80">
               <tr
                 v-for="n in sortedNodes"
                 :key="n.path"
@@ -174,7 +260,7 @@
                 @dblclick="onDoubleClick(n)"
                 @contextmenu.prevent="openContext($event, n)"
               >
-                <td class="px-4 py-2.5" @click.stop>
+                <td class="px-4 py-2" @click.stop>
                   <input
                     type="checkbox"
                     class="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
@@ -182,9 +268,9 @@
                     @change="toggleSelect(n.path)"
                   />
                 </td>
-                <td class="px-3 py-2.5">
+                <td class="px-3 py-2">
                   <div class="flex min-w-0 items-center gap-2.5">
-                    <FileKindIcon :name="n.name" :is-folder="n.nodeType === 1" :size="20" />
+                    <FileKindIcon :name="n.name" :is-folder="n.nodeType === 1" :size="18" />
                     <button
                       v-if="n.nodeType === 1"
                       type="button"
@@ -196,19 +282,19 @@
                     <span v-else class="truncate font-medium text-gray-900 dark:text-white">{{ n.name }}</span>
                   </div>
                 </td>
-                <td class="px-3 py-2.5 text-xs text-gray-500 dark:text-gray-400">
+                <td class="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">
                   {{ n.nodeType === 1 ? '-' : formatBytes(n.size) }}
                 </td>
-                <td class="hidden px-3 py-2.5 text-xs text-gray-500 dark:text-gray-400 sm:table-cell">
+                <td class="hidden px-3 py-2 text-xs text-gray-500 dark:text-gray-400 sm:table-cell">
                   {{ formatTime(n.mtime) }}
                 </td>
-                <td class="px-4 py-2.5 text-right" @click.stop>
-                  <div class="inline-flex items-center gap-1 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
+                <td class="px-4 py-2 text-right" @click.stop>
+                  <div class="inline-flex items-center gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
                     <button
                       v-if="n.nodeType === 0"
                       type="button"
                       title="在线预览"
-                      class="rounded-md p-1.5 text-gray-500 hover:bg-gray-200/70 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-white"
+                      class="rounded p-1.5 text-gray-500 hover:bg-gray-200/70 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-white"
                       @click="previewNode(n)"
                     >
                       <i class="ri-eye-line"></i>
@@ -217,7 +303,7 @@
                       v-if="n.nodeType === 0"
                       type="button"
                       title="下载原文"
-                      class="rounded-md p-1.5 text-gray-500 hover:bg-gray-200/70 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-white"
+                      class="rounded p-1.5 text-gray-500 hover:bg-gray-200/70 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-white"
                       @click="downloadNode(n)"
                     >
                       <i class="ri-download-2-line"></i>
@@ -225,7 +311,7 @@
                     <button
                       type="button"
                       title="更多操作"
-                      class="rounded-md p-1.5 text-gray-500 hover:bg-gray-200/70 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-white"
+                      class="rounded p-1.5 text-gray-500 hover:bg-gray-200/70 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-white"
                       @click="openContext($event, n)"
                     >
                       <i class="ri-more-2-fill"></i>
@@ -235,92 +321,97 @@
               </tr>
             </tbody>
           </table>
-        </div>
 
-        <!-- 网格视图 -->
-        <div v-else class="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5">
-          <div
-            v-for="n in sortedNodes"
-            :key="n.path"
-            class="flex cursor-pointer flex-col gap-2 rounded-xl border p-3.5 transition-all"
-            :class="
-              selectedPaths.has(n.path)
-                ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/40'
-                : 'border-gray-200 bg-white hover:border-gray-300 dark:border-gray-700 dark:bg-gray-800/70 dark:hover:border-gray-600'
-            "
-            @click="onSelectClick($event, n)"
-            @dblclick="onDoubleClick(n)"
-            @contextmenu.prevent="openContext($event, n)"
-          >
-            <div class="flex items-start justify-between">
-              <FileKindIcon :name="n.name" :is-folder="n.nodeType === 1" :size="32" />
-              <button
-                type="button"
-                class="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-gray-700 dark:hover:text-gray-200"
-                @click.stop="openContext($event, n)"
-              >
-                <i class="ri-more-2-fill"></i>
-              </button>
-            </div>
-            <div class="truncate text-sm font-medium text-gray-900 dark:text-white">{{ n.name }}</div>
-            <div class="text-[11px] text-gray-500 dark:text-gray-400">
-              {{ n.nodeType === 1 ? '文件夹' : formatBytes(n.size) }} · {{ formatTime(n.mtime) }}
+          <!-- 紧凑平铺网格视图 -->
+          <div v-else class="grid grid-cols-2 gap-2.5 p-4 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">
+            <div
+              v-for="n in sortedNodes"
+              :key="n.path"
+              class="flex cursor-pointer flex-col gap-1.5 rounded-lg border p-3 transition-colors"
+              :class="
+                selectedPaths.has(n.path)
+                  ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/40'
+                  : 'border-gray-200 bg-white hover:border-gray-300 hover:bg-gray-50/60 dark:border-gray-800 dark:bg-gray-900 dark:hover:border-gray-700'
+              "
+              @click="onSelectClick($event, n)"
+              @dblclick="onDoubleClick(n)"
+              @contextmenu.prevent="openContext($event, n)"
+            >
+              <div class="flex items-start justify-between">
+                <FileKindIcon :name="n.name" :is-folder="n.nodeType === 1" :size="28" />
+                <button
+                  type="button"
+                  class="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-gray-800 dark:hover:text-gray-200"
+                  @click.stop="openContext($event, n)"
+                >
+                  <i class="ri-more-2-fill"></i>
+                </button>
+              </div>
+              <div class="truncate text-[13px] font-medium text-gray-900 dark:text-white">{{ n.name }}</div>
+              <div class="text-[11px] text-gray-500 dark:text-gray-400">
+                {{ n.nodeType === 1 ? '文件夹' : formatBytes(n.size) }} · {{ formatTime(n.mtime) }}
+              </div>
             </div>
           </div>
         </div>
-      </div>
+      </section>
 
-      <!-- 右侧可收起详情抽屉 -->
+      <!-- 右列：可收起贴边详情检查器（无卡片嵌套） -->
       <aside
         v-if="drawerOpen && detailNode"
-        class="hidden w-76 shrink-0 space-y-4 rounded-xl border border-gray-200 bg-white p-4 shadow-xs dark:border-gray-800 dark:bg-gray-900 lg:block"
+        class="hidden w-72 shrink-0 flex-col border-l border-gray-200 bg-gray-50/50 dark:border-gray-800 dark:bg-gray-950/40 lg:flex"
       >
-        <div class="flex items-center justify-between">
+        <div class="flex h-13 shrink-0 items-center justify-between border-b border-gray-200 px-4 dark:border-gray-800">
           <strong class="text-sm text-gray-900 dark:text-white">节点详情</strong>
           <button type="button" class="text-gray-400 hover:text-gray-700 dark:hover:text-gray-200" @click="drawerOpen = false">
-            <i class="ri-close-line"></i>
+            <i class="ri-close-line text-lg"></i>
           </button>
         </div>
 
-        <div class="flex items-center gap-2.5 rounded-lg bg-gray-50 p-3 dark:bg-gray-800/70">
-          <FileKindIcon :name="detailNode.name" :is-folder="detailNode.nodeType === 1" :size="28" />
-          <div class="min-w-0">
-            <div class="truncate text-sm font-semibold text-gray-900 dark:text-white">{{ detailNode.name }}</div>
-            <div class="text-xs text-gray-500">{{ detailNode.nodeType === 1 ? '文件夹' : formatBytes(detailNode.size) }}</div>
+        <div class="thin-scroll flex-1 divide-y divide-gray-200 overflow-y-auto dark:divide-gray-800">
+          <div class="flex items-center gap-3 p-4">
+            <FileKindIcon :name="detailNode.name" :is-folder="detailNode.nodeType === 1" :size="28" />
+            <div class="min-w-0">
+              <div class="truncate text-sm font-semibold text-gray-900 dark:text-white">{{ detailNode.name }}</div>
+              <div class="text-xs text-gray-500">{{ detailNode.nodeType === 1 ? '文件夹' : formatBytes(detailNode.size) }}</div>
+            </div>
           </div>
-        </div>
 
-        <dl class="space-y-2 text-xs">
-          <div>
-            <dt class="text-gray-500">虚拟路径</dt>
-            <dd class="mt-0.5 break-all font-mono text-gray-900 dark:text-gray-200">{{ detailNode.path }}</dd>
-          </div>
-          <div v-if="detailFile">
-            <dt class="text-gray-500">所在存储池</dt>
-            <dd class="mt-0.5"><FwbBadge type="default">{{ detailFile.storageId }}</FwbBadge></dd>
-          </div>
-          <div v-if="detailFile">
-            <dt class="text-gray-500">XPH 密文占用</dt>
-            <dd class="mt-0.5 text-gray-900 dark:text-gray-200">{{ formatBytes(detailFile.sizeWire) }}</dd>
-          </div>
-          <div v-if="detailFile">
-            <dt class="text-gray-500">SHA-256</dt>
-            <dd class="mt-0.5 break-all font-mono text-[11px] text-gray-700 dark:text-gray-300">{{ detailFile.checksum }}</dd>
-          </div>
-        </dl>
+          <dl class="space-y-3 p-4 text-xs">
+            <div>
+              <dt class="text-gray-500">虚拟路径</dt>
+              <dd class="mt-0.5 break-all font-mono text-gray-900 dark:text-gray-200">{{ detailNode.path }}</dd>
+            </div>
+            <div v-if="detailFile">
+              <dt class="text-gray-500">所在存储池</dt>
+              <dd class="mt-0.5"><FwbBadge type="default">{{ detailFile.storageId }}</FwbBadge></dd>
+            </div>
+            <div v-if="detailFile">
+              <dt class="text-gray-500">XPH 密文占用</dt>
+              <dd class="mt-0.5 text-gray-900 dark:text-gray-200">{{ formatBytes(detailFile.sizeWire) }}</dd>
+            </div>
+            <div v-if="detailFile">
+              <dt class="text-gray-500">SHA-256</dt>
+              <dd class="mt-0.5 break-all font-mono text-[11px] text-gray-700 dark:text-gray-300">{{ detailFile.checksum }}</dd>
+            </div>
+          </dl>
 
-        <div v-if="detailNode.nodeType === 0" class="flex flex-col gap-2 pt-2">
-          <FwbButton color="blue" size="sm" @click="previewNode(detailNode)">在线预览</FwbButton>
-          <FwbButton color="alternative" size="sm" @click="downloadNode(detailNode)">下载原文</FwbButton>
-          <FwbButton v-if="hasPerm(Perm.Share)" color="alternative" size="sm" @click="openShareModal(detailNode)">
-            创建分享 / 取件码
-          </FwbButton>
-          <FwbButton v-if="hasPerm(Perm.DirectLink)" color="alternative" size="sm" @click="createDirectLink(detailNode)">
-            生成直链
-          </FwbButton>
+          <div v-if="detailNode.nodeType === 0" class="flex flex-col gap-2 p-4">
+            <FwbButton color="blue" size="sm" @click="previewNode(detailNode)">在线预览</FwbButton>
+            <FwbButton color="alternative" size="sm" @click="downloadNode(detailNode)">下载原文</FwbButton>
+            <FwbButton v-if="hasPerm(Perm.Share)" color="alternative" size="sm" @click="openShareModal(detailNode)">
+              创建分享 / 取件码
+            </FwbButton>
+            <FwbButton v-if="hasPerm(Perm.DirectLink)" color="alternative" size="sm" @click="createDirectLink(detailNode)">
+              生成直链
+            </FwbButton>
+          </div>
         </div>
       </aside>
     </div>
+
+    <input ref="fileInput" type="file" multiple hidden @change="onFilePicked" />
+    <input ref="dirInput" type="file" webkitdirectory directory multiple hidden @change="onDirPicked" />
 
     <ContextMenu :open="ctx.open" :x="ctx.x" :y="ctx.y" :items="ctxItems" @select="onCtxSelect" @close="ctx.open = false" />
 
@@ -368,7 +459,7 @@
       </template>
     </FwbModal>
 
-    <!-- 分享/直链结果弹窗（防止只用 Toast 闪退错过重要链接与取件码） -->
+    <!-- 分享/直链结果弹窗 -->
     <FwbModal v-if="linkResult.open" size="md" @close="linkResult.open = false">
       <template #header>
         <div class="text-base font-semibold text-gray-900 dark:text-white">{{ linkResult.title }}</div>
@@ -407,9 +498,9 @@ import {
   FwbBreadcrumbItem,
   FwbButton,
   FwbCheckbox,
-  FwbDropdown,
   FwbInput,
   FwbModal,
+  FwbProgress,
   FwbSelect,
   FwbSpinner,
   FwbTextarea,
@@ -426,9 +517,11 @@ import PreviewModal from '../components/PreviewModal.vue'
 import { getClientJWK } from '../crypto/clientkey'
 import { downloadByPlan, uploadFilesToDir } from '../delivery/transfer'
 import { confirmDialog, promptDialog } from '../stores/dialog'
-import { hasPerm, refreshSession } from '../stores/session'
+import { hasPerm, refreshSession, session } from '../stores/session'
 import { toast } from '../stores/toast'
-import { copyText, formatBytes, formatTime } from '../utils/format'
+import { classifyFile, copyText, formatBytes, formatTime } from '../utils/format'
+
+type CategoryKey = 'all' | 'image' | 'video' | 'audio' | 'doc'
 
 const route = useRoute()
 const router = useRouter()
@@ -440,6 +533,7 @@ const nodes = ref<UserNode[]>([])
 const loading = ref(false)
 const searchQuery = ref('')
 const searchActive = ref(false)
+const activeCategory = ref<CategoryKey>('all')
 const viewMode = ref<'list' | 'grid'>((localStorage.getItem('xph_view_mode') as 'list' | 'grid') || 'list')
 const sortKey = ref<'name' | 'size' | 'mtime'>((localStorage.getItem('xph_sort_key') as 'name' | 'size' | 'mtime') || 'name')
 const sortAsc = ref(true)
@@ -451,6 +545,21 @@ const moveModalOpen = ref(false)
 const moveTargets = ref<string[]>([])
 const detailNode = ref<UserNode | null>(null)
 const detailFile = ref<{ checksum: string; storageId: string; sizeWire: number } | null>(null)
+
+const categoryItems: Array<{ key: CategoryKey; label: string; icon: string }> = [
+  { key: 'all', label: '全部文件', icon: 'ri-folder-3-line' },
+  { key: 'image', label: '图片', icon: 'ri-image-line' },
+  { key: 'video', label: '视频', icon: 'ri-film-line' },
+  { key: 'audio', label: '音频', icon: 'ri-music-2-line' },
+  { key: 'doc', label: '文档与代码', icon: 'ri-file-text-line' },
+]
+
+const categoryLabel = computed(() => categoryItems.find((c) => c.key === activeCategory.value)?.label || '')
+const storageLimit = computed(() => session.user?.quotas?.storage ?? -1)
+const quotaPct = computed(() => {
+  if (!session.user || storageLimit.value <= 0) return 0
+  return Math.min(100, Math.round((session.user.storageUsed / storageLimit.value) * 100))
+})
 
 const sortOptions = [
   { name: '按名称', value: 'name' },
@@ -500,7 +609,15 @@ const segments = computed(() => {
 })
 
 const sortedNodes = computed(() => {
-  const list = [...nodes.value]
+  let list = [...nodes.value]
+  if (activeCategory.value !== 'all') {
+    list = list.filter((n) => {
+      if (n.nodeType !== 0) return false
+      const k = classifyFile(n.name)
+      if (activeCategory.value === 'doc') return k === 'pdf' || k === 'markdown' || k === 'text'
+      return k === activeCategory.value
+    })
+  }
   const dir = sortAsc.value ? 1 : -1
   list.sort((a, b) => {
     if (a.nodeType !== b.nodeType) return b.nodeType - a.nodeType
@@ -534,6 +651,22 @@ function setViewMode(m: 'list' | 'grid') {
   localStorage.setItem('xph_view_mode', m)
 }
 
+function selectCategory(key: CategoryKey) {
+  activeCategory.value = key
+  if (key === 'all' && searchActive.value) {
+    searchQuery.value = ''
+    void loadDir(curPath.value)
+  }
+}
+
+function resetFilters() {
+  activeCategory.value = 'all'
+  searchQuery.value = ''
+  if (searchActive.value) {
+    void loadDir(curPath.value)
+  }
+}
+
 watch(sortKey, (v) => localStorage.setItem('xph_sort_key', v))
 
 async function loadDir(p = curPath.value) {
@@ -550,6 +683,7 @@ async function loadDir(p = curPath.value) {
 }
 
 function goDir(p: string) {
+  activeCategory.value = 'all'
   curPath.value = p
   void router.replace({ query: p === '/' ? {} : { path: p } })
   void loadDir(p)
@@ -565,11 +699,6 @@ async function runSearch() {
   } finally {
     loading.value = false
   }
-}
-
-function clearSearch() {
-  searchQuery.value = ''
-  void loadDir(curPath.value)
 }
 
 function toggleSelect(path: string) {

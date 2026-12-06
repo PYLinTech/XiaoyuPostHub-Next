@@ -1,68 +1,72 @@
 <template>
   <AppShell page-title="我的邮箱">
-    <div class="grid min-h-[560px] grid-cols-1 overflow-hidden rounded-xl border border-gray-200 bg-white shadow-xs dark:border-gray-800 dark:bg-gray-900 lg:h-[calc(100dvh-7rem)] lg:grid-cols-[230px_350px_minmax(0,1fr)]">
-      <!-- 左栏：文件夹 + 收件地址筛选 + 邮箱空间 -->
-      <aside class="flex flex-col justify-between border-b border-gray-200 bg-gray-50 p-3.5 dark:border-gray-800 dark:bg-gray-900/60 lg:border-r lg:border-b-0">
-        <div class="space-y-4">
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-semibold tracking-wider text-gray-400 uppercase">邮箱视图</span>
-            <FwbButton size="xs" color="alternative" @click="addrModalOpen = true">管理地址</FwbButton>
-          </div>
+    <div class="grid min-h-0 flex-1 grid-cols-1 overflow-hidden bg-white dark:bg-gray-900 lg:grid-cols-[208px_340px_minmax(0,1fr)]">
+      <!-- 窗格 1：文件夹 + 地址筛选 + 邮箱空间（贴边分割线） -->
+      <aside class="flex min-h-0 flex-col border-b border-gray-200 bg-gray-50/60 dark:border-gray-800 dark:bg-gray-950/60 lg:border-r lg:border-b-0">
+        <div class="flex h-13 shrink-0 items-center justify-between border-b border-gray-200 px-3.5 dark:border-gray-800">
+          <span class="text-sm font-semibold text-gray-900 dark:text-white">邮箱</span>
+          <FwbButton size="xs" color="alternative" @click="addrModalOpen = true">管理地址</FwbButton>
+        </div>
 
-          <div class="space-y-1">
+        <div class="thin-scroll flex-1 space-y-3 overflow-y-auto px-2 py-2.5">
+          <div class="space-y-0.5">
             <button
               type="button"
-              class="flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition-colors"
-              :class="folder === 'inbox' ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300' : 'text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800'"
+              class="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[13px] font-medium transition-colors"
+              :class="folder === 'inbox' ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300' : 'text-gray-700 hover:bg-gray-200/60 dark:text-gray-300 dark:hover:bg-gray-800'"
               @click="selectFolder('inbox')"
             >
-              <span class="flex items-center gap-2"><i class="ri-inbox-line"></i> 收件箱</span>
+              <span class="flex items-center gap-2"><i class="ri-inbox-line text-base"></i> 收件箱</span>
               <FwbBadge v-if="unreadCount > 0" type="indigo" size="xs">{{ unreadCount }}</FwbBadge>
             </button>
             <button
               type="button"
-              class="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors"
-              :class="folder === 'starred' ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300' : 'text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800'"
+              class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] font-medium transition-colors"
+              :class="folder === 'starred' ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300' : 'text-gray-700 hover:bg-gray-200/60 dark:text-gray-300 dark:hover:bg-gray-800'"
               @click="selectFolder('starred')"
             >
-              <i class="ri-star-line text-amber-500"></i> 星标邮件
+              <i class="ri-star-line text-base text-amber-500"></i> 星标邮件
             </button>
             <button
               type="button"
-              class="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors"
-              :class="folder === 'archived' ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300' : 'text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800'"
+              class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] font-medium transition-colors"
+              :class="folder === 'archived' ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300' : 'text-gray-700 hover:bg-gray-200/60 dark:text-gray-300 dark:hover:bg-gray-800'"
               @click="selectFolder('archived')"
             >
-              <i class="ri-archive-line"></i> 已归档
+              <i class="ri-archive-line text-base"></i> 已归档
             </button>
           </div>
 
-          <div class="border-t border-gray-200 pt-3 dark:border-gray-800">
-            <div class="mb-2 flex items-center justify-between text-xs text-gray-500">
-              <span>我的地址 ({{ addresses.length }})</span>
-              <button v-if="filterAddress" type="button" class="text-blue-600 hover:underline" @click="filterAddress = ''">全部</button>
+          <div class="border-t border-gray-200 pt-2.5 dark:border-gray-800">
+            <div class="mb-1.5 flex items-center justify-between px-2.5 text-[11px] font-semibold tracking-wider text-gray-400 uppercase dark:text-gray-500">
+              <span>收件地址 ({{ addresses.length }})</span>
+              <button v-if="filterAddress" type="button" class="font-medium text-blue-600 normal-case hover:underline" @click="filterAddress = ''">
+                全部
+              </button>
             </div>
-            <div v-if="addresses.length === 0" class="text-xs text-gray-400">尚未绑定收件地址</div>
-            <div class="space-y-1">
+            <div v-if="addresses.length === 0" class="px-2.5 text-xs text-gray-400">尚未绑定收件地址</div>
+            <div class="space-y-0.5">
               <button
                 v-for="a in addresses"
                 :key="a.address"
                 type="button"
-                class="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors"
-                :class="filterAddress === a.address ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300' : 'text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800'"
+                class="flex w-full items-center justify-between gap-1.5 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors"
+                :class="filterAddress === a.address ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300' : 'text-gray-700 hover:bg-gray-200/60 dark:text-gray-300 dark:hover:bg-gray-800'"
                 @click="filterAddress = filterAddress === a.address ? '' : a.address"
               >
                 <span class="truncate font-mono" :title="a.address">{{ a.address }}</span>
-                <FwbBadge :type="a.status === 'active' ? 'green' : 'yellow'" size="xs">
-                  {{ a.status === 'active' ? '收信' : '冻结' }}
-                </FwbBadge>
+                <span
+                  class="h-1.5 w-1.5 shrink-0 rounded-full"
+                  :class="a.status === 'active' ? 'bg-emerald-500' : 'bg-amber-500'"
+                  :title="a.status === 'active' ? '收信中' : '已冻结'"
+                ></span>
               </button>
             </div>
           </div>
         </div>
 
-        <div v-if="session.user" class="mt-4 border-t border-gray-200 pt-3 dark:border-gray-800">
-          <div class="mb-1 flex justify-between text-[11px] text-gray-500">
+        <div v-if="session.user" class="shrink-0 border-t border-gray-200 px-3.5 py-2.5 dark:border-gray-800">
+          <div class="mb-1 flex justify-between text-[11px] text-gray-500 dark:text-gray-400">
             <span>邮件空间</span>
             <span>{{ formatBytes(session.user.mailStorageUsed) }} / {{ mailLimit > 0 ? formatBytes(mailLimit) : '不限' }}</span>
           </div>
@@ -70,21 +74,28 @@
         </div>
       </aside>
 
-      <!-- 中栏：紧凑邮件列表 -->
-      <section class="flex min-h-0 flex-col border-b border-gray-200 dark:border-gray-800 lg:border-r lg:border-b-0">
-        <div class="space-y-2 border-b border-gray-200 p-3 dark:border-gray-800">
-          <div class="flex items-center gap-1.5">
-            <FwbInput v-model="query" size="sm" placeholder="搜索主题、发件人..." class="flex-1" @keydown.enter="loadMessages" />
-            <FwbButton size="sm" color="alternative" @click="loadMessages"><i class="ri-search-line"></i></FwbButton>
-          </div>
-          <div class="flex items-center justify-between text-xs">
-            <FwbCheckbox v-model="unreadOnly" label="仅看未读" @change="loadMessages" />
-            <span class="text-gray-500">共 {{ total }} 封</span>
-          </div>
+      <!-- 窗格 2：搜索 + 紧凑邮件列表 -->
+      <section class="flex min-h-0 flex-col border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900 lg:border-r lg:border-b-0">
+        <div class="flex h-13 shrink-0 items-center gap-1.5 border-b border-gray-200 px-3 dark:border-gray-800">
+          <FwbInput v-model="query" size="sm" placeholder="搜索主题、发件人..." class="min-w-0 flex-1" @keydown.enter="loadMessages">
+            <template #prefix>
+              <i class="ri-search-line text-gray-400"></i>
+            </template>
+          </FwbInput>
+          <button
+            type="button"
+            class="shrink-0 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors"
+            :class="unreadOnly ? 'border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300' : 'border-gray-200 text-gray-600 hover:bg-gray-100 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800'"
+            title="仅看未读"
+            @click="unreadOnly = !unreadOnly; void loadMessages()"
+          >
+            未读
+          </button>
+          <span class="shrink-0 text-[11px] text-gray-400">{{ total }}</span>
         </div>
 
         <div class="thin-scroll flex-1 divide-y divide-gray-100 overflow-y-auto dark:divide-gray-800">
-          <div v-if="loadingList" class="flex items-center justify-center gap-2 py-10 text-xs text-gray-500">
+          <div v-if="loadingList" class="flex items-center justify-center gap-2 py-12 text-xs text-gray-500">
             <FwbSpinner size="4" color="blue" /> 加载中...
           </div>
           <div v-else-if="visibleItems.length === 0" class="py-12 text-center text-sm text-gray-500">
@@ -93,32 +104,32 @@
           <div
             v-for="it in visibleItems"
             :key="it.messageId"
-            class="cursor-pointer space-y-1 px-3.5 py-3 transition-colors"
+            class="cursor-pointer border-l-2 px-3.5 py-2.5 transition-colors"
             :class="
               activeDetail?.mailbox.messageId === it.messageId
-                ? 'bg-blue-50/80 dark:bg-blue-950/50'
-                : 'hover:bg-gray-50 dark:hover:bg-gray-800/50'
+                ? 'border-l-blue-600 bg-blue-50/70 dark:border-l-blue-400 dark:bg-blue-950/40'
+                : 'border-l-transparent hover:bg-gray-50 dark:hover:bg-gray-800/50'
             "
             @click="openMessage(it.messageId)"
           >
             <div class="flex items-center justify-between gap-2">
               <div class="flex min-w-0 items-center gap-1.5">
-                <span v-if="!it.isRead" class="h-2 w-2 shrink-0 rounded-full bg-blue-600"></span>
+                <span v-if="!it.isRead" class="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600"></span>
                 <span class="truncate text-xs font-semibold text-gray-900 dark:text-white">
                   {{ it.message.fromName || it.message.fromAddress }}
                 </span>
               </div>
               <span class="shrink-0 text-[11px] text-gray-400">{{ formatTime(it.message.sentAt) }}</span>
             </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="truncate text-sm text-gray-800 dark:text-gray-200" :class="{ 'font-semibold': !it.isRead }">
+            <div class="mt-0.5 flex items-center justify-between gap-2">
+              <span class="truncate text-[13px] text-gray-800 dark:text-gray-200" :class="{ 'font-semibold': !it.isRead }">
                 {{ it.message.subject || '(无主题)' }}
               </span>
               <button type="button" class="shrink-0 text-sm" @click.stop="toggleStar(it)">
                 <i :class="it.isStarred ? 'ri-star-fill text-amber-400' : 'ri-star-line text-gray-300 dark:text-gray-600'"></i>
               </button>
             </div>
-            <div class="flex items-center justify-between gap-2 text-xs text-gray-500 dark:text-gray-400">
+            <div class="mt-0.5 flex items-center justify-between gap-2 text-xs text-gray-500 dark:text-gray-400">
               <span class="truncate">{{ it.message.snippet || '...' }}</span>
               <span v-if="it.message.attachmentCount > 0" class="flex shrink-0 items-center gap-0.5 text-[11px]">
                 <i class="ri-attachment-2"></i> {{ it.message.attachmentCount }}
@@ -128,15 +139,15 @@
         </div>
       </section>
 
-      <!-- 右栏：常驻阅读窗格（HTML 邮件跑在隔离沙箱 iframe 内） -->
-      <section class="flex min-h-0 min-w-0 flex-col">
+      <!-- 窗格 3：全高贴边阅读窗格 -->
+      <section class="flex min-h-0 min-w-0 flex-col bg-white dark:bg-gray-900">
         <div v-if="!activeDetail" class="m-auto flex flex-col items-center gap-2 p-8 text-center text-gray-400">
           <i class="ri-mail-open-line text-4xl"></i>
           <span class="text-sm">选择左侧一封邮件开始阅读</span>
         </div>
 
         <template v-else>
-          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 px-4 py-2.5 dark:border-gray-800">
+          <div class="flex h-13 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-gray-200 px-4 dark:border-gray-800">
             <div class="flex flex-wrap items-center gap-1.5">
               <FwbButton size="xs" color="alternative" @click="toggleStar(activeDetail.mailbox)">
                 <i :class="activeDetail.mailbox.isStarred ? 'ri-star-fill text-amber-400' : 'ri-star-line'" class="mr-1"></i>
@@ -184,7 +195,7 @@
             </div>
           </div>
 
-          <div class="space-y-1.5 border-b border-gray-200 px-5 py-3.5 dark:border-gray-800">
+          <div class="shrink-0 space-y-1 border-b border-gray-200 px-5 py-3 dark:border-gray-800">
             <h2 class="text-base font-bold text-gray-900 dark:text-white">{{ activeDetail.mailbox.message.subject || '(无主题)' }}</h2>
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div class="flex flex-wrap items-center gap-2 text-gray-700 dark:text-gray-300">
@@ -202,32 +213,32 @@
             </div>
           </div>
 
-          <div class="thin-scroll flex-1 overflow-y-auto p-4">
+          <div class="thin-scroll flex-1 overflow-y-auto">
             <iframe
               v-if="activeDetail.htmlBody && !preferText"
               :srcdoc="sandboxedMailSrcdoc"
               sandbox="allow-same-origin"
-              class="h-full min-h-[320px] w-full rounded-lg border border-gray-200 dark:border-gray-700"
+              class="h-full min-h-[320px] w-full border-0"
             />
             <pre
               v-else
-              class="whitespace-pre-wrap font-sans text-sm leading-relaxed text-gray-800 dark:text-gray-200"
+              class="whitespace-pre-wrap p-5 font-sans text-sm leading-relaxed text-gray-800 dark:text-gray-200"
             >{{ activeDetail.textBody || '(空正文)' }}</pre>
           </div>
 
           <div
             v-if="attachments.length > 0"
-            class="flex flex-wrap gap-2.5 border-t border-gray-200 bg-gray-50 px-4 py-3 dark:border-gray-800 dark:bg-gray-900/70"
+            class="flex shrink-0 flex-wrap gap-2 border-t border-gray-200 bg-gray-50/70 px-4 py-2.5 dark:border-gray-800 dark:bg-gray-950/50"
           >
             <div
               v-for="pt in attachments"
               :key="pt.id"
-              class="flex items-center gap-3 rounded-lg border border-gray-200 bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-800"
+              class="flex items-center gap-2.5 rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 dark:border-gray-700 dark:bg-gray-900"
             >
-              <FileKindIcon :name="pt.fileName || 'file.bin'" :size="20" />
+              <FileKindIcon :name="pt.fileName || 'file.bin'" :size="18" />
               <div class="text-xs">
                 <div class="font-medium text-gray-900 dark:text-white">{{ pt.fileName || `part-${pt.id}` }}</div>
-                <div class="text-gray-500">{{ formatBytes(pt.sizePlain) }}</div>
+                <div class="text-[11px] text-gray-500">{{ formatBytes(pt.sizePlain) }}</div>
               </div>
               <div class="flex items-center gap-1">
                 <FwbButton size="xs" color="alternative" @click="previewPart(pt)">预览</FwbButton>
@@ -240,7 +251,7 @@
       </section>
     </div>
 
-    <!-- 地址管理弹窗（内置表单，支持内联申请解绑） -->
+    <!-- 地址管理弹窗 -->
     <FwbModal v-if="addrModalOpen" size="lg" @close="addrModalOpen = false">
       <template #header>
         <div class="text-base font-semibold text-gray-900 dark:text-white">邮箱地址与解绑管理</div>
@@ -259,13 +270,9 @@
           </FwbTab>
 
           <FwbTab name="list" title="已绑定地址">
-            <div class="mt-3 space-y-2.5">
-              <div v-if="addresses.length === 0" class="py-4 text-center text-sm text-gray-500">暂无已绑定地址</div>
-              <div
-                v-for="a in addresses"
-                :key="a.address"
-                class="space-y-2 rounded-lg border border-gray-200 p-3 dark:border-gray-700"
-              >
+            <div class="mt-3 divide-y divide-gray-200 dark:divide-gray-700">
+              <div v-if="addresses.length === 0" class="py-6 text-center text-sm text-gray-500">暂无已绑定地址</div>
+              <div v-for="a in addresses" :key="a.address" class="space-y-2 py-2.5">
                 <div class="flex items-center justify-between gap-2">
                   <span class="font-mono text-sm font-medium text-gray-900 dark:text-white">{{ a.address }}</span>
                   <FwbButton size="xs" color="alternative" @click="unbindTarget = unbindTarget === a.address ? '' : a.address">
@@ -281,13 +288,9 @@
           </FwbTab>
 
           <FwbTab name="requests" title="解绑审核记录">
-            <div class="mt-3 space-y-2">
-              <div v-if="unbindRequests.length === 0" class="py-4 text-center text-sm text-gray-500">暂无记录</div>
-              <div
-                v-for="u in unbindRequests"
-                :key="u.id"
-                class="flex items-center justify-between rounded-lg border border-gray-200 px-3 py-2 text-xs dark:border-gray-700"
-              >
+            <div class="mt-3 divide-y divide-gray-200 dark:divide-gray-700">
+              <div v-if="unbindRequests.length === 0" class="py-6 text-center text-sm text-gray-500">暂无记录</div>
+              <div v-for="u in unbindRequests" :key="u.id" class="flex items-center justify-between py-2.5 text-xs">
                 <div>
                   <span class="font-mono font-medium">{{ u.address }}</span>
                   <span v-if="u.reason" class="ml-2 text-gray-500">{{ u.reason }}</span>
@@ -316,7 +319,7 @@
 
 <script setup lang="ts">
 import DOMPurify from 'dompurify'
-import { FwbBadge, FwbButton, FwbCheckbox, FwbInput, FwbModal, FwbProgress, FwbSelect, FwbSpinner, FwbTab, FwbTabs } from 'flowbite-vue'
+import { FwbBadge, FwbButton, FwbInput, FwbModal, FwbProgress, FwbSelect, FwbSpinner, FwbTab, FwbTabs } from 'flowbite-vue'
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { api } from '../api/client'
 import type { DeliveryPlan, MailAddress, MailboxItem, MailDetailView, MailPart, MailUnbindRequest } from '../api/types'
@@ -387,7 +390,7 @@ const sandboxedMailSrcdoc = computed(() => {
   const bg = lightPaperMail.value || session.theme === 'light' ? '#ffffff' : '#111827'
   const fg = lightPaperMail.value || session.theme === 'light' ? '#1f2937' : '#e5e7eb'
   return `<!doctype html><html><head><meta charset="utf-8"><style>
-    body{margin:16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px;line-height:1.6;background:${bg};color:${fg};word-break:break-word}
+    body{margin:20px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px;line-height:1.6;background:${bg};color:${fg};word-break:break-word}
     img{max-width:100%;height:auto} a{color:#2563eb}
   </style></head><body>${clean}</body></html>`
 })

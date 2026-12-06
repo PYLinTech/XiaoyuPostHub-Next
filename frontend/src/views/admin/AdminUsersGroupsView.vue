@@ -1,91 +1,116 @@
 <template>
   <AdminLayout>
-    <FwbTabs v-model="tab" variant="underline">
-      <FwbTab name="users" title="账号管理">
-        <div class="mt-3 rounded-xl border border-gray-200 bg-white p-5 shadow-xs dark:border-gray-800 dark:bg-gray-900">
-          <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div class="w-64">
+    <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <!-- 单层 52px 命令栏：内联 Tab 切换 + 搜索 + 新建按钮 -->
+      <header class="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-gray-200 px-4 dark:border-gray-800">
+        <div class="flex items-center gap-1 rounded-lg bg-gray-100 p-0.5 dark:bg-gray-800">
+          <button
+            type="button"
+            class="rounded-md px-3 py-1 text-xs font-medium transition-colors"
+            :class="tab === 'users' ? 'bg-white text-gray-900 shadow-2xs dark:bg-gray-700 dark:text-white' : 'text-gray-600 hover:text-gray-900 dark:text-gray-400'"
+            @click="tab = 'users'"
+          >
+            账号管理 ({{ users.length }})
+          </button>
+          <button
+            type="button"
+            class="rounded-md px-3 py-1 text-xs font-medium transition-colors"
+            :class="tab === 'groups' ? 'bg-white text-gray-900 shadow-2xs dark:bg-gray-700 dark:text-white' : 'text-gray-600 hover:text-gray-900 dark:text-gray-400'"
+            @click="tab = 'groups'"
+          >
+            用户组与配额 ({{ groups.length }})
+          </button>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <template v-if="tab === 'users'">
+            <div class="w-44 sm:w-56">
               <FwbInput v-model="userQ" size="sm" placeholder="搜索账号/昵称..." @keydown.enter="loadUsers" />
             </div>
-            <FwbButton size="sm" color="blue" @click="createUserOpen = true">新建用户</FwbButton>
-          </div>
-
-          <div class="overflow-x-auto">
-            <table class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
-              <thead class="border-b border-gray-200 bg-gray-50 text-xs font-semibold text-gray-500 uppercase dark:border-gray-800 dark:bg-gray-800/60">
-                <tr>
-                  <th class="px-3 py-2.5">ID / 账号</th>
-                  <th class="px-3 py-2.5">昵称</th>
-                  <th class="px-3 py-2.5">所属用户组</th>
-                  <th class="px-3 py-2.5">网盘 / 邮件占用</th>
-                  <th class="px-3 py-2.5">状态</th>
-                  <th class="px-3 py-2.5 text-right">操作</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
-                <tr v-for="u in users" :key="u.id" class="hover:bg-gray-50 dark:hover:bg-gray-800/40">
-                  <td class="px-3 py-2.5 font-medium text-gray-900 dark:text-white">#{{ u.id }} {{ u.account }}</td>
-                  <td class="px-3 py-2.5">{{ u.displayName }}</td>
-                  <td class="px-3 py-2.5">
-                    <FwbSelect
-                      size="sm"
-                      :model-value="u.groupName"
-                      :options="groupSelectOptions"
-                      class="w-40"
-                      @update:model-value="changeUserGroup(u, String($event))"
-                    />
-                  </td>
-                  <td class="px-3 py-2.5 text-xs text-gray-500">{{ formatBytes(u.storageUsed) }} / {{ formatBytes(u.mailStorageUsed) }}</td>
-                  <td class="px-3 py-2.5">
-                    <FwbBadge :type="u.status === 1 ? 'green' : 'red'">{{ u.status === 1 ? '正常' : '禁用' }}</FwbBadge>
-                  </td>
-                  <td class="px-3 py-2.5 text-right">
-                    <div class="inline-flex gap-1.5">
-                      <FwbButton size="xs" color="alternative" @click="resetUserPwd(u)">重设密码</FwbButton>
-                      <FwbButton size="xs" :color="u.status === 1 ? 'red' : 'green'" @click="toggleUserStatus(u)">
-                        {{ u.status === 1 ? '禁用' : '启用' }}
-                      </FwbButton>
-                    </div>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+            <FwbButton size="xs" color="blue" @click="createUserOpen = true">新建用户</FwbButton>
+          </template>
+          <template v-else>
+            <FwbButton size="xs" color="blue" @click="openGroupEditor()">新建用户组</FwbButton>
+          </template>
         </div>
-      </FwbTab>
+      </header>
 
-      <FwbTab name="groups" title="用户组与配额">
-        <div class="mt-3 space-y-4">
-          <div class="flex justify-end">
-            <FwbButton size="sm" color="blue" @click="openGroupEditor()">新建用户组</FwbButton>
-          </div>
-          <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <div
-              v-for="g in groups"
-              :key="g.Name"
-              class="space-y-3 rounded-xl border border-gray-200 bg-white p-5 shadow-xs dark:border-gray-800 dark:bg-gray-900"
-            >
-              <div class="flex items-center justify-between gap-2">
-                <div>
-                  <strong class="text-base text-gray-900 dark:text-white">{{ g.DisplayName }}</strong>
-                  <span class="ml-1.5 font-mono text-xs text-gray-400">({{ g.Name }})</span>
+      <div class="thin-scroll flex-1 overflow-auto">
+        <!-- 账号表格 -->
+        <table v-if="tab === 'users'" class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
+          <thead class="sticky top-0 z-10 border-b border-gray-200 bg-gray-50/95 text-xs font-semibold text-gray-500 uppercase backdrop-blur dark:border-gray-800 dark:bg-gray-900/95 dark:text-gray-400">
+            <tr>
+              <th class="px-4 py-2.5">ID / 账号</th>
+              <th class="px-3 py-2.5">昵称</th>
+              <th class="px-3 py-2.5">所属用户组</th>
+              <th class="px-3 py-2.5">网盘 / 邮件占用</th>
+              <th class="px-3 py-2.5">状态</th>
+              <th class="px-4 py-2.5 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
+            <tr v-for="u in users" :key="u.id" class="hover:bg-gray-50 dark:hover:bg-gray-800/40">
+              <td class="px-4 py-2 font-medium text-gray-900 dark:text-white">#{{ u.id }} {{ u.account }}</td>
+              <td class="px-3 py-2">{{ u.displayName }}</td>
+              <td class="px-3 py-2">
+                <FwbSelect
+                  size="sm"
+                  :model-value="u.groupName"
+                  :options="groupSelectOptions"
+                  class="w-40"
+                  @update:model-value="changeUserGroup(u, String($event))"
+                />
+              </td>
+              <td class="px-3 py-2 text-xs text-gray-500">{{ formatBytes(u.storageUsed) }} / {{ formatBytes(u.mailStorageUsed) }}</td>
+              <td class="px-3 py-2">
+                <FwbBadge :type="u.status === 1 ? 'green' : 'red'">{{ u.status === 1 ? '正常' : '禁用' }}</FwbBadge>
+              </td>
+              <td class="px-4 py-2 text-right">
+                <div class="inline-flex gap-1.5">
+                  <FwbButton size="xs" color="alternative" @click="resetUserPwd(u)">重设密码</FwbButton>
+                  <FwbButton size="xs" :color="u.status === 1 ? 'red' : 'green'" @click="toggleUserStatus(u)">
+                    {{ u.status === 1 ? '禁用' : '启用' }}
+                  </FwbButton>
                 </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <!-- 用户组表格（告别 2 列嵌套卡片，全宽扁平展示） -->
+        <table v-else class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
+          <thead class="sticky top-0 z-10 border-b border-gray-200 bg-gray-50/95 text-xs font-semibold text-gray-500 uppercase backdrop-blur dark:border-gray-800 dark:bg-gray-900/95 dark:text-gray-400">
+            <tr>
+              <th class="px-4 py-2.5">用户组</th>
+              <th class="px-3 py-2.5">默认写入存储池</th>
+              <th class="px-3 py-2.5">网盘额度</th>
+              <th class="px-3 py-2.5">日 / 月流量</th>
+              <th class="px-3 py-2.5">邮箱额度</th>
+              <th class="px-4 py-2.5 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
+            <tr v-for="g in groups" :key="g.Name" class="hover:bg-gray-50 dark:hover:bg-gray-800/40">
+              <td class="px-4 py-2.5">
+                <strong class="text-gray-900 dark:text-white">{{ g.DisplayName }}</strong>
+                <span class="ml-1.5 font-mono text-xs text-gray-400">({{ g.Name }})</span>
+              </td>
+              <td class="px-3 py-2.5">
+                <FwbBadge type="default" size="xs">{{ g.DefaultStorageID || '跟随站点默认' }}</FwbBadge>
+              </td>
+              <td class="px-3 py-2.5 text-xs text-gray-600 dark:text-gray-400">{{ formatQuota(g.quotas?.storage) }}</td>
+              <td class="px-3 py-2.5 text-xs text-gray-600 dark:text-gray-400">
+                {{ formatQuota(g.quotas?.traffic_daily) }} / {{ formatQuota(g.quotas?.traffic_monthly) }}
+              </td>
+              <td class="px-3 py-2.5 text-xs text-gray-600 dark:text-gray-400">{{ formatQuota(g.quotas?.mail_storage) }}</td>
+              <td class="px-4 py-2.5 text-right">
                 <FwbButton size="xs" color="blue" outline @click="openGroupEditor(g)">编辑权限与配额</FwbButton>
-              </div>
-              <div class="text-xs text-gray-500">
-                默认写入存储池：<FwbBadge type="default" size="xs">{{ g.DefaultStorageID || '跟随站点默认' }}</FwbBadge>
-              </div>
-              <div class="flex flex-wrap gap-3 text-xs text-gray-600 dark:text-gray-400">
-                <span>存储: {{ formatQuota(g.quotas?.storage) }}</span>
-                <span>日流量: {{ formatQuota(g.quotas?.traffic_daily) }}</span>
-                <span>月流量: {{ formatQuota(g.quotas?.traffic_monthly) }}</span>
-                <span>邮箱: {{ formatQuota(g.quotas?.mail_storage) }}</span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </FwbTab>
-    </FwbTabs>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
 
     <FwbModal v-if="createUserOpen" size="md" @close="createUserOpen = false">
       <template #header><div class="text-base font-semibold">新建用户</div></template>
@@ -145,7 +170,7 @@
 </template>
 
 <script setup lang="ts">
-import { FwbBadge, FwbButton, FwbCheckbox, FwbInput, FwbModal, FwbSelect, FwbTab, FwbTabs } from 'flowbite-vue'
+import { FwbBadge, FwbButton, FwbCheckbox, FwbInput, FwbModal, FwbSelect } from 'flowbite-vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../../api/client'
 import { hasPermMask, PermLabels, type GroupWithQuotas, type PublicUser, type StoragePoolView } from '../../api/types'
@@ -154,7 +179,7 @@ import { toast } from '../../stores/toast'
 import { formatBytes } from '../../utils/format'
 import AdminLayout from './AdminLayout.vue'
 
-const tab = ref('users')
+const tab = ref<'users' | 'groups'>('users')
 const userQ = ref('')
 const users = ref<PublicUser[]>([])
 const groups = ref<GroupWithQuotas[]>([])

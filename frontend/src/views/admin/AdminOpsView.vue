@@ -1,150 +1,160 @@
 <template>
   <AdminLayout>
-    <FwbTabs v-model="tab" variant="underline">
-      <FwbTab name="invites" title="邀请码">
-        <div class="mt-3 space-y-4 rounded-xl border border-gray-200 bg-white p-5 shadow-xs dark:border-gray-800 dark:bg-gray-900">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <h3 class="text-base font-semibold text-gray-900 dark:text-white">注册邀请码</h3>
-            <FwbButton size="sm" color="blue" @click="createInviteOpen = true">生成邀请码</FwbButton>
-          </div>
-          <div class="overflow-x-auto">
-            <table class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
-              <thead class="border-b border-gray-200 bg-gray-50 text-xs font-semibold text-gray-500 uppercase dark:border-gray-800 dark:bg-gray-800/60">
-                <tr>
-                  <th class="px-3 py-2.5">邀请码</th>
-                  <th class="px-3 py-2.5">默认用户组</th>
-                  <th class="px-3 py-2.5">已用 / 上限</th>
-                  <th class="px-3 py-2.5">备注</th>
-                  <th class="px-3 py-2.5 text-right">操作</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
-                <tr v-for="i in invites" :key="i.id" class="hover:bg-gray-50 dark:hover:bg-gray-800/40">
-                  <td class="px-3 py-2.5 font-mono font-semibold text-gray-900 dark:text-white">{{ i.code }}</td>
-                  <td class="px-3 py-2.5">{{ i.groupName }}</td>
-                  <td class="px-3 py-2.5 text-xs">{{ i.usedCount }} / {{ i.maxUses || '∞' }}</td>
-                  <td class="px-3 py-2.5 text-xs text-gray-500">{{ i.note || '-' }}</td>
-                  <td class="px-3 py-2.5 text-right">
-                    <FwbButton size="xs" color="red" @click="delInvite(i.id)">删除</FwbButton>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+    <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <!-- 单层 52px 命令栏：内置分段 Tab + 上下文主按钮 -->
+      <header class="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-gray-200 px-4 dark:border-gray-800">
+        <div class="flex items-center gap-1 overflow-x-auto rounded-lg bg-gray-100 p-0.5 dark:bg-gray-800">
+          <button
+            v-for="t in tabItems"
+            :key="t.key"
+            type="button"
+            class="shrink-0 rounded-md px-3 py-1 text-xs font-medium transition-colors"
+            :class="tab === t.key ? 'bg-white text-gray-900 shadow-2xs dark:bg-gray-700 dark:text-white' : 'text-gray-600 hover:text-gray-900 dark:text-gray-400'"
+            @click="tab = t.key"
+          >
+            {{ t.label }}
+          </button>
         </div>
-      </FwbTab>
 
-      <FwbTab name="announcements" title="公告与通知">
-        <div class="mt-3 space-y-4 rounded-xl border border-gray-200 bg-white p-5 shadow-xs dark:border-gray-800 dark:bg-gray-900">
-          <form class="space-y-3 rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-gray-700 dark:bg-gray-800/50" @submit.prevent="createAnn">
-            <div class="grid grid-cols-1 gap-3 sm:grid-cols-3 sm:items-end">
-              <FwbSelect v-model="annForm.kind" label="公告类型" :options="annKindOptions" />
-              <FwbInput v-model="annForm.title" label="标题" placeholder="输入标题" required />
-              <div class="pb-1.5"><FwbCheckbox v-model="annForm.pinned" label="置顶显示" /></div>
-            </div>
-            <FwbTextarea v-model="annForm.body" label="内容（支持 Markdown）" :rows="3" required />
-            <FwbButton size="sm" color="blue" type="submit">发布公告</FwbButton>
-          </form>
-
-          <div class="space-y-2.5">
-            <div
-              v-for="a in announcements"
-              :key="a.id"
-              class="flex items-start justify-between gap-3 rounded-lg border border-gray-200 p-3.5 dark:border-gray-700"
-            >
-              <div>
-                <div class="flex items-center gap-2">
-                  <strong class="text-sm text-gray-900 dark:text-white">{{ a.title }}</strong>
-                  <FwbBadge type="default" size="xs">{{ a.kind }}</FwbBadge>
-                </div>
-                <p class="mt-1 text-xs text-gray-600 dark:text-gray-400">{{ a.body }}</p>
-              </div>
-              <FwbButton size="xs" color="red" @click="delAnn(a.id)">删除</FwbButton>
-            </div>
-          </div>
+        <div class="flex shrink-0 items-center gap-2">
+          <FwbButton v-if="tab === 'invites'" size="xs" color="blue" @click="createInviteOpen = true">生成邀请码</FwbButton>
+          <FwbButton v-else-if="tab === 'settings'" size="xs" color="blue" @click="saveSettings">保存系统参数</FwbButton>
+          <FwbButton v-else size="xs" color="alternative" @click="loadAll">刷新</FwbButton>
         </div>
-      </FwbTab>
+      </header>
 
-      <FwbTab name="traffic" title="流量与审计">
-        <div class="mt-3 grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <div class="rounded-xl border border-gray-200 bg-white p-5 shadow-xs dark:border-gray-800 dark:bg-gray-900">
-            <h3 class="mb-3 text-sm font-semibold text-gray-900 dark:text-white">每日流量汇总（近 30 天）</h3>
-            <div class="space-y-2 text-xs">
-              <div v-for="d in trafficDaily" :key="d.day + d.actorType" class="flex justify-between border-b border-gray-100 pb-1.5 dark:border-gray-800">
-                <span>{{ d.day }} · <FwbBadge size="xs" type="default">{{ d.actorType }}</FwbBadge></span>
-                <span class="font-medium">{{ formatBytes(d.bytes) }} ({{ d.requests }} 次)</span>
-              </div>
-            </div>
+      <!-- 邀请码全宽表格 -->
+      <div v-if="tab === 'invites'" class="thin-scroll flex-1 overflow-auto">
+        <table class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
+          <thead class="sticky top-0 z-10 border-b border-gray-200 bg-gray-50/95 text-xs font-semibold text-gray-500 uppercase backdrop-blur dark:border-gray-800 dark:bg-gray-900/95 dark:text-gray-400">
+            <tr>
+              <th class="px-4 py-2.5">邀请码</th>
+              <th class="px-3 py-2.5">默认用户组</th>
+              <th class="px-3 py-2.5">已用 / 上限</th>
+              <th class="px-3 py-2.5">备注</th>
+              <th class="px-4 py-2.5 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
+            <tr v-for="i in invites" :key="i.id" class="hover:bg-gray-50 dark:hover:bg-gray-800/40">
+              <td class="px-4 py-2 font-mono font-semibold text-gray-900 dark:text-white">{{ i.code }}</td>
+              <td class="px-3 py-2">{{ i.groupName }}</td>
+              <td class="px-3 py-2 text-xs">{{ i.usedCount }} / {{ i.maxUses || '∞' }}</td>
+              <td class="px-3 py-2 text-xs text-gray-500">{{ i.note || '-' }}</td>
+              <td class="px-4 py-2 text-right">
+                <FwbButton size="xs" color="red" @click="delInvite(i.id)">删除</FwbButton>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 公告与通知（贴边发布栏 + 分割列表） -->
+      <div v-else-if="tab === 'announcements'" class="thin-scroll flex-1 divide-y divide-gray-200 overflow-auto dark:divide-gray-800">
+        <form class="space-y-3 bg-gray-50/50 p-4 dark:bg-gray-950/30" @submit.prevent="createAnn">
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-3 sm:items-end">
+            <FwbSelect v-model="annForm.kind" label="公告类型" :options="annKindOptions" />
+            <FwbInput v-model="annForm.title" label="标题" placeholder="输入标题" required />
+            <div class="pb-1.5"><FwbCheckbox v-model="annForm.pinned" label="置顶显示" /></div>
           </div>
+          <FwbTextarea v-model="annForm.body" label="内容（支持 Markdown）" :rows="3" required />
+          <FwbButton size="sm" color="blue" type="submit">发布公告</FwbButton>
+        </form>
 
-          <div class="rounded-xl border border-gray-200 bg-white p-5 shadow-xs dark:border-gray-800 dark:bg-gray-900">
-            <h3 class="mb-3 text-sm font-semibold text-gray-900 dark:text-white">审计日志（最新 50 条）</h3>
-            <div class="thin-scroll max-h-96 space-y-2 overflow-y-auto text-xs">
-              <div v-for="a in auditLogs" :key="a.id" class="flex justify-between gap-2 border-b border-gray-100 pb-1.5 dark:border-gray-800">
-                <span class="truncate">
-                  <strong>{{ a.action }}</strong> · {{ a.actorName }} → <code class="font-mono">{{ a.target }}</code>
-                </span>
-                <span class="shrink-0 text-gray-400">{{ formatTime(a.createdAt) }}</span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </FwbTab>
-
-      <FwbTab name="settings" title="系统参数">
-        <div class="mt-3 space-y-5 rounded-xl border border-gray-200 bg-white p-5 shadow-xs dark:border-gray-800 dark:bg-gray-900">
-          <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="divide-y divide-gray-100 dark:divide-gray-800">
+          <div v-for="a in announcements" :key="a.id" class="flex items-start justify-between gap-3 px-4 py-3.5">
             <div>
-              <h3 class="text-base font-semibold text-gray-900 dark:text-white">运行期系统设置（热更新立即生效）</h3>
-              <p class="text-xs text-gray-500">改动会实时同步到限流器、CORS、SMTP 收信服务及分享交付策略。</p>
+              <div class="flex items-center gap-2">
+                <strong class="text-sm text-gray-900 dark:text-white">{{ a.title }}</strong>
+                <FwbBadge type="default" size="xs">{{ a.kind }}</FwbBadge>
+              </div>
+              <p class="mt-1 text-xs text-gray-600 dark:text-gray-400">{{ a.body }}</p>
             </div>
-            <FwbButton color="blue" @click="saveSettings">保存修改</FwbButton>
+            <FwbButton size="xs" color="red" @click="delAnn(a.id)">删除</FwbButton>
           </div>
+        </div>
+      </div>
 
-          <div v-for="grp in settingGroups" :key="grp.title" class="space-y-3 border-t border-gray-100 pt-4 dark:border-gray-800">
-            <h4 class="text-sm font-semibold text-gray-800 dark:text-gray-200">{{ grp.title }}</h4>
-            <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <div v-for="item in grp.items" :key="item.key">
-                <div v-if="item.type === 'bool'" class="flex items-center justify-between rounded-lg border border-gray-200 p-3 dark:border-gray-700">
-                  <div>
-                    <div class="text-sm font-medium text-gray-900 dark:text-white">{{ item.label }}</div>
-                    <div class="text-[11px] text-gray-500">{{ item.desc }}</div>
-                  </div>
-                  <FwbToggle
-                    :model-value="settingsMap[item.key] === 'true'"
-                    @update:model-value="settingsMap[item.key] = $event ? 'true' : 'false'"
-                  />
+      <!-- 流量与审计（贴边两栏） -->
+      <div
+        v-else-if="tab === 'traffic'"
+        class="grid min-h-0 flex-1 grid-cols-1 divide-y divide-gray-200 overflow-hidden dark:divide-gray-800 lg:grid-cols-2 lg:divide-x lg:divide-y-0"
+      >
+        <section class="thin-scroll flex min-h-0 flex-col overflow-y-auto p-4">
+          <h3 class="mb-3 text-xs font-semibold tracking-wider text-gray-400 uppercase">每日流量汇总（近 30 天）</h3>
+          <div class="divide-y divide-gray-100 text-xs dark:divide-gray-800">
+            <div v-for="d in trafficDaily" :key="d.day + d.actorType" class="flex justify-between py-2">
+              <span>{{ d.day }} · <FwbBadge size="xs" type="default">{{ d.actorType }}</FwbBadge></span>
+              <span class="font-medium">{{ formatBytes(d.bytes) }} ({{ d.requests }} 次)</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="thin-scroll flex min-h-0 flex-col overflow-y-auto p-4">
+          <h3 class="mb-3 text-xs font-semibold tracking-wider text-gray-400 uppercase">审计日志（最新 50 条）</h3>
+          <div class="divide-y divide-gray-100 text-xs dark:divide-gray-800">
+            <div v-for="a in auditLogs" :key="a.id" class="flex justify-between gap-2 py-2">
+              <span class="truncate">
+                <strong>{{ a.action }}</strong> · {{ a.actorName }} → <code class="font-mono">{{ a.target }}</code>
+              </span>
+              <span class="shrink-0 text-gray-400">{{ formatTime(a.createdAt) }}</span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 系统参数设置（横向分割段，无 nested card boxes） -->
+      <div v-else-if="tab === 'settings'" class="thin-scroll flex-1 divide-y divide-gray-200 overflow-auto dark:divide-gray-800">
+        <div v-for="grp in settingGroups" :key="grp.title" class="p-4 sm:px-5">
+          <h3 class="mb-3 text-xs font-semibold tracking-wider text-gray-400 uppercase">{{ grp.title }}</h3>
+          <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div v-for="item in grp.items" :key="item.key">
+              <div
+                v-if="item.type === 'bool'"
+                class="flex items-center justify-between border-b border-gray-100 py-2 dark:border-gray-800"
+              >
+                <div class="pr-4">
+                  <div class="text-sm font-medium text-gray-900 dark:text-white">{{ item.label }}</div>
+                  <div class="text-[11px] text-gray-500">{{ item.desc }}</div>
                 </div>
-                <FwbSelect
-                  v-else-if="item.options"
-                  v-model="settingsMap[item.key]"
-                  :label="item.label"
-                  :options="item.options"
-                />
-                <FwbInput
-                  v-else
-                  v-model="settingsMap[item.key]"
-                  :label="item.label"
-                  :placeholder="item.desc"
+                <FwbToggle
+                  :model-value="settingsMap[item.key] === 'true'"
+                  @update:model-value="settingsMap[item.key] = $event ? 'true' : 'false'"
                 />
               </div>
+              <FwbSelect
+                v-else-if="item.options"
+                v-model="settingsMap[item.key]"
+                :label="item.label"
+                :options="item.options"
+              />
+              <FwbInput
+                v-else
+                v-model="settingsMap[item.key]"
+                :label="item.label"
+                :placeholder="item.desc"
+              />
             </div>
           </div>
         </div>
-      </FwbTab>
+      </div>
 
-      <FwbTab name="db" title="数据库运维">
-        <div class="mt-3 space-y-4 rounded-xl border border-gray-200 bg-white p-5 shadow-xs dark:border-gray-800 dark:bg-gray-900">
-          <h3 class="text-base font-semibold text-gray-900 dark:text-white">SQLite WAL 数据库状态与维护</h3>
-          <pre v-if="dbStats" class="overflow-x-auto rounded-lg bg-gray-50 p-4 font-mono text-xs text-gray-800 dark:bg-gray-950 dark:text-gray-200">{{ JSON.stringify(dbStats, null, 2) }}</pre>
+      <!-- 数据库运维 -->
+      <div v-else class="thin-scroll flex-1 space-y-4 overflow-auto p-5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-semibold text-gray-900 dark:text-white">SQLite WAL 数据库状态与维护</h3>
+            <p class="text-xs text-gray-500">支持在线 WAL Checkpoint、完整性校验与索引分析优化</p>
+          </div>
           <div class="flex flex-wrap gap-2">
-            <FwbButton size="sm" color="alternative" @click="runDB('checkpoint')">WAL Checkpoint</FwbButton>
-            <FwbButton size="sm" color="alternative" @click="runDB('integrity')">PRAGMA integrity_check</FwbButton>
-            <FwbButton size="sm" color="blue" @click="runDB('optimize')">Analyze & Optimize</FwbButton>
+            <FwbButton size="xs" color="alternative" @click="runDB('checkpoint')">WAL Checkpoint</FwbButton>
+            <FwbButton size="xs" color="alternative" @click="runDB('integrity')">PRAGMA integrity_check</FwbButton>
+            <FwbButton size="xs" color="blue" @click="runDB('optimize')">Analyze & Optimize</FwbButton>
           </div>
         </div>
-      </FwbTab>
-    </FwbTabs>
+        <pre v-if="dbStats" class="overflow-x-auto border-t border-gray-200 pt-3 font-mono text-xs text-gray-800 dark:border-gray-800 dark:text-gray-200">{{ JSON.stringify(dbStats, null, 2) }}</pre>
+      </div>
+    </div>
 
     <FwbModal v-if="createInviteOpen" size="md" @close="createInviteOpen = false">
       <template #header><div class="text-base font-semibold">生成邀请码</div></template>
@@ -166,7 +176,7 @@
 </template>
 
 <script setup lang="ts">
-import { FwbBadge, FwbButton, FwbCheckbox, FwbInput, FwbModal, FwbSelect, FwbTab, FwbTabs, FwbTextarea, FwbToggle } from 'flowbite-vue'
+import { FwbBadge, FwbButton, FwbCheckbox, FwbInput, FwbModal, FwbSelect, FwbTextarea, FwbToggle } from 'flowbite-vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../../api/client'
 import type { Announcement, GroupWithQuotas } from '../../api/types'
@@ -176,6 +186,8 @@ import { toast } from '../../stores/toast'
 import { formatBytes, formatTime } from '../../utils/format'
 import AdminLayout from './AdminLayout.vue'
 
+type OpsTab = 'invites' | 'announcements' | 'traffic' | 'settings' | 'db'
+
 interface SettingDef {
   key: string
   label: string
@@ -183,6 +195,14 @@ interface SettingDef {
   type?: 'bool'
   options?: Array<{ name: string; value: string }>
 }
+
+const tabItems: Array<{ key: OpsTab; label: string }> = [
+  { key: 'invites', label: '邀请码' },
+  { key: 'announcements', label: '公告通知' },
+  { key: 'traffic', label: '流量与审计' },
+  { key: 'settings', label: '系统参数' },
+  { key: 'db', label: '数据库运维' },
+]
 
 const settingGroups: Array<{ title: string; items: SettingDef[] }> = [
   {
@@ -253,7 +273,7 @@ const settingGroups: Array<{ title: string; items: SettingDef[] }> = [
   },
 ]
 
-const tab = ref('invites')
+const tab = ref<OpsTab>('invites')
 const invites = ref<Array<{ id: number; code: string; groupName: string; maxUses: number; usedCount: number; note: string }>>([])
 const groups = ref<GroupWithQuotas[]>([])
 const announcements = ref<Announcement[]>([])
