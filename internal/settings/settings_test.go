@@ -41,7 +41,7 @@ func TestSettingsSecretEncryptionAndHotHooks(t *testing.T) {
 	}
 
 	// Secret key must be sealed in DB, never stored in plaintext.
-	const rawSecret = `{"primary":"abc123"}`
+	const rawSecret = `{"nextId":2,"keys":[{"id":1,"key":"abc123"}]}`
 	if err := st.Set(ctx, KeyCryptoKeys, rawSecret, 1); err != nil {
 		t.Fatal(err)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -17,7 +18,7 @@ type Announcement struct {
 	Pinned    bool    `json:"pinned"`
 	Status    int     `json:"status"`
 	CreatedBy int64   `json:"createdBy"`
-	ExpiresAt int64   `json:"expiresAt"`
+	ExpiresAt *int64  `json:"expiresAt"`
 	CreatedAt int64   `json:"createdAt"`
 	UpdatedAt int64   `json:"updatedAt"`
 	TargetIDs []int64 `json:"targetUserIds,omitempty"`
@@ -55,14 +56,41 @@ type AuditLog struct {
 	CreatedAt int64  `json:"createdAt"`
 }
 
+type OverviewRuntime struct {
+	StartedAt          int64  `json:"startedAt"`
+	DBBytes            int64  `json:"dbBytes"`
+	WALBytes           int64  `json:"walBytes"`
+	SiteMode           string `json:"siteMode"`
+	RegisterMode       string `json:"registerMode"`
+	DirectLinkEnabled  bool   `json:"directLinkEnabled"`
+	APIEnabled         bool   `json:"apiEnabled"`
+	MailReceiveEnabled bool   `json:"mailReceiveEnabled"`
+	GuestDownload      bool   `json:"guestDownload"`
+	GuestPreview       bool   `json:"guestPreview"`
+}
+
 type OverviewStats struct {
-	Users        int64                       `json:"users"`
-	Files        int64                       `json:"files"`
-	PlainBytes   int64                       `json:"plainBytes"`
-	WireBytes    int64                       `json:"wireBytes"`
-	Shares       int64                       `json:"shares"`
-	MailMessages int64                       `json:"mailMessages"`
-	StorageUsed  map[string]StorageUsageStat `json:"storageUsed"`
+	Users                 int64                       `json:"users"`
+	ActiveUsers           int64                       `json:"activeUsers"`
+	DisabledUsers         int64                       `json:"disabledUsers"`
+	NewUsers7d            int64                       `json:"newUsers7d"`
+	ActiveUsers7d         int64                       `json:"activeUsers7d"`
+	Files                 int64                       `json:"files"`
+	DisabledFiles         int64                       `json:"disabledFiles"`
+	PlainBytes            int64                       `json:"plainBytes"`
+	WireBytes             int64                       `json:"wireBytes"`
+	ArchiveBatches        int64                       `json:"archiveBatches"`
+	ArchiveBytes          int64                       `json:"archiveBytes"`
+	Shares                int64                       `json:"shares"`
+	ActiveShares          int64                       `json:"activeShares"`
+	DirectLinks           int64                       `json:"directLinks"`
+	ActiveDirectLinks     int64                       `json:"activeDirectLinks"`
+	MailMessages          int64                       `json:"mailMessages"`
+	Mail7d                int64                       `json:"mail7d"`
+	PendingUnbindRequests int64                       `json:"pendingUnbindRequests"`
+	ActiveInvites         int64                       `json:"activeInvites"`
+	StorageUsed           map[string]StorageUsageStat `json:"storageUsed"`
+	Runtime               *OverviewRuntime            `json:"runtime,omitempty"`
 }
 
 func (db *DB) CreateAnnouncement(ctx context.Context, a Announcement) (Announcement, error) {
@@ -80,7 +108,7 @@ func (db *DB) CreateAnnouncement(ctx context.Context, a Announcement) (Announcem
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO announcements (kind, audience, title, body, pinned, status, created_by, expires_at, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.Kind, a.Audience, a.Title, a.Body, boolToInt(a.Pinned), a.Status, a.CreatedBy, a.ExpiresAt, a.CreatedAt, a.UpdatedAt,
+		a.Kind, a.Audience, a.Title, a.Body, boolToInt(a.Pinned), a.Status, a.CreatedBy, nullInt64Arg(a.ExpiresAt), a.CreatedAt, a.UpdatedAt,
 	)
 	if err != nil {
 		return Announcement{}, err
@@ -101,7 +129,7 @@ func (db *DB) ListAnnouncementsForUser(ctx context.Context, userID int64, includ
 			CASE WHEN ar.user_id IS NOT NULL THEN 1 ELSE 0 END AS is_read
 		FROM announcements a
 		LEFT JOIN announcement_reads ar ON ar.announcement_id = a.id AND ar.user_id = ?
-		WHERE (? = 1 OR (a.status = 1 AND (a.expires_at = 0 OR a.expires_at > ?)))
+		WHERE (? = 1 OR (a.status = 1 AND (a.expires_at IS NULL OR a.expires_at > ?)))
 			AND (
 				? = 1
 				OR a.audience = 'all'
@@ -121,30 +149,117 @@ func (db *DB) ListAnnouncementsForUser(ctx context.Context, userID int64, includ
 	for rows.Next() {
 		var a Announcement
 		var pinned, isRead int
-		if err := rows.Scan(&a.ID, &a.Kind, &a.Audience, &a.Title, &a.Body, &pinned, &a.Status, &a.CreatedBy, &a.ExpiresAt, &a.CreatedAt, &a.UpdatedAt, &isRead); err != nil {
+		var exp sql.NullInt64
+		if err := rows.Scan(&a.ID, &a.Kind, &a.Audience, &a.Title, &a.Body, &pinned, &a.Status, &a.CreatedBy, &exp, &a.CreatedAt, &a.UpdatedAt, &isRead); err != nil {
 			return nil, err
 		}
 		a.Pinned = pinned == 1
+		a.ExpiresAt = fromNullInt64(exp)
 		a.IsRead = isRead == 1
 		out = append(out, a)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if includeDisabled && len(out) > 0 {
+		placeholders := make([]string, len(out))
+		idxByID := make(map[int64]int, len(out))
+		args := make([]any, len(out))
+		for i, a := range out {
+			placeholders[i] = "?"
+			idxByID[a.ID] = i
+			args[i] = a.ID
+		}
+		tRows, terr := db.read.QueryContext(ctx, `
+			SELECT announcement_id, user_id FROM announcement_targets
+			WHERE announcement_id IN (`+strings.Join(placeholders, ",")+`) ORDER BY user_id ASC`, args...)
+		if terr != nil {
+			return nil, terr
+		}
+		defer tRows.Close()
+		for tRows.Next() {
+			var aid, uid int64
+			if err := tRows.Scan(&aid, &uid); err != nil {
+				return nil, err
+			}
+			if idx, ok := idxByID[aid]; ok {
+				out[idx].TargetIDs = append(out[idx].TargetIDs, uid)
+			}
+		}
+		if err := tRows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
-func (db *DB) UpdateAnnouncement(ctx context.Context, a Announcement) error {
+func (db *DB) GetAnnouncementByID(ctx context.Context, id int64) (Announcement, error) {
+	var a Announcement
+	var pinned int
+	var exp sql.NullInt64
+	err := db.read.QueryRowContext(ctx, `
+		SELECT id, kind, audience, title, body, pinned, status, created_by, expires_at, created_at, updated_at
+		FROM announcements WHERE id = ?`, id,
+	).Scan(&a.ID, &a.Kind, &a.Audience, &a.Title, &a.Body, &pinned, &a.Status, &a.CreatedBy, &exp, &a.CreatedAt, &a.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Announcement{}, ErrNotFound
+		}
+		return Announcement{}, err
+	}
+	a.Pinned = pinned == 1
+	a.ExpiresAt = fromNullInt64(exp)
+	rows, err := db.read.QueryContext(ctx, `SELECT user_id FROM announcement_targets WHERE announcement_id = ? ORDER BY user_id ASC`, id)
+	if err != nil {
+		return Announcement{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uid int64
+		if err := rows.Scan(&uid); err != nil {
+			return Announcement{}, err
+		}
+		a.TargetIDs = append(a.TargetIDs, uid)
+	}
+	if err := rows.Err(); err != nil {
+		return Announcement{}, err
+	}
+	return a, nil
+}
+
+func (db *DB) UpdateAnnouncement(ctx context.Context, a Announcement) (Announcement, error) {
 	a.UpdatedAt = time.Now().Unix()
-	res, err := db.write.ExecContext(ctx, `
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return Announcement{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
 		UPDATE announcements SET kind = ?, audience = ?, title = ?, body = ?, pinned = ?, status = ?, expires_at = ?, updated_at = ?
 		WHERE id = ?`,
-		a.Kind, a.Audience, a.Title, a.Body, boolToInt(a.Pinned), a.Status, a.ExpiresAt, a.UpdatedAt, a.ID,
+		a.Kind, a.Audience, a.Title, a.Body, boolToInt(a.Pinned), a.Status, nullInt64Arg(a.ExpiresAt), a.UpdatedAt, a.ID,
 	)
 	if err != nil {
-		return err
+		return Announcement{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+		return Announcement{}, ErrNotFound
 	}
-	return nil
+	if a.TargetIDs != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM announcement_targets WHERE announcement_id = ?`, a.ID); err != nil {
+			return Announcement{}, err
+		}
+		for _, uid := range a.TargetIDs {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO announcement_targets (announcement_id, user_id) VALUES (?, ?)`, a.ID, uid); err != nil {
+				return Announcement{}, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Announcement{}, err
+	}
+	return a, nil
 }
 
 func (db *DB) DeleteAnnouncement(ctx context.Context, id int64) error {
@@ -187,6 +302,63 @@ func (db *DB) GetQuotaUsage(ctx context.Context, actorType ActorType, actorID, m
 		return 0, nil
 	}
 	return used, err
+}
+
+// ReserveTrafficQuotaTx 在单写事务内原子校检并扣减日/月流量配额，防止并发请求超额。
+func (db *DB) ReserveTrafficQuotaTx(ctx context.Context, actorType ActorType, actorID, dayPeriod, monthPeriod string, dayLimit, monthLimit *int64, size int64) error {
+	if size <= 0 {
+		return nil
+	}
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	queryUsed := func(metric, period string) (int64, error) {
+		var used int64
+		err := tx.QueryRowContext(ctx, `
+			SELECT used_bytes FROM quota_counters WHERE actor_type = ? AND actor_id = ? AND metric = ? AND period = ?`,
+			string(actorType), actorID, metric, period).Scan(&used)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		return used, err
+	}
+
+	if dayLimit != nil {
+		used, err := queryUsed("traffic_daily", dayPeriod)
+		if err != nil {
+			return err
+		}
+		if used+size > *dayLimit {
+			return fmt.Errorf("%w: 今日下载/预览流量配额已用尽", ErrQuotaExceeded)
+		}
+	}
+	if monthLimit != nil {
+		used, err := queryUsed("traffic_monthly", monthPeriod)
+		if err != nil {
+			return err
+		}
+		if used+size > *monthLimit {
+			return fmt.Errorf("%w: 本月下载/预览流量配额已用尽", ErrQuotaExceeded)
+		}
+	}
+
+	now := time.Now().Unix()
+	for _, pair := range [2][2]string{{"traffic_daily", dayPeriod}, {"traffic_monthly", monthPeriod}} {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO quota_counters (actor_type, actor_id, metric, period, used_bytes, updated_at)
+			VALUES (?, ?, ?, ?, MAX(0, ?), ?)
+			ON CONFLICT(actor_type, actor_id, metric, period) DO UPDATE SET
+				used_bytes = MAX(0, quota_counters.used_bytes + ?),
+				updated_at = excluded.updated_at`,
+			string(actorType), actorID, pair[0], pair[1], size, now, size,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (db *DB) RecordTraffic(ctx context.Context, l TrafficLog) error {
@@ -281,13 +453,20 @@ func (db *DB) ListAuditLogs(ctx context.Context, action string, limit, offset in
 		limit = 50
 	}
 	action = strings.TrimSpace(action)
+	like := escapeLike(action)
 	var total int64
-	if err := db.read.QueryRowContext(ctx, `SELECT COUNT(1) FROM audit_logs WHERE (? = '' OR action = ?)`, action, action).Scan(&total); err != nil {
+	if err := db.read.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM audit_logs WHERE (? = '' OR LOWER(action) LIKE LOWER(?) ESCAPE '\')`,
+		like, like,
+	).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	rows, err := db.read.QueryContext(ctx, `
 		SELECT id, actor_id, actor_name, action, target, detail, ip, created_at
-		FROM audit_logs WHERE (? = '' OR action = ?) ORDER BY id DESC LIMIT ? OFFSET ?`, action, action, limit, offset)
+		FROM audit_logs WHERE (? = '' OR LOWER(action) LIKE LOWER(?) ESCAPE '\')
+		ORDER BY id DESC LIMIT ? OFFSET ?`,
+		like, like, limit, offset,
+	)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -305,10 +484,62 @@ func (db *DB) ListAuditLogs(ctx context.Context, action string, limit, offset in
 
 func (db *DB) GetOverviewStats(ctx context.Context) (OverviewStats, error) {
 	var st OverviewStats
-	_ = db.read.QueryRowContext(ctx, `SELECT COUNT(1) FROM users`).Scan(&st.Users)
-	_ = db.read.QueryRowContext(ctx, `SELECT COUNT(1), COALESCE(SUM(size_plain), 0), COALESCE(SUM(size_wire), 0) FROM files WHERE status != ?`, FilePurged).Scan(&st.Files, &st.PlainBytes, &st.WireBytes)
-	_ = db.read.QueryRowContext(ctx, `SELECT COUNT(1) FROM shares`).Scan(&st.Shares)
-	_ = db.read.QueryRowContext(ctx, `SELECT COUNT(1) FROM mail_messages`).Scan(&st.MailMessages)
+	now := time.Now().Unix()
+	since7d := now - 7*86400
+	if err := db.read.QueryRowContext(ctx, `
+		SELECT
+			COUNT(1),
+			COALESCE(SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN last_login_at >= ? THEN 1 ELSE 0 END), 0)
+		FROM users`, since7d, since7d).
+		Scan(&st.Users, &st.ActiveUsers, &st.DisabledUsers, &st.NewUsers7d, &st.ActiveUsers7d); err != nil {
+		return OverviewStats{}, err
+	}
+	if err := db.read.QueryRowContext(ctx, `
+		SELECT
+			COUNT(1),
+			COALESCE(SUM(size_plain), 0),
+			COALESCE(SUM(size_wire), 0),
+			COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0)
+		FROM files WHERE status != ?`, FileDisabled, FilePurged).
+		Scan(&st.Files, &st.PlainBytes, &st.WireBytes, &st.DisabledFiles); err != nil {
+		return OverviewStats{}, err
+	}
+	if err := db.read.QueryRowContext(ctx, `
+		SELECT COUNT(1), COALESCE(SUM(size_total), 0) FROM archive_batches WHERE state = 1`).
+		Scan(&st.ArchiveBatches, &st.ArchiveBytes); err != nil {
+		return OverviewStats{}, err
+	}
+	if err := db.read.QueryRowContext(ctx, `
+		SELECT COUNT(1), COALESCE(SUM(CASE WHEN status = 1 AND (expires_at IS NULL OR expires_at > ?) THEN 1 ELSE 0 END), 0)
+		FROM shares`, now).
+		Scan(&st.Shares, &st.ActiveShares); err != nil {
+		return OverviewStats{}, err
+	}
+	if err := db.read.QueryRowContext(ctx, `
+		SELECT COUNT(1), COALESCE(SUM(CASE WHEN enabled = 1 AND (expires_at IS NULL OR expires_at > ?) THEN 1 ELSE 0 END), 0)
+		FROM direct_links`, now).
+		Scan(&st.DirectLinks, &st.ActiveDirectLinks); err != nil {
+		return OverviewStats{}, err
+	}
+	if err := db.read.QueryRowContext(ctx, `
+		SELECT COUNT(1), COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0)
+		FROM mail_messages`, since7d).
+		Scan(&st.MailMessages, &st.Mail7d); err != nil {
+		return OverviewStats{}, err
+	}
+	if err := db.read.QueryRowContext(ctx, `SELECT COUNT(1) FROM mail_unbind_requests WHERE status = 'pending'`).
+		Scan(&st.PendingUnbindRequests); err != nil {
+		return OverviewStats{}, err
+	}
+	if err := db.read.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM invite_codes
+		WHERE status = 1 AND (expires_at IS NULL OR expires_at > ?) AND (max_uses IS NULL OR used_count < max_uses)`, now).
+		Scan(&st.ActiveInvites); err != nil {
+		return OverviewStats{}, err
+	}
 	used, err := StorageUsageMap(ctx, db)
 	if err != nil {
 		return OverviewStats{}, err

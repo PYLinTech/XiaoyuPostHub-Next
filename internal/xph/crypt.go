@@ -2,6 +2,8 @@ package xph
 
 import (
 	"bytes"
+	"crypto/cipher"
+	"encoding/binary"
 	"errors"
 	"io"
 )
@@ -16,7 +18,7 @@ var ErrTooMuchData = errors.New("xph: 输入数据超出声明的明文长度")
 // 也会报错，避免"声明的长度"与"实际写入的长度"不一致地落库。
 type Encryptor struct {
 	src        io.Reader
-	dek        []byte
+	aead       cipher.AEAD
 	hdr        Header
 	aad        []byte
 	header     []byte
@@ -25,29 +27,35 @@ type Encryptor struct {
 	pending    []byte
 	pendingAt  int
 	srcBuf     []byte
+	cipherBuf  []byte
+	nonce      [NonceSize]byte
 	err        error
 }
 
 // NewEncryptor 构造加密读取器。hdr 必须已填好 Algo / BlockLog2 / PlainSize，
 // 并建议用 NewHeaderRandom 生成随机的 FileSalt 与 NoncePrefix。
 func NewEncryptor(src io.Reader, dek []byte, hdr Header) (*Encryptor, error) {
-	if len(dek) != KeySize {
-		return nil, ErrBadKeySize
+	if hdr.Algo == 0 {
+		hdr.Algo = AlgoAESGCM
 	}
-	if hdr.BlockLog2 < MinBlockLog2 || hdr.BlockLog2 > MaxBlockLog2 {
-		return nil, ErrBadBlockLog2
+	if err := hdr.Validate(); err != nil {
+		return nil, err
 	}
-	hdr.Algo = AlgoAESGCM
-	if hdr.PlainSize < 0 || hdr.CipherSize() < 0 {
-		return nil, ErrBadPlainSize
+	aead, err := newAEAD(dek)
+	if err != nil {
+		return nil, err
+	}
+	bufLen := hdr.BlockSize()
+	if hdr.PlainSize < bufLen {
+		bufLen = hdr.PlainSize
 	}
 	return &Encryptor{
 		src:    src,
-		dek:    dek,
+		aead:   aead,
 		hdr:    hdr,
 		aad:    hdr.AAD(),
 		header: hdr.Marshal(),
-		srcBuf: make([]byte, hdr.BlockSize()),
+		srcBuf: make([]byte, bufLen),
 	}, nil
 }
 
@@ -100,12 +108,9 @@ func (e *Encryptor) encryptNextBlock() error {
 		}
 		return err
 	}
-	nonce := BlockNonce(e.hdr.NoncePrefix, e.blockIndex)
-	out, encErr := ChunkEncrypt(e.dek, e.aad, nonce, e.srcBuf[:want])
-	if encErr != nil {
-		return encErr
-	}
-	e.pending = out
+	fillBlockNonce(e.nonce[:], e.hdr.NoncePrefix, e.blockIndex)
+	e.cipherBuf = e.aead.Seal(e.cipherBuf[:0], e.nonce[:], e.srcBuf[:want], e.aad)
+	e.pending = e.cipherBuf
 	e.pendingAt = 0
 	e.blockIndex++
 	return nil
@@ -114,14 +119,24 @@ func (e *Encryptor) encryptNextBlock() error {
 // ensureSourceDrained 确认来源在声明长度之后没有多余数据。
 func (e *Encryptor) ensureSourceDrained() error {
 	var probe [1]byte
-	n, err := e.src.Read(probe[:])
-	if n > 0 {
-		return ErrTooMuchData
-	}
-	if err != nil && err != io.EOF {
-		return err
+	for i := 0; i < 8; i++ {
+		n, err := e.src.Read(probe[:])
+		if n > 0 {
+			return ErrTooMuchData
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func fillBlockNonce(dst []byte, prefix uint32, index int64) {
+	binary.BigEndian.PutUint32(dst[0:4], prefix)
+	binary.BigEndian.PutUint64(dst[4:12], uint64(index))
 }
 
 // Decryptor 是按块顺序解密的读取器，用于把连续密文流还原为明文流
@@ -130,7 +145,7 @@ func (e *Encryptor) ensureSourceDrained() error {
 // 内存占用与单块大小相当，与文件体积无关。
 type Decryptor struct {
 	src        io.Reader
-	dek        []byte
+	aead       cipher.AEAD
 	hdr        Header
 	aad        []byte
 	blockIndex int64
@@ -138,19 +153,24 @@ type Decryptor struct {
 	pendingAt  int
 	produced   int64
 	buf        []byte
+	nonce      [NonceSize]byte
 	err        error
 }
 
 // NewDecryptor 构造顺序解密读取器。
 func NewDecryptor(body io.Reader, dek []byte, hdr Header) (*Decryptor, error) {
-	if len(dek) != KeySize {
-		return nil, ErrBadKeySize
+	if err := hdr.Validate(); err != nil {
+		return nil, err
+	}
+	aead, err := newAEAD(dek)
+	if err != nil {
+		return nil, err
 	}
 	return &Decryptor{
-		src: body,
-		dek: dek,
-		hdr: hdr,
-		aad: hdr.AAD(),
+		src:  body,
+		aead: aead,
+		hdr:  hdr,
+		aad:  hdr.AAD(),
 	}, nil
 }
 
@@ -177,6 +197,9 @@ func (d *Decryptor) Read(p []byte) (int, error) {
 
 func (d *Decryptor) decryptNextBlock() error {
 	cipherLen := d.hdr.BlockCipherLen(d.blockIndex)
+	if cipherLen <= 0 {
+		return ErrBadCipherSize
+	}
 	if int64(cap(d.buf)) < cipherLen {
 		d.buf = make([]byte, cipherLen)
 	}
@@ -187,8 +210,8 @@ func (d *Decryptor) decryptNextBlock() error {
 		}
 		return err
 	}
-	nonce := BlockNonce(d.hdr.NoncePrefix, d.blockIndex)
-	plain, err := ChunkDecrypt(d.dek, d.aad, nonce, buf)
+	fillBlockNonce(d.nonce[:], d.hdr.NoncePrefix, d.blockIndex)
+	plain, err := d.aead.Open(buf[:0], d.nonce[:], buf, d.aad)
 	if err != nil {
 		return err
 	}

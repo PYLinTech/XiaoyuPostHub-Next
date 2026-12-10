@@ -64,8 +64,36 @@ func peerAddr(r *http.Request) netip.Addr {
 // 并在遇到畸形条目时 break，会把最右侧那些由可信代理追加的条目一起丢掉，
 // 只剩客户端自己塞的前缀——等于把伪造 IP 交给了调用方。
 func forwardedChain(r *http.Request) []netip.Addr {
-	raw := r.Header.Get(headerForwardedFor)
-	if strings.TrimSpace(raw) == "" {
+	vals := r.Header.Values(headerForwardedFor)
+	var out []netip.Addr
+	foundAny := false
+	// 同时兼容多行 X-Forwarded-For 头与单行逗号列表，按从右往左、从最后一个头往前扫。
+	for hi := len(vals) - 1; hi >= 0; hi-- {
+		raw := vals[hi]
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		foundAny = true
+		parts := strings.Split(raw, ",")
+		malformed := false
+		for i := len(parts) - 1; i >= 0; i-- {
+			part := strings.TrimSpace(parts[i])
+			// 条目可能带端口（"1.2.3.4:5678"）。
+			if host, _, err := net.SplitHostPort(part); err == nil {
+				part = host
+			}
+			addr, err := netip.ParseAddr(part)
+			if err != nil {
+				malformed = true
+				break
+			}
+			out = append(out, addr)
+		}
+		if malformed {
+			break
+		}
+	}
+	if !foundAny {
 		// 部分代理只设置 X-Real-IP。
 		if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
 			if addr, err := netip.ParseAddr(real); err == nil {
@@ -73,21 +101,6 @@ func forwardedChain(r *http.Request) []netip.Addr {
 			}
 		}
 		return nil
-	}
-	parts := strings.Split(raw, ",")
-	out := make([]netip.Addr, 0, len(parts))
-	// 从最右端往左扫，第一个解析不了的条目及其左侧全部丢弃。
-	for i := len(parts) - 1; i >= 0; i-- {
-		part := strings.TrimSpace(parts[i])
-		// 条目可能带端口（"1.2.3.4:5678"）。
-		if host, _, err := net.SplitHostPort(part); err == nil {
-			part = host
-		}
-		addr, err := netip.ParseAddr(part)
-		if err != nil {
-			break
-		}
-		out = append(out, addr)
 	}
 	// 反转回左→右，保持"左端最不可信"的既有语义。
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
@@ -103,6 +116,22 @@ func isTrusted(addr netip.Addr, trusted []netip.Prefix) bool {
 		}
 	}
 	return false
+}
+
+// IsTrustedPeer 判断直连对端地址（通常来自 r.RemoteAddr）是否属于可信代理网段。
+func IsTrustedPeer(remoteAddr string, trusted []netip.Prefix) bool {
+	if len(trusted) == 0 {
+		return false
+	}
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil {
+		return false
+	}
+	return isTrusted(addr, trusted)
 }
 
 // Prefix 返回用于绑定与计量的地址前缀。
@@ -129,25 +158,4 @@ func Prefix(addr netip.Addr, v4Bits, v6Bits int) string {
 		return addr.String()
 	}
 	return p.String()
-}
-
-// Parse 解析配置里的地址或网段，便于构造可信代理列表。
-func Parse(raw string) ([]netip.Prefix, error) {
-	var out []netip.Prefix
-	for _, item := range strings.Split(raw, ",") {
-		item = strings.TrimSpace(item)
-		if item == "" {
-			continue
-		}
-		if p, err := netip.ParsePrefix(item); err == nil {
-			out = append(out, p.Masked())
-			continue
-		}
-		addr, err := netip.ParseAddr(item)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
-	}
-	return out, nil
 }

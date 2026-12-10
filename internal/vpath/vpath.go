@@ -54,6 +54,9 @@ func Normalize(p string) (string, error) {
 	if !strings.HasPrefix(p, separator) {
 		return "", ErrNotAbsolute
 	}
+	if len(p) > MaxPathBytes*4 {
+		return "", ErrTooLong
+	}
 	p = norm.NFC.String(p)
 	if len(p) > MaxPathBytes {
 		return "", ErrTooLong
@@ -143,6 +146,42 @@ func Join(parent, name string) (string, error) {
 	if len(full) > MaxPathBytes {
 		return "", ErrTooLong
 	}
+	if strings.Count(full, separator) > MaxSegments {
+		return "", ErrTooDeep
+	}
+	return full, nil
+}
+
+// JoinRel 将多段相对路径（如 "/sub/file.txt" 或 "sub/file.txt"）安全拼接到 base 路径之下。
+func JoinRel(base, rel string) (string, error) {
+	b, err := Normalize(base)
+	if err != nil {
+		return "", err
+	}
+	r := strings.TrimSpace(rel)
+	if r == "" || r == Root {
+		return b, nil
+	}
+	if !strings.HasPrefix(r, separator) {
+		r = separator + r
+	}
+	normRel, err := Normalize(r)
+	if err != nil {
+		return "", err
+	}
+	if normRel == Root {
+		return b, nil
+	}
+	if b == Root {
+		return normRel, nil
+	}
+	full := b + normRel
+	if len(full) > MaxPathBytes {
+		return "", ErrTooLong
+	}
+	if strings.Count(full, separator) > MaxSegments {
+		return "", ErrTooDeep
+	}
 	return full, nil
 }
 
@@ -174,16 +213,24 @@ func Base(p string) string {
 // 必须按"前缀 + 分隔符"判定，不能裸用 HasPrefix：否则 "/a/b" 会匹配到
 // 用户不该访问的 "/a/bc"。
 func IsAncestor(ancestor, p string) bool {
-	if ancestor == Root {
-		return true
-	}
 	if ancestor == "" {
 		return false
+	}
+	if ancestor == Root {
+		return strings.HasPrefix(p, Root)
 	}
 	if p == ancestor {
 		return true
 	}
 	return strings.HasPrefix(p, ancestor+separator)
+}
+
+// PrefixBounds 返回用于 SQLite 大小写敏感、通配符安全 B-Tree 范围前缀查询的半开区间 [lower, upper)。
+func PrefixBounds(dir string) (lower, upper string) {
+	if dir == "" || dir == Root {
+		return Root, "0"
+	}
+	return dir + separator, dir + "0"
 }
 
 // IsWithin 判断 p 是否在 root 子树内且不等于 root。

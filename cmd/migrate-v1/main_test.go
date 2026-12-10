@@ -8,7 +8,9 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -173,6 +175,22 @@ func TestMigrateV1UploadAndBootV2(t *testing.T) {
 	defer v2DB.Close()
 
 	v2Settings := settings.NewStore(v2DB, v2Box)
+	rawCrypto := v2Settings.Get(ctx, settings.KeyCryptoKeys)
+	var v2Ring struct {
+		NextID int64 `json:"nextId"`
+		Keys   []struct {
+			ID  int64  `json:"id"`
+			Key string `json:"key"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal([]byte(rawCrypto), &v2Ring); err != nil || v2Ring.NextID != 2 || len(v2Ring.Keys) != 1 || v2Ring.Keys[0].ID != 1 {
+		t.Fatalf("unexpected v2 crypto.keys: %q err=%v", rawCrypto, err)
+	}
+	var dbKEKID int64
+	if err := v2DB.R().QueryRowContext(ctx, `SELECT kek_key_id FROM files WHERE checksum = ?`, checksum).Scan(&dbKEKID); err != nil || dbKEKID != 1 {
+		t.Fatalf("expected migrated file kek_key_id=1, got %d err=%v", dbKEKID, err)
+	}
+
 	v2Svc, err := service.NewService(ctx, v2DB, v2Settings, v2Box, service.Options{})
 	if err != nil {
 		t.Fatalf("v2 NewService failed: %v", err)
@@ -188,13 +206,13 @@ func TestMigrateV1UploadAndBootV2(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify legacy xph_ API Key authentication & workspace /docs
+	// Verify legacy xph_ API Key authentication & relative workspace /docs
 	ap, err := v2Svc.Authenticate(ctx, legacyAPIKey, "127.0.0.1", "sdk")
 	if err != nil || ap.User.ID != 5 {
 		t.Fatalf("legacy API key auth failed: %+v err=%v", ap, err)
 	}
-	if list, err := v2Svc.ListNodes(ctx, ap, "/docs"); err != nil || len(list) != 1 {
-		t.Fatalf("legacy API key ListNodes(/docs) failed: %v %+v", err, list)
+	if list, err := v2Svc.ListNodes(ctx, ap, "/"); err != nil || len(list) != 1 || list[0].LogicalPath != "/readme.txt" {
+		t.Fatalf("legacy API key ListNodes(/) failed: %v %+v", err, list)
 	}
 
 	// Verify mail body decryption from migrated file using user session
@@ -215,5 +233,147 @@ func TestMigrateV1UploadAndBootV2(t *testing.T) {
 	_ = dlResp.Body.Close()
 	if !bytes.Equal(gotBuf.Bytes(), plainFile) {
 		t.Fatalf("migrated direct link content mismatch: %q", gotBuf.String())
+	}
+}
+
+func TestMigrateV1MultiKeyJSONMapsPrimaryToOne(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	srcDBPath := filepath.Join(tmp, "v1-multi.db")
+	srcKeyPath := filepath.Join(tmp, "v1-master.key")
+	upstreamDir := filepath.Join(tmp, "upstream")
+	dstDir := filepath.Join(tmp, "v2-data")
+
+	rawMasterHex := []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")
+	if err := os.WriteFile(srcKeyPath, rawMasterHex, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	box, err := secretbox.New(bytes.TrimSpace(rawMasterHex))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	kekPrimary := make([]byte, 32)
+	kekLegacy := make([]byte, 32)
+	_, _ = rand.Read(kekPrimary)
+	_, _ = rand.Read(kekLegacy)
+	multiJSON, _ := json.Marshal(map[string]any{
+		"primary": "primary",
+		"keys": map[string]string{
+			"primary": base64.StdEncoding.EncodeToString(kekPrimary),
+			"legacy":  base64.StdEncoding.EncodeToString(kekLegacy),
+		},
+	})
+	v1SealedCrypto, err := box.Seal(string(multiJSON), "crypto.keys")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeObj := func(objRel string, content []byte, kek []byte) (string, []byte, int64, [xph.SaltSize]byte, []byte, int64) {
+		sum := sha256.Sum256(content)
+		cs := hex.EncodeToString(sum[:])
+		dek, _ := xph.NewDEK()
+		hdr, _ := xph.NewHeaderRandom(int64(len(content)), xph.DefaultBlockLog2)
+		env, _ := xph.WrapDEK(kek, dek)
+		cipherBytes, encErr := xph.EncryptAll(content, dek, hdr)
+		if encErr != nil {
+			t.Fatal(encErr)
+		}
+		fullPath := filepath.Join(upstreamDir, objRel)
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fullPath, cipherBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return cs, env, int64(hdr.NoncePrefix), hdr.FileSalt, cipherBytes, int64(len(cipherBytes))
+	}
+
+	plainPrimary := []byte("payload encrypted with v1 primary key")
+	plainLegacy := []byte("payload encrypted with v1 legacy key")
+	cs1, env1, np1, salt1, _, wire1 := makeObj("2026/10/06/p.xph", plainPrimary, kekPrimary)
+	cs2, env2, np2, salt2, _, wire2 := makeObj("2026/10/06/l.xph", plainLegacy, kekLegacy)
+
+	srcDB, err := sql.Open("sqlite", "file:"+srcDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srcDB.Exec(testV1DDL); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	mustExec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := srcDB.Exec(q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	mustExec(`INSERT INTO system_config VALUES ('crypto.keys', ?, 'secret', ?, 1)`, v1SealedCrypto, now)
+	mustExec(`INSERT INTO user_groups VALUES ('admin', '管理员', 1, ?, 0, ?)`, int64(perm.All), now)
+	mustExec(`INSERT INTO users (id, account, display_name, password_hash, group_name, status, last_action_at, created_at, updated_at) VALUES (1, 'pylin', '小雨', 'hash', 'admin', 1, ?, ?, ?)`, now, now, now)
+	mustExec(`INSERT INTO files VALUES (?, ?, '', '2026/10/06/p.xph', ?, 'AES-256-GCM', 20, ?, ?, ?, 'primary', 1, '', 0, 0, 1, 0, 1, ?, ?)`, cs1, len(plainPrimary), wire1, np1, salt1[:], env1, now, now)
+	mustExec(`INSERT INTO files VALUES (?, ?, '', '2026/10/06/l.xph', ?, 'AES-256-GCM', 20, ?, ?, ?, 'legacy', 1, '', 0, 0, 1, 0, 1, ?, ?)`, cs2, len(plainLegacy), wire2, np2, salt2[:], env2, now, now)
+	mustExec(`INSERT INTO user_nodes VALUES (1, '/p.txt', 0, ?, 'p.txt', '/', ?, ?, ?)`, cs1, len(plainPrimary), now, now)
+	mustExec(`INSERT INTO user_nodes VALUES (1, '/l.txt', 0, ?, 'l.txt', '/', ?, ?, ?)`, cs2, len(plainLegacy), now, now)
+	mustExec(`INSERT INTO direct_links (id, owner_id, file_checksum, source_path, source_name, mime_type, size_plain, created_at, updated_at) VALUES ('dlp', 1, ?, '/p.txt', 'p.txt', 'text/plain', ?, ?, ?)`, cs1, len(plainPrimary), now, now)
+	mustExec(`INSERT INTO direct_links (id, owner_id, file_checksum, source_path, source_name, mime_type, size_plain, created_at, updated_at) VALUES ('dll', 1, ?, '/l.txt', 'l.txt', 'text/plain', ?, ?, ?)`, cs2, len(plainLegacy), now, now)
+	_ = srcDB.Close()
+
+	rep, err := RunMigration(ctx, Config{
+		SrcDBPath:        srcDBPath,
+		SrcMasterKeyPath: srcKeyPath,
+		UpstreamDir:      upstreamDir,
+		DstDir:           dstDir,
+		CopyMode:         CopyUpload,
+		VerifyDecrypt:    true,
+		Workers:          2,
+		Storage: storage.BackendConfig{
+			ID:     "stg_test_local",
+			Name:   "测试多密钥迁移",
+			Driver: storage.DriverLocal,
+			Local:  &storage.LocalConfig{RootDir: filepath.Join(dstDir, "objects"), AtomicWrite: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunMigration failed: %v", err)
+	}
+	if rep.FilesMigrated != 2 || rep.ObjectsVerified != 2 {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+
+	mKey, _ := os.ReadFile(filepath.Join(dstDir, "master.key"))
+	v2Box, _ := secretbox.New(bytes.TrimSpace(mKey))
+	v2DB, err := store.Open(filepath.Join(dstDir, "xph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2DB.Close()
+
+	var id1, id2 int64
+	if err := v2DB.R().QueryRowContext(ctx, `SELECT kek_key_id FROM files WHERE checksum = ?`, cs1).Scan(&id1); err != nil || id1 != 1 {
+		t.Fatalf("expected primary -> 1, got %d err=%v", id1, err)
+	}
+	if err := v2DB.R().QueryRowContext(ctx, `SELECT kek_key_id FROM files WHERE checksum = ?`, cs2).Scan(&id2); err != nil || id2 != 2 {
+		t.Fatalf("expected legacy -> 2, got %d err=%v", id2, err)
+	}
+
+	v2Settings := settings.NewStore(v2DB, v2Box)
+	v2Svc, err := service.NewService(ctx, v2DB, v2Settings, v2Box, service.Options{})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	appSrv := httptest.NewServer(httpapi.New(v2Svc, nil))
+	defer appSrv.Close()
+
+	for token, want := range map[string][]byte{"dlp": plainPrimary, "dll": plainLegacy} {
+		resp, err := http.Get(appSrv.URL + "/d/" + token)
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("direct link %s failed: %v %v", token, err, resp)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if !bytes.Equal(got, want) {
+			t.Fatalf("direct link %s mismatch: got=%q want=%q", token, got, want)
+		}
 	}
 }

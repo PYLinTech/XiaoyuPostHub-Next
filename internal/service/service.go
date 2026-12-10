@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,11 +23,16 @@ import (
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/xph"
 )
 
-const storageSecretAAD = "storage_backend_config_v2"
+const StorageSecretAAD = "storage_backend_config_v2"
 
-type cryptoKeyringJSON struct {
-	Primary string            `json:"primary"`
-	Keys    map[string]string `json:"keys"`
+type CryptoKeyEntry struct {
+	ID  int64  `json:"id"`
+	Key string `json:"key"`
+}
+
+type CryptoKeyring struct {
+	NextID int64            `json:"nextId"`
+	Keys   []CryptoKeyEntry `json:"keys"`
 }
 
 // Service 是 XiaoyuPostHub-Next v2 的核心业务编排层。
@@ -38,10 +45,14 @@ type Service struct {
 	TempDir  string
 	SMTP     *smtpd.Supervisor
 
-	kekMu        sync.RWMutex
-	primaryKEKID string
-	keks         map[string][]byte
-	nameKeys     map[string][]byte
+	kekMu    sync.RWMutex
+	cryptoMu sync.Mutex
+	kekIDs   []int64
+	keks     map[int64][]byte
+	nameKeys map[int64][]byte
+
+	setupMu    sync.Mutex
+	setupToken string
 }
 
 // Options 配置 Service 初始化参数。
@@ -63,7 +74,10 @@ func NewService(ctx context.Context, db *store.DB, st *settings.Store, box *secr
 	}
 	_ = os.MkdirAll(tempDir, 0o700)
 
-	rt := st.Runtime(ctx)
+	rt, err := st.TryRuntime(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("加载系统配置失败: %w", err)
+	}
 	svc := &Service{
 		DB:       db,
 		Settings: st,
@@ -71,12 +85,18 @@ func NewService(ctx context.Context, db *store.DB, st *settings.Store, box *secr
 		Storage:  storage.NewRegistry(),
 		Throttle: auth.NewLoginThrottle(rt.Auth.MaxFailDelay),
 		TempDir:  tempDir,
-		keks:     make(map[string][]byte),
-		nameKeys: make(map[string][]byte),
+		keks:     make(map[int64][]byte),
+		nameKeys: make(map[int64][]byte),
 	}
 
-	if err := svc.ensurePrimaryKEK(ctx); err != nil {
-		return nil, err
+	userCount, err := db.CountUsers(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("检查初始化状态失败: %w", err)
+	}
+	if userCount > 0 {
+		if err := svc.ensureKEKGroup(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if err := svc.reloadKeyring(ctx); err != nil {
 		return nil, err
@@ -85,27 +105,36 @@ func NewService(ctx context.Context, db *store.DB, st *settings.Store, box *secr
 		return nil, err
 	}
 
-	st.OnChange(func(changeCtx context.Context, _ []settings.Key) {
-		_ = svc.reloadKeyring(changeCtx)
-		nextRT := st.Runtime(changeCtx)
-		svc.Throttle.SetMaxWait(nextRT.Auth.MaxFailDelay)
+	st.OnChange(func(changeCtx context.Context, changed []settings.Key) {
+		for _, k := range changed {
+			switch k {
+			case settings.KeyCryptoKeys:
+				_ = svc.reloadKeyring(changeCtx)
+			case settings.KeyAuthMaxFailDelay:
+				svc.Throttle.SetMaxWait(st.Runtime(changeCtx).Auth.MaxFailDelay)
+			}
+		}
 	})
 	return svc, nil
 }
 
-func (s *Service) ensurePrimaryKEK(ctx context.Context) error {
-	raw := strings.TrimSpace(s.Settings.Get(ctx, settings.KeyCryptoKeys))
+func (s *Service) ensureKEKGroup(ctx context.Context) error {
+	rt, err := s.Settings.TryRuntime(ctx)
+	if err != nil {
+		return err
+	}
+	raw := strings.TrimSpace(rt.Crypto.KeysJSON)
 	if raw != "" {
 		return nil
 	}
 	kek := make([]byte, xph.KeySize)
 	if _, err := rand.Read(kek); err != nil {
-		return fmt.Errorf("生成初始主密钥失败: %w", err)
+		return fmt.Errorf("生成初始文件加密密钥失败: %w", err)
 	}
-	payload := cryptoKeyringJSON{
-		Primary: "k1",
-		Keys: map[string]string{
-			"k1": base64.StdEncoding.EncodeToString(kek),
+	payload := CryptoKeyring{
+		NextID: 2,
+		Keys: []CryptoKeyEntry{
+			{ID: 1, Key: base64.StdEncoding.EncodeToString(kek)},
 		},
 	}
 	encoded, _ := json.Marshal(payload)
@@ -117,59 +146,80 @@ func (s *Service) reloadKeyring(ctx context.Context) error {
 	if raw == "" {
 		return nil
 	}
-	var parsed cryptoKeyringJSON
+	var parsed CryptoKeyring
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
 		return fmt.Errorf("解析 crypto.keys 失败: %w", err)
 	}
-	if parsed.Primary == "" || len(parsed.Keys) == 0 {
-		return fmt.Errorf("crypto.keys 缺少主密钥")
+	if len(parsed.Keys) == 0 {
+		return fmt.Errorf("crypto.keys 至少需要包含 1 个加密密钥")
 	}
-	keks := make(map[string][]byte, len(parsed.Keys))
-	names := make(map[string][]byte, len(parsed.Keys))
-	for id, b64 := range parsed.Keys {
-		rawKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
-		if err != nil {
-			return fmt.Errorf("密钥 %s Base64 无效: %w", id, err)
+	ids := make([]int64, 0, len(parsed.Keys))
+	keks := make(map[int64][]byte, len(parsed.Keys))
+	names := make(map[int64][]byte, len(parsed.Keys))
+	for _, entry := range parsed.Keys {
+		if entry.ID <= 0 {
+			return fmt.Errorf("加密密钥 ID 必须为正整数: %d", entry.ID)
 		}
-		if len(rawKey) != xph.KeySize {
-			return fmt.Errorf("密钥 %s 长度必须为 32 字节", id)
+		if _, dup := keks[entry.ID]; dup {
+			return fmt.Errorf("crypto.keys 存在重复的密钥 ID: %d", entry.ID)
+		}
+		rawKey, err := DecodeEncryptionKey(entry.Key)
+		if err != nil {
+			return fmt.Errorf("密钥 #%d 无效: %w", entry.ID, err)
 		}
 		nk, err := xph.DeriveObjectNameKey(rawKey)
 		if err != nil {
 			return err
 		}
-		keks[id] = rawKey
-		names[id] = nk
+		ids = append(ids, entry.ID)
+		keks[entry.ID] = rawKey
+		names[entry.ID] = nk
 	}
-	if _, ok := keks[parsed.Primary]; !ok {
-		return fmt.Errorf("主密钥 %s 不在密钥列表中", parsed.Primary)
-	}
+	slices.Sort(ids)
 	s.kekMu.Lock()
-	s.primaryKEKID = parsed.Primary
+	s.kekIDs = ids
 	s.keks = keks
 	s.nameKeys = names
 	s.kekMu.Unlock()
 	return nil
 }
 
-func (s *Service) primaryKEK() (keyID string, kek, nameKey []byte, err error) {
+func (s *Service) randomKEK() (keyID int64, kek, nameKey []byte, err error) {
 	s.kekMu.RLock()
 	defer s.kekMu.RUnlock()
-	keyID = s.primaryKEKID
+	n := len(s.kekIDs)
+	if n == 0 {
+		return 0, nil, nil, fmt.Errorf("加密密钥组未就绪")
+	}
+	if n == 1 {
+		keyID = s.kekIDs[0]
+	} else {
+		idx, randErr := rand.Int(rand.Reader, big.NewInt(int64(n)))
+		if randErr != nil {
+			return 0, nil, nil, fmt.Errorf("随机选择加密密钥失败: %w", randErr)
+		}
+		keyID = s.kekIDs[idx.Int64()]
+	}
 	kek = s.keks[keyID]
 	nameKey = s.nameKeys[keyID]
-	if keyID == "" || len(kek) != xph.KeySize {
-		return "", nil, nil, fmt.Errorf("主 KEK 未就绪")
+	if len(kek) != xph.KeySize {
+		return 0, nil, nil, fmt.Errorf("加密密钥组未就绪")
 	}
 	return keyID, kek, nameKey, nil
 }
 
-func (s *Service) kekByID(keyID string) ([]byte, error) {
+func (s *Service) hasAnyKEK() bool {
+	s.kekMu.RLock()
+	defer s.kekMu.RUnlock()
+	return len(s.kekIDs) > 0
+}
+
+func (s *Service) kekByID(keyID int64) ([]byte, error) {
 	s.kekMu.RLock()
 	defer s.kekMu.RUnlock()
 	kek := s.keks[keyID]
 	if len(kek) != xph.KeySize {
-		return nil, fmt.Errorf("未知的 KEK: %s", keyID)
+		return nil, fmt.Errorf("未找到 ID 为 %d 的加密密钥", keyID)
 	}
 	return kek, nil
 }

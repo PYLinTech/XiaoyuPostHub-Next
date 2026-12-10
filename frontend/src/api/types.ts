@@ -1,76 +1,49 @@
-export const Perm = {
-  Upload: 1n << 0n,
-  Download: 1n << 1n,
-  Preview: 1n << 2n,
-  Share: 1n << 3n,
-  Pickup: 1n << 4n,
-  ManageOwnNodes: 1n << 5n,
-  BypassQuota: 1n << 6n,
-  AdminFiles: 1n << 7n,
-  AdminUsers: 1n << 8n,
-  AdminGroups: 1n << 9n,
-  AdminAnnouncements: 1n << 10n,
-  AdminInvites: 1n << 11n,
-  AdminStorage: 1n << 12n,
-  AdminSystem: 1n << 13n,
-  AdminAudit: 1n << 14n,
-  MailAccess: 1n << 15n,
-  AdminMail: 1n << 16n,
-  AdminUnbind: 1n << 17n,
-  DirectLink: 1n << 18n,
-  API: 1n << 19n,
-} as const
+export type SystemMode = 'both' | 'files_only'
+export type DeliveryPolicy = 'proxy_preferred' | 'direct_preferred' | 'proxy_decrypt_only'
 
-export const PermLabels: Array<{ key: string; bit: bigint; label: string }> = [
-  { key: 'upload', bit: Perm.Upload, label: '上传文件' },
-  { key: 'download', bit: Perm.Download, label: '下载文件' },
-  { key: 'preview', bit: Perm.Preview, label: '在线预览' },
-  { key: 'share', bit: Perm.Share, label: '创建分享' },
-  { key: 'pickup', bit: Perm.Pickup, label: '生成取件码' },
-  { key: 'manageNodes', bit: Perm.ManageOwnNodes, label: '目录管理' },
-  { key: 'directLink', bit: Perm.DirectLink, label: '直链分发' },
-  { key: 'mailAccess', bit: Perm.MailAccess, label: '使用邮箱' },
-  { key: 'api', bit: Perm.API, label: 'API Key 访问' },
-  { key: 'bypassQuota', bit: Perm.BypassQuota, label: '免配额限制' },
-  { key: 'adminStorage', bit: Perm.AdminStorage, label: '管理存储池' },
-  { key: 'adminFiles', bit: Perm.AdminFiles, label: '管理文件池' },
-  { key: 'adminUsers', bit: Perm.AdminUsers, label: '管理用户' },
-  { key: 'adminGroups', bit: Perm.AdminGroups, label: '管理用户组' },
-  { key: 'adminMail', bit: Perm.AdminMail, label: '管理域名邮箱' },
-  { key: 'adminUnbind', bit: Perm.AdminUnbind, label: '审核解绑申请' },
-  { key: 'adminInvites', bit: Perm.AdminInvites, label: '管理邀请码' },
-  { key: 'adminAnnouncements', bit: Perm.AdminAnnouncements, label: '管理公告' },
-  { key: 'adminAudit', bit: Perm.AdminAudit, label: '审计日志' },
-  { key: 'adminSystem', bit: Perm.AdminSystem, label: '系统与数据库' },
-]
+export interface ApiErrorShape {
+  code?: string
+  message: string
+  detail?: string
+}
 
-export function hasPermMask(mask: number, bit: bigint): boolean {
-  return (BigInt(mask || 0) & bit) !== 0n
+export interface ApiEnvelope<T> {
+  ok?: boolean
+  data?: T
+  error?: ApiErrorShape
+}
+
+export interface ObjectProviderInfo {
+  id: string
+  name: string
+  description: string
 }
 
 export interface SetupStatus {
   needsSetup: boolean
   siteName: string
-  systemMode: 'both' | 'files_only'
+  systemMode: SystemMode
   mailEnabled: boolean
-  registerMode: 'invite' | 'open' | 'closed'
+  registerMode: string
   guestDownload: boolean
   guestPreview: boolean
   directLinkEnabled: boolean
   apiEnabled: boolean
   storageConfigured: boolean
   storageCount: number
+  encryptionConfigured?: boolean
+  objectProviders: ObjectProviderInfo[]
 }
 
-export interface PublicUser {
+export interface PublicUserView {
   id: number
   account: string
   displayName: string
   groupName: string
   permissions: number
-  permissionExt: string
+  permissionExt?: string
   defaultStorageId?: string
-  quotas: Record<string, number>
+  quotas?: Record<string, number | null>
   storageUsed: number
   mailStorageUsed: number
   status: number
@@ -81,72 +54,151 @@ export interface PublicUser {
 export interface AuthSessionResult {
   token: string
   expiresAt: number
-  user: PublicUser
+  user: PublicUserView
+  keyId?: number
+  encryptionKey?: string
+  encryptionGenerated?: boolean
 }
 
-export type StorageDriver = 'local' | 'cos'
-export type StorageStatus = 'active' | 'readonly' | 'disabled'
-export type DeliveryPolicy = 'direct_preferred' | 'proxy_preferred' | 'proxy_decrypt_only'
-export type DeliveryMode = 'direct' | 'proxy' | 'proxy_decrypt'
-
-export interface LocalStorageConfig {
-  rootDir: string
-  atomicWrite: boolean
-  reserveFreeBytes?: number
+export interface ProfileResult {
+  isGuest: boolean
+  user?: PublicUserView
+  permissions?: number
+  quotas?: Record<string, number | null>
+  storageUsed?: number
+  storageLimit?: number
+  actorKey?: string
 }
 
-export interface COSStorageConfig {
-  secretId: string
-  secretKey: string
-  bucket: string
-  region: string
-  prefix?: string
-  endpointInternal?: string
-  endpointPublic?: string
-  serverFetchMode: 'internal' | 'public'
-  directDownloadEnabled: boolean
-  presignTtlSeconds?: number
+export interface SetupInitRequest {
+  token: string
+  account: string
+  password: string
+  displayName?: string
+  siteName: string
+  systemMode: SystemMode
+  encryptionKey?: string
 }
 
-export interface StorageBackendConfig {
-  id?: string
+export interface StoragePoolCreateRequest {
   name: string
-  driver: StorageDriver
-  status: StorageStatus
+  driver: 'local' | 'object'
+  status: 'active' | 'readonly' | 'disabled'
   isDefault: boolean
   priority: number
-  quotaBytes: number
-  maxFileBytes: number
+  quotaBytes: number | null
+  maxFileBytes: number | null
   uploadChunkBytes: number
   uploadConcurrency: number
   downloadConcurrency: number
   deliveryPolicy: DeliveryPolicy
-  local?: LocalStorageConfig
-  cos?: COSStorageConfig
+  verify?: boolean
+  local?: {
+    rootDir: string
+    atomicWrite: boolean
+    reserveFreeBytes: number
+  }
+  object?: {
+    provider: string
+    accessKeyId: string
+    accessKeySecret: string
+    bucket: string
+    region: string
+    prefix: string
+    endpointInternal: string
+    endpointPublic: string
+    serverFetchMode: 'internal' | 'public'
+    directDownloadEnabled: boolean
+    presignTtlSeconds: number
+  }
 }
 
-export interface StoragePoolView extends StorageBackendConfig {
+export interface SharePublicMeta {
   id: string
-  hasCosSecretId: boolean
-  hasCosSecretKey: boolean
-  objectCount: number
-  usedBytes: number
-  createdAt: number
-  updatedAt: number
+  sharerName: string
+  kind: 'file' | 'folder'
+  name: string
+  accessMode: 'public' | 'password' | 'login' | 'restricted'
+  requiresAuth: boolean
+  markdownBody?: string
+  maxDownloads: number | null
+  expiresAt: number | null
+  views: number
+  downloads: number
 }
 
-export interface StorageProbeResult {
-  ok: boolean
-  latencyMs: number
-  presignOk: boolean
-  presignNote?: string
-  detail?: Record<string, unknown>
+export type ShareNodeItem = UserNode
+
+export interface PickupCodeInfo {
+  code: string
+  shareId: string
+  maxUses: number
+  usedCount: number
+  expiresAt: number
+  disabled: boolean
+  createdBy: number
+  createdAt: number
 }
+
+export interface PickupResolveResult {
+  meta: SharePublicMeta
+  nodes: ShareNodeItem[]
+  pickup?: PickupCodeInfo
+}
+
+export interface DeliveryEncryptionMeta {
+  chunkLog2: number
+  plainSize: number
+  cipherSize: number
+  noncePrefix: number
+  checksum: string
+  keyEnvelope: string
+}
+
+export interface DeliveryPlan {
+  purpose: 'download' | 'preview'
+  fileName: string
+  mimeType: string
+  checksum: string
+  mode: 'direct' | 'proxy' | 'proxy_decrypt'
+  contentForm: 'ciphertext' | 'plaintext'
+  url?: string
+  streamUrl?: string
+  encryption?: DeliveryEncryptionMeta
+  ticketId: string
+  expiresAt: number
+  plainSize: number
+  reservedBytes: number
+  settleUrl?: string
+}
+
+export const Perm = {
+  Upload: 1 << 0,
+  Download: 1 << 1,
+  Preview: 1 << 2,
+  Share: 1 << 3,
+  Pickup: 1 << 4,
+  ManageOwnNodes: 1 << 5,
+  BypassQuota: 1 << 6,
+  AdminFiles: 1 << 7,
+  AdminUsers: 1 << 8,
+  AdminGroups: 1 << 9,
+  AdminAnnouncements: 1 << 10,
+  AdminInvites: 1 << 11,
+  AdminStorage: 1 << 12,
+  AdminSystem: 1 << 13,
+  AdminAudit: 1 << 14,
+  MailAccess: 1 << 15,
+  AdminMail: 1 << 16,
+  AdminUnbind: 1 << 17,
+  DirectLink: 1 << 18,
+  API: 1 << 19,
+} as const
 
 export interface UserNode {
   userId: number
   path: string
-  nodeType: 0 | 1 // 0=file, 1=folder
+  nodeType: 0 | 1
   checksum?: string
   name: string
   parentPath: string
@@ -155,42 +207,188 @@ export interface UserNode {
   createdAt: number
 }
 
-export interface UploadTask {
-  id: string
-  storageId: string
+export interface FileObjectMeta {
   checksum: string
+  storageId: string
   sizePlain: number
   sizeWire: number
-  chunkSize: number
-  chunkTotal: number
-  targetParentPath: string
-  targetName: string
-  state: string
+  status: number
+}
+
+export interface NodeStatResult {
+  node: UserNode
+  file?: FileObjectMeta
 }
 
 export interface InitUploadResponse {
-  deduplicated: boolean
+  dedup: boolean
   node?: UserNode
-  task?: UploadTask
-  storageId?: string
+  sessionId?: string
   chunkSize?: number
   chunkTotal?: number
+  received?: number[]
+  expiresAt?: number
   concurrency?: number
 }
 
-export interface DeliveryPlan {
-  ticketId: string
-  mode: DeliveryMode
-  storageId: string
-  fileName: string
-  mimeType: string
+export interface MailAddress {
+  address: string
+  localPart: string
+  domain: string
+  userId: number
+  status: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface MailUnbindRequest {
+  id: number
+  address: string
+  userId: number
+  status: string
+  reason: string
+  note: string
+  reviewedBy: number
+  createdAt: number
+  reviewedAt: number
+}
+
+export interface MailMessage {
+  id: string
+  messageId: string
+  fromName: string
+  fromAddress: string
+  subject: string
+  snippet: string
+  sentAt: number
+  createdAt: number
+  threadRoot: string
+  inReplyTo: string
   sizePlain: number
-  sizeWire: number
-  chunkSize: number
-  directUrl?: string
-  streamUrl?: string
-  settleUrl: string
-  keyEnvelope?: string
+  attachmentCount: number
+  spfResult: string
+}
+
+export interface MailRecipient {
+  id: number
+  messageId: string
+  kind: string
+  name: string
+  address: string
+  seq: number
+}
+
+export interface MailPart {
+  id: number
+  messageId: string
+  seq: number
+  kind: string
+  fileName: string
+  contentType: string
+  contentId: string
+  sizePlain: number
+  fileChecksum: string
+}
+
+export interface MailboxItem {
+  id: number
+  messageId: string
+  userId: number
+  role: string
+  isRead: boolean
+  isStarred: boolean
+  status: string
+  chargedBytes: number
+  archivedAt: number
+  purgeAt: number
+  createdAt: number
+  message: MailMessage
+}
+
+export interface MailListResult {
+  items: MailboxItem[] | null
+  total: number
+}
+
+export interface MailDetailView {
+  mailbox: MailboxItem
+  recipients: MailRecipient[] | null
+  parts: MailPart[] | null
+  htmlBody?: string
+  textBody?: string
+}
+
+export type ShareAccessMode = 'public' | 'password' | 'login' | 'restricted'
+
+export interface ShareItem {
+  id: string
+  ownerId: number
+  rootPath: string
+  kind: 'file' | 'folder'
+  name: string
+  accessMode: ShareAccessMode
+  hasPassword: boolean
+  sharerName: string
+  customMarkdown: string
+  expiresAt: number
+  maxViews: number
+  views: number
+  maxDeliveries: number
+  deliveries: number
+  disabled: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+export interface ShareAccessLog {
+  id: number
+  shareId: string
+  action: string
+  actorType: string
+  actorId: string
+  ip: string
+  userAgent: string
+  targetPath: string
+  bytes: number
+  createdAt: number
+}
+
+export interface ShareOpenResult {
+  meta: SharePublicMeta
+  nodes: ShareNodeItem[] | null
+}
+
+export interface CreateShareRequest {
+  path: string
+  accessMode: ShareAccessMode
+  password?: string
+  customMarkdown?: string
+  maxViews: number
+  maxDeliveries: number
+  expiresAt: number
+}
+
+export interface DirectLinkItem {
+  id: string
+  ownerId: number
+  checksum: string
+  sourcePath: string
+  sourceName: string
+  mimeType: string
+  size: number
+  expiresAt: number
+  maxHits: number
+  hits: number
+  bytesServed: number
+  disabled: boolean
+  createdAt: number
+  updatedAt: number
+  targetAvailable: boolean
+}
+
+export interface CreateDirectLinkRequest {
+  path: string
+  maxHits: number
   expiresAt: number
 }
 
@@ -205,141 +403,170 @@ export interface ArchiveBatch {
   deletedAt: number
   state: number
   purgeAt: number
-}
-
-export interface Share {
-  id: string
-  userId: number
-  sharerName: string
-  kind: 'file' | 'folder'
-  rootPath: string
-  name: string
-  accessMode: 'public' | 'password' | 'login' | 'restricted'
-  markdownBody: string
-  maxViews: number
-  views: number
-  maxDownloads: number
-  downloads: number
-  status: number
-  expiresAt: number
-  createdAt: number
-}
-
-export interface SharePublicMeta {
-  id: string
-  sharerName: string
-  kind: 'file' | 'folder'
-  name: string
-  accessMode: string
-  requiresAuth: boolean
-  markdownBody?: string
-  expiresAt: number
-  views: number
-  downloads: number
-}
-
-export interface PickupCode {
-  code: string
-  shareId: string
-  maxUses: number
-  uses: number
-  expiresAt: number
-  createdAt: number
-}
-
-export interface DirectLink {
-  id: string
-  token: string
-  userId: number
-  logicalPath: string
-  fileChecksum: string
-  fileName: string
-  mimeType: string
-  maxDownloads: number
-  downloads: number
-  bytesServed: number
-  enabled: boolean
-  expiresAt: number
-  createdAt: number
-}
-
-export interface MailAddress {
-  address: string
-  localPart: string
-  domain: string
-  userId: number
-  status: 'active' | 'frozen'
-  createdAt: number
-}
-
-export interface MailUnbindRequest {
-  id: number
-  address: string
-  userId: number
-  status: 'pending' | 'approved' | 'rejected'
-  reason: string
-  note: string
-  createdAt: number
-  reviewedAt: number
-}
-
-export interface MailboxItem {
-  id: number
-  messageId: string
-  userId: number
-  isRead: boolean
-  isStarred: boolean
-  status: 'normal' | 'archived' | 'released'
-  chargedBytes: number
-  createdAt: number
-  message: {
-    id: string
-    messageId: string
-    fromName: string
-    fromAddress: string
-    subject: string
-    snippet: string
-    sentAt: number
-    sizePlain: number
-    attachmentCount: number
-    spfResult: string
-  }
-}
-
-export interface MailRecipient {
-  id: number
-  kind: 'to' | 'cc'
-  name: string
-  address: string
-}
-
-export interface MailPart {
-  id: number
-  seq: number
-  kind: 'body' | 'attachment' | 'inline'
-  fileName: string
-  contentType: string
-  contentId: string
-  sizePlain: number
-  fileChecksum: string
-}
-
-export interface MailDetailView {
-  mailbox: MailboxItem
-  recipients: MailRecipient[]
-  parts: MailPart[]
-  htmlBody?: string
-  textBody?: string
+  purgedAt: number
 }
 
 export interface APIKeyRecord {
   id: string
+  userId: number
   name: string
   keyPrefix: string
   scopes: string
   workspace: string
   lastUsedAt: number
-  expiresAt: number
+  expiresAt: number | null
+  createdAt: number
+}
+
+export interface CreateAPIKeyRequest {
+  name: string
+  scopes: string[]
+  workspace: string
+  ttlSec: number | null
+}
+
+export interface UpdateAPIKeyRequest {
+  name?: string
+  scopes?: string[]
+}
+
+export interface CreateAPIKeyResult {
+  key: string
+  record: APIKeyRecord
+}
+
+export interface StorageUsageStat {
+  objectCount: number
+  usedBytes: number
+}
+
+export interface OverviewRuntime {
+  startedAt: number
+  dbBytes: number
+  walBytes: number
+  siteMode: string
+  registerMode: string
+  directLinkEnabled: boolean
+  apiEnabled: boolean
+  mailReceiveEnabled: boolean
+  guestDownload: boolean
+  guestPreview: boolean
+}
+
+export interface OverviewStats {
+  users: number
+  activeUsers: number
+  disabledUsers: number
+  newUsers7d: number
+  activeUsers7d: number
+  files: number
+  disabledFiles: number
+  plainBytes: number
+  wireBytes: number
+  archiveBatches: number
+  archiveBytes: number
+  shares: number
+  activeShares: number
+  directLinks: number
+  activeDirectLinks: number
+  mailMessages: number
+  mail7d: number
+  pendingUnbindRequests: number
+  activeInvites: number
+  storageUsed: Record<string, StorageUsageStat>
+  runtime?: OverviewRuntime
+}
+
+export interface LocalStorageConfig {
+  rootDir: string
+  atomicWrite: boolean
+  reserveFreeBytes?: number
+}
+
+export interface ObjectStorageConfig {
+  provider: string
+  accessKeyId: string
+  accessKeySecret: string
+  bucket: string
+  region: string
+  prefix?: string
+  endpointInternal?: string
+  endpointPublic?: string
+  serverFetchMode: 'internal' | 'public'
+  directDownloadEnabled: boolean
+  presignTtlSeconds?: number
+}
+
+export interface StoragePoolView {
+  id: string
+  name: string
+  driver: 'local' | 'object'
+  status: 'active' | 'readonly' | 'disabled'
+  isDefault: boolean
+  priority: number
+  quotaBytes: number | null
+  maxFileBytes: number | null
+  uploadChunkBytes: number
+  uploadConcurrency: number
+  downloadConcurrency: number
+  deliveryPolicy: DeliveryPolicy
+  local?: LocalStorageConfig
+  object?: ObjectStorageConfig
+  hasAccessKeyId: boolean
+  hasAccessKeySecret: boolean
+  objectCount: number
+  usedBytes: number
+  createdAt: number
+  updatedAt: number
+}
+
+export interface StorageProbeResult {
+  ok: boolean
+  latencyMs: number
+  presignOk: boolean
+  presignNote?: string
+  detail?: Record<string, unknown>
+}
+
+export interface GroupWithQuotas {
+  Name: string
+  DisplayName: string
+  Permissions: number
+  PermissionExt: string
+  Priority: number
+  DefaultStorageID: string
+  CreatedAt?: number
+  UpdatedAt?: number
+  quotas: Record<string, number | null>
+}
+
+export interface AdminFileRecord {
+  Checksum: string
+  StorageID: string
+  ObjectKey: string
+  SizePlain: number
+  SizeWire: number
+  Status: number
+  DisableReason: string
+  DisabledBy: number
+  DisabledAt: number
+  RefCount: number
+  ArchivePurgeAt: number
+  CreatedBy: number
+  CreatedAt: number
+  UpdatedAt: number
+}
+
+export interface InviteCode {
+  id: number
+  code: string
+  groupName: string
+  maxUses: number | null
+  usedCount: number
+  status: number
+  note: string
+  createdBy: number
+  expiresAt: number | null
   createdAt: number
 }
 
@@ -351,29 +578,90 @@ export interface Announcement {
   body: string
   pinned: boolean
   status: number
-  expiresAt: number
+  createdBy: number
+  expiresAt: number | null
   createdAt: number
+  updatedAt: number
+  targetUserIds?: number[]
   isRead: boolean
 }
 
-export interface GroupWithQuotas {
-  Name: string
-  DisplayName: string
-  Permissions: number
-  PermissionExt: string
-  Priority: number
-  DefaultStorageID: string
-  quotas: Record<string, number>
+export interface MailDomain {
+  domain: string
+  createdAt: number
 }
 
-export interface AdminFileRecord {
-  Checksum: string
-  StorageID: string
-  ObjectKey: string
-  SizePlain: number
-  SizeWire: number
-  Status: number
-  DisableReason: string
-  RefCount: number
-  CreatedAt: number
+export interface GroupMailDomain {
+  groupName: string
+  domain: string
+  receiveEnabled: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+export interface TrafficDaily {
+  day: string
+  actorType: string
+  bytes: number
+  requests: number
+}
+
+export interface TrafficLog {
+  id: number
+  actorType: string
+  actorId: string
+  ownerUserId: number
+  purpose: string
+  mode: string
+  fileChecksum: string
+  bytes: number
+  ip: string
+  createdAt: number
+}
+
+export interface AuditLog {
+  id: number
+  actorId: number
+  actorName: string
+  action: string
+  target: string
+  detail: string
+  ip: string
+  createdAt: number
+}
+
+export interface DBStats {
+  path: string
+  sizeBytes: number
+  walBytes: number
+  shmBytes: number
+  pageSize: number
+  pageCount: number
+}
+
+export interface CryptoKeySummary {
+  id: number
+  fingerprint: string
+  fileCount: number
+  uploadTaskCount: number
+}
+
+export interface CryptoKeyringView {
+  ready: boolean
+  keyCount: number
+  totalEncryptedFiles: number
+  keys: CryptoKeySummary[]
+}
+
+export interface AdminConfigureCryptoKeyRequest {
+  mode: 'generate' | 'custom'
+  encryptionKey?: string
+}
+
+export interface AdminConfigureCryptoKeyResult {
+  keyId: number
+  fingerprint: string
+  generated: boolean
+  encryptionKey?: string
+  keyring: CryptoKeyringView
 }

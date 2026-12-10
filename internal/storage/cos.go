@@ -18,9 +18,9 @@ import (
 
 const cosSinglePutLimit int64 = 32 << 20 // >= 32 MiB 自动走原生 Multipart Upload
 
-// COSStore 是基于纯标准库实现的腾讯云 COS 存储驱动（支持内网免费直连与公网预签名直发）。
+// COSStore 是基于纯标准库实现的腾讯云 COS 对象存储适配器（支持内网直连与公网预签名直发）。
 type COSStore struct {
-	cfg           COSConfig
+	cfg           ObjectConfig
 	chunkBytes    int64
 	concurrency   int
 	serverBaseURL *url.URL
@@ -28,8 +28,8 @@ type COSStore struct {
 	client        *http.Client
 }
 
-// NewCOSStore 构造腾讯云 COS 存储驱动。
-func NewCOSStore(cfg COSConfig, chunkBytes int64, concurrency int) (*COSStore, error) {
+// NewCOSStore 构造腾讯云 COS 对象存储适配器。
+func NewCOSStore(cfg ObjectConfig, chunkBytes int64, concurrency int) (*COSStore, error) {
 	if chunkBytes <= 0 {
 		chunkBytes = DefaultUploadChunkBytes
 	}
@@ -59,6 +59,7 @@ func NewCOSStore(cfg COSConfig, chunkBytes int64, concurrency int) (*COSStore, e
 		return nil, fmt.Errorf("%w: 无法确定服务端 COS 访问端点", ErrInvalidConfig)
 	}
 
+	cfg.Prefix = strings.Trim(strings.TrimSpace(cfg.Prefix), "/")
 	return &COSStore{
 		cfg:           cfg,
 		chunkBytes:    chunkBytes,
@@ -103,7 +104,7 @@ func resolveCOSBaseURL(rawEndpoint, bucket string) (*url.URL, error) {
 	return u, nil
 }
 
-func (s *COSStore) Kind() Driver { return DriverCOS }
+func (s *COSStore) Kind() Driver { return DriverObject }
 
 func (s *COSStore) objectURIPath(key string) (string, error) {
 	rel, err := cleanObjectKey(key)
@@ -145,7 +146,7 @@ func (s *COSStore) doSigned(ctx context.Context, method, uriPath string, query u
 		}
 	}
 
-	auth := cosSignHeader(s.cfg.SecretID, s.cfg.SecretKey, method, uriPath, query, signHdrs, time.Now(), 10*time.Minute)
+	auth := cosSignHeader(s.cfg.AccessKeyID, s.cfg.AccessKeySecret, method, uriPath, query, signHdrs, time.Now(), 10*time.Minute)
 	req.Header.Set("Authorization", auth)
 
 	return s.client.Do(req)
@@ -175,6 +176,20 @@ func encodeCOSQuery(vals url.Values) string {
 	return strings.Join(parts, "&")
 }
 
+func (s *COSStore) CloseIdleConnections() {
+	if s.client != nil {
+		s.client.CloseIdleConnections()
+	}
+}
+
+func drainAndClose(rc io.ReadCloser) {
+	if rc == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(rc, 64<<10))
+	_ = rc.Close()
+}
+
 func (s *COSStore) Put(ctx context.Context, key string, r io.Reader, size int64, opts PutOptions) error {
 	if r == nil {
 		return fmt.Errorf("%w: 上传流为空", ErrInvalidConfig)
@@ -182,7 +197,7 @@ func (s *COSStore) Put(ctx context.Context, key string, r io.Reader, size int64,
 	if size >= 0 && size <= cosSinglePutLimit {
 		return s.putSingle(ctx, key, r, size, opts)
 	}
-	return s.putMultipartStream(ctx, key, r, opts)
+	return s.putMultipartStream(ctx, key, r, size, opts)
 }
 
 func (s *COSStore) putSingle(ctx context.Context, key string, r io.Reader, size int64, opts PutOptions) error {
@@ -190,12 +205,19 @@ func (s *COSStore) putSingle(ctx context.Context, key string, r io.Reader, size 
 	if err != nil {
 		return err
 	}
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return err
-	}
-	if size >= 0 && int64(len(data)) != size {
-		return fmt.Errorf("cos: 上传字节长度不匹配 got=%d want=%d", len(data), size)
+	var body io.ReadSeeker
+	if br, ok := r.(*bytes.Reader); ok && int64(br.Len()) == size {
+		body = br
+	} else {
+		buf := make([]byte, size)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return fmt.Errorf("cos: 读取上传内容失败: %w", err)
+		}
+		var extra [1]byte
+		if n, _ := r.Read(extra[:]); n > 0 {
+			return fmt.Errorf("cos: 上传字节长度超出声明 want=%d", size)
+		}
+		body = bytes.NewReader(buf)
 	}
 	hdrs := http.Header{}
 	ct := opts.ContentType
@@ -204,18 +226,18 @@ func (s *COSStore) putSingle(ctx context.Context, key string, r io.Reader, size 
 	}
 	hdrs.Set("Content-Type", ct)
 
-	res, err := s.doSigned(ctx, http.MethodPut, uriPath, nil, bytes.NewReader(data), int64(len(data)), hdrs)
+	res, err := s.doSigned(ctx, http.MethodPut, uriPath, nil, body, size, hdrs)
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
+	defer drainAndClose(res.Body)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return cosHTTPError("put", res)
 	}
 	return nil
 }
 
-func (s *COSStore) putMultipartStream(ctx context.Context, key string, r io.Reader, opts PutOptions) error {
+func (s *COSStore) putMultipartStream(ctx context.Context, key string, r io.Reader, expectedSize int64, opts PutOptions) error {
 	uploadID, err := s.InitMultipart(ctx, key, opts.ContentType)
 	if err != nil {
 		return err
@@ -226,9 +248,21 @@ func (s *COSStore) putMultipartStream(ctx context.Context, key string, r io.Read
 		chunkSize = 5 << 20
 	}
 
+	workers := s.concurrency
+	if workers <= 0 {
+		workers = 1
+	}
+
+	bufPool := &sync.Pool{
+		New: func() any {
+			return make([]byte, chunkSize)
+		},
+	}
+
 	type partJob struct {
 		partNo int
-		data   []byte
+		buf    []byte
+		n      int
 	}
 	jobs := make(chan partJob)
 	ctx, cancel := context.WithCancel(ctx)
@@ -240,19 +274,18 @@ func (s *COSStore) putMultipartStream(ctx context.Context, key string, r io.Read
 		parts    []UploadedPart
 		firstErr error
 	)
-	workers := s.concurrency
-	if workers <= 0 {
-		workers = 1
-	}
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
 				if ctx.Err() != nil {
+					bufPool.Put(job.buf)
 					continue
 				}
-				up, uerr := s.UploadPart(ctx, key, uploadID, job.partNo, bytes.NewReader(job.data), int64(len(job.data)))
+				data := job.buf[:job.n]
+				up, uerr := s.UploadPart(ctx, key, uploadID, job.partNo, bytes.NewReader(data), int64(len(data)))
+				bufPool.Put(job.buf)
 				if uerr != nil {
 					mu.Lock()
 					if firstErr == nil {
@@ -270,15 +303,23 @@ func (s *COSStore) putMultipartStream(ctx context.Context, key string, r io.Read
 	}
 
 	partNo := 0
+	var totalRead int64
 	for {
-		buf := make([]byte, chunkSize)
+		buf := bufPool.Get().([]byte)
+		if int64(len(buf)) != chunkSize {
+			buf = make([]byte, chunkSize)
+		}
 		n, rerr := io.ReadFull(r, buf)
 		if n > 0 {
+			totalRead += int64(n)
 			partNo++
 			select {
-			case jobs <- partJob{partNo: partNo, data: buf[:n]}:
+			case jobs <- partJob{partNo: partNo, buf: buf, n: n}:
 			case <-ctx.Done():
+				bufPool.Put(buf)
 			}
+		} else {
+			bufPool.Put(buf)
 		}
 		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
 			break
@@ -299,16 +340,26 @@ func (s *COSStore) putMultipartStream(ctx context.Context, key string, r io.Read
 	close(jobs)
 	wg.Wait()
 
+	abortWithTimeout := func() {
+		actx, acancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer acancel()
+		_ = s.AbortMultipart(actx, key, uploadID)
+	}
+
 	if firstErr != nil {
-		_ = s.AbortMultipart(context.Background(), key, uploadID)
+		abortWithTimeout()
 		return firstErr
 	}
+	if expectedSize >= 0 && totalRead != expectedSize {
+		abortWithTimeout()
+		return fmt.Errorf("cos: 流式上传字节长度不匹配 got=%d want=%d", totalRead, expectedSize)
+	}
 	if partNo == 0 {
-		_ = s.AbortMultipart(context.Background(), key, uploadID)
+		abortWithTimeout()
 		return s.putSingle(ctx, key, bytes.NewReader(nil), 0, opts)
 	}
 	if err := s.CompleteMultipart(ctx, key, uploadID, parts); err != nil {
-		_ = s.AbortMultipart(context.Background(), key, uploadID)
+		abortWithTimeout()
 		return err
 	}
 	return nil
@@ -332,7 +383,7 @@ func (s *COSStore) InitMultipart(ctx context.Context, key string, contentType st
 	if err != nil {
 		return "", err
 	}
-	defer res.Body.Close()
+	defer drainAndClose(res.Body)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return "", cosHTTPError("init_multipart", res)
 	}
@@ -354,22 +405,38 @@ func (s *COSStore) UploadPart(ctx context.Context, key, uploadID string, partNo 
 	if err != nil {
 		return UploadedPart{}, err
 	}
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return UploadedPart{}, err
-	}
-	if size >= 0 && int64(len(data)) != size {
-		return UploadedPart{}, fmt.Errorf("cos: 分片长度不匹配 got=%d want=%d", len(data), size)
+	var body io.ReadSeeker
+	actualSize := size
+	if br, ok := r.(*bytes.Reader); ok && (size < 0 || int64(br.Len()) == size) {
+		actualSize = int64(br.Len())
+		body = br
+	} else if size >= 0 {
+		buf := make([]byte, size)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return UploadedPart{}, fmt.Errorf("cos: 读取分片失败: %w", err)
+		}
+		var extra [1]byte
+		if n, _ := r.Read(extra[:]); n > 0 {
+			return UploadedPart{}, fmt.Errorf("cos: 分片长度超出声明 want=%d", size)
+		}
+		body = bytes.NewReader(buf)
+	} else {
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return UploadedPart{}, err
+		}
+		actualSize = int64(len(data))
+		body = bytes.NewReader(data)
 	}
 	query := url.Values{
 		"partNumber": {strconv.Itoa(partNo)},
 		"uploadId":   {uploadID},
 	}
-	res, err := s.doSigned(ctx, http.MethodPut, uriPath, query, bytes.NewReader(data), int64(len(data)), nil)
+	res, err := s.doSigned(ctx, http.MethodPut, uriPath, query, body, actualSize, nil)
 	if err != nil {
 		return UploadedPart{}, err
 	}
-	defer res.Body.Close()
+	defer drainAndClose(res.Body)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return UploadedPart{}, cosHTTPError("upload_part", res)
 	}
@@ -377,7 +444,7 @@ func (s *COSStore) UploadPart(ctx context.Context, key, uploadID string, partNo 
 	return UploadedPart{
 		PartNumber: partNo,
 		ETag:       etag,
-		Size:       int64(len(data)),
+		Size:       actualSize,
 	}, nil
 }
 
@@ -389,6 +456,11 @@ type cosCompleteMultipartReq struct {
 type cosCompletePart struct {
 	PartNumber int    `xml:"PartNumber"`
 	ETag       string `xml:"ETag"`
+}
+
+type cosErrorXML struct {
+	Code    string `xml:"Code"`
+	Message string `xml:"Message"`
 }
 
 func (s *COSStore) CompleteMultipart(ctx context.Context, key, uploadID string, parts []UploadedPart) error {
@@ -403,7 +475,13 @@ func (s *COSStore) CompleteMultipart(ctx context.Context, key, uploadID string, 
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].PartNumber < sorted[j].PartNumber })
 
 	reqDoc := cosCompleteMultipartReq{Parts: make([]cosCompletePart, 0, len(sorted))}
-	for _, p := range sorted {
+	for i, p := range sorted {
+		if p.PartNumber <= 0 {
+			return fmt.Errorf("%w: 非法分片序号 %d", ErrInvalidConfig, p.PartNumber)
+		}
+		if i > 0 && p.PartNumber == sorted[i-1].PartNumber {
+			return fmt.Errorf("%w: 重复分片序号 %d", ErrInvalidConfig, p.PartNumber)
+		}
 		etag := strings.Trim(p.ETag, `"`)
 		reqDoc.Parts = append(reqDoc.Parts, cosCompletePart{
 			PartNumber: p.PartNumber,
@@ -421,9 +499,21 @@ func (s *COSStore) CompleteMultipart(ctx context.Context, key, uploadID string, 
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
+	defer drainAndClose(res.Body)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return cosHTTPError("complete_multipart", res)
+	}
+	// COS / S3 在 200 OK 分片合并阶段若出错可能返回 <Error> XML 体。
+	body, err := io.ReadAll(io.LimitReader(res.Body, 256<<10))
+	if err != nil {
+		return err
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && bytes.Contains(trimmed, []byte("<Error")) {
+		var cerr cosErrorXML
+		if uerr := xml.Unmarshal(trimmed, &cerr); uerr == nil && (cerr.Code != "" || cerr.Message != "") {
+			return fmt.Errorf("cos complete_multipart: %s: %s", cerr.Code, cerr.Message)
+		}
 	}
 	return nil
 }
@@ -438,7 +528,7 @@ func (s *COSStore) AbortMultipart(ctx context.Context, key, uploadID string) err
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
+	defer drainAndClose(res.Body)
 	if res.StatusCode == http.StatusNotFound || (res.StatusCode >= 200 && res.StatusCode < 300) {
 		return nil
 	}
@@ -454,7 +544,8 @@ func (s *COSStore) OpenRange(ctx context.Context, key string, offset, length int
 		return nil, 0, err
 	}
 	hdrs := http.Header{}
-	if offset > 0 || length > 0 {
+	rangeRequested := offset > 0 || length > 0
+	if rangeRequested {
 		if length > 0 {
 			hdrs.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
 		} else {
@@ -466,20 +557,33 @@ func (s *COSStore) OpenRange(ctx context.Context, key string, offset, length int
 		return nil, 0, err
 	}
 	if res.StatusCode == http.StatusNotFound {
-		_ = res.Body.Close()
+		drainAndClose(res.Body)
 		return nil, 0, ErrNotFound
 	}
 	if res.StatusCode != http.StatusPartialContent && res.StatusCode != http.StatusOK {
-		defer res.Body.Close()
+		defer drainAndClose(res.Body)
 		return nil, 0, cosHTTPError("open_range", res)
 	}
+	if offset > 0 && res.StatusCode != http.StatusPartialContent {
+		drainAndClose(res.Body)
+		return nil, 0, fmt.Errorf("cos open_range: 请求偏移 %d 但服务端未返回 206 Partial Content (status=%d)", offset, res.StatusCode)
+	}
 	total := res.ContentLength
+	body := res.Body
 	if res.StatusCode == http.StatusPartialContent {
 		if parsedTotal, ok := parseTotalFromContentRange(res.Header.Get("Content-Range")); ok {
 			total = parsedTotal
 		}
+	} else if length > 0 {
+		body = struct {
+			io.Reader
+			io.Closer
+		}{
+			Reader: io.LimitReader(res.Body, length),
+			Closer: res.Body,
+		}
 	}
-	return res.Body, total, nil
+	return body, total, nil
 }
 
 func parseTotalFromContentRange(cr string) (int64, bool) {
@@ -507,7 +611,7 @@ func (s *COSStore) Stat(ctx context.Context, key string) (ObjectInfo, error) {
 	if err != nil {
 		return ObjectInfo{}, err
 	}
-	defer res.Body.Close()
+	defer drainAndClose(res.Body)
 	if res.StatusCode == http.StatusNotFound {
 		return ObjectInfo{}, ErrNotFound
 	}
@@ -534,7 +638,7 @@ func (s *COSStore) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
+	defer drainAndClose(res.Body)
 	if res.StatusCode == http.StatusNotFound || (res.StatusCode >= 200 && res.StatusCode < 300) {
 		return nil
 	}
@@ -542,11 +646,15 @@ func (s *COSStore) Delete(ctx context.Context, key string) error {
 }
 
 func (s *COSStore) Health(ctx context.Context) (map[string]any, error) {
-	res, err := s.doSigned(ctx, http.MethodHead, "/", nil, nil, 0, nil)
+	healthPath := strings.TrimRight(s.serverBaseURL.Path, "/")
+	if healthPath == "" {
+		healthPath = "/"
+	}
+	res, err := s.doSigned(ctx, http.MethodHead, healthPath, nil, nil, 0, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
+	defer drainAndClose(res.Body)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return nil, cosHTTPError("health", res)
 	}
@@ -578,18 +686,14 @@ func (s *COSStore) PresignGet(_ context.Context, key string, ttl time.Duration, 
 	}
 	q := url.Values{}
 	if opts.FileName != "" {
-		disp := "attachment"
-		if opts.Inline {
-			disp = "inline"
-		}
-		q.Set("response-content-disposition", fmt.Sprintf(`%s; filename="%s"; filename*=UTF-8''%s`,
-			disp, sanitizeASCIIFileName(opts.FileName), cosURIEncode(opts.FileName)))
+		q.Set("response-content-disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`,
+			sanitizeASCIIFileName(opts.FileName), cosURIEncode(opts.FileName)))
 	}
 	if opts.ContentType != "" {
 		q.Set("response-content-type", opts.ContentType)
 	}
 	uriPath := strings.TrimRight(s.publicBaseURL.Path, "/") + "/" + rel
-	return cosPresignURL(s.cfg.SecretID, s.cfg.SecretKey, s.publicBaseURL, uriPath, q, time.Now(), ttl), nil
+	return cosPresignURL(s.cfg.AccessKeyID, s.cfg.AccessKeySecret, s.publicBaseURL, uriPath, q, time.Now(), ttl), nil
 }
 
 func sanitizeASCIIFileName(name string) string {

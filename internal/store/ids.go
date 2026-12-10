@@ -3,7 +3,6 @@ package store
 import (
 	"crypto/rand"
 	"encoding/base32"
-	"strings"
 )
 
 var idEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
@@ -12,7 +11,7 @@ var idEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadd
 func NewID(prefix string) string {
 	var buf [12]byte
 	_, _ = rand.Read(buf[:])
-	raw := strings.ToLower(idEncoding.EncodeToString(buf[:]))
+	raw := idEncoding.EncodeToString(buf[:])
 	if prefix == "" {
 		return raw
 	}

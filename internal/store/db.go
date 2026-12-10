@@ -41,9 +41,9 @@ func Open(path string) (*DB, error) {
 		}
 	}
 
-	dsn := "file:" + path +
-		"?_pragma=journal_mode(WAL)" +
-		"&_pragma=busy_timeout(" + strconv.Itoa(busyTimeoutMS) + ")" +
+	writeDSN := "file:" + path +
+		"?_pragma=busy_timeout(" + strconv.Itoa(busyTimeoutMS) + ")" +
+		"&_pragma=journal_mode(WAL)" +
 		"&_pragma=foreign_keys(1)" +
 		"&_pragma=synchronous(NORMAL)" +
 		"&_pragma=temp_store(MEMORY)" +
@@ -52,7 +52,15 @@ func Open(path string) (*DB, error) {
 		"&_pragma=wal_autocheckpoint(1000)" +
 		"&_pragma=auto_vacuum(2)"
 
-	write, err := sql.Open("sqlite", dsn)
+	readDSN := "file:" + path +
+		"?_pragma=busy_timeout(" + strconv.Itoa(busyTimeoutMS) + ")" +
+		"&_pragma=foreign_keys(1)" +
+		"&_pragma=temp_store(MEMORY)" +
+		"&_pragma=cache_size(-65536)" +
+		"&_pragma=mmap_size(268435456)" +
+		"&_pragma=query_only(1)"
+
+	write, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("打开写连接池失败: %w", err)
 	}
@@ -60,7 +68,7 @@ func Open(path string) (*DB, error) {
 	write.SetMaxIdleConns(1)
 	write.SetConnMaxLifetime(0)
 
-	read, err := sql.Open("sqlite", dsn+"&_pragma=query_only(1)")
+	read, err := sql.Open("sqlite", readDSN)
 	if err != nil {
 		_ = write.Close()
 		return nil, fmt.Errorf("打开读连接池失败: %w", err)
@@ -133,27 +141,32 @@ func (d *DB) IntegrityCheck(ctx context.Context) ([]string, error) {
 	return out, rows.Err()
 }
 
-// Optimize 执行 PRAGMA optimize 与增量回收。
+// Optimize 执行 PRAGMA optimize 与增量/全量空间回收。
 func (d *DB) Optimize(ctx context.Context, vacuum bool) error {
-	if _, err := d.write.ExecContext(ctx, "PRAGMA optimize"); err != nil {
-		return err
-	}
 	if vacuum {
 		if _, err := d.write.ExecContext(ctx, "VACUUM"); err != nil {
 			return err
 		}
+	} else {
+		if _, err := d.write.ExecContext(ctx, "PRAGMA incremental_vacuum"); err != nil {
+			return err
+		}
+	}
+	if _, err := d.write.ExecContext(ctx, "PRAGMA optimize"); err != nil {
+		return err
 	}
 	return nil
 }
 
-// BackupTo 使用 SQLite 原生 VACUUM INTO 在线生成一致的干净备份文件。
-func (d *DB) BackupTo(ctx context.Context, dstPath string) error {
-	if strings.TrimSpace(dstPath) == "" {
-		return fmt.Errorf("备份目标路径不能为空")
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// escapeLike 对用户输入做 LIKE 通配符转义（配合 ESCAPE '\'）。
+func escapeLike(q string) string {
+	trimmed := strings.TrimSpace(q)
+	if trimmed == "" {
+		return ""
 	}
-	_ = os.Remove(dstPath)
-	_, err := d.write.ExecContext(ctx, "VACUUM INTO ?", dstPath)
-	return err
+	return "%" + likeEscaper.Replace(trimmed) + "%"
 }
 
 // DBStats 描述数据库文件与 WAL 指标。

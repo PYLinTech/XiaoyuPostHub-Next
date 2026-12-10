@@ -50,6 +50,21 @@ func NewRegistry() *Registry {
 	}
 }
 
+type idleCloser interface {
+	CloseIdleConnections()
+}
+
+func closeIdleStores(stores []*ManagedStore) {
+	for _, m := range stores {
+		if m == nil {
+			continue
+		}
+		if ic, ok := m.Store.(idleCloser); ok {
+			ic.CloseIdleConnections()
+		}
+	}
+}
+
 // ReplaceAll 用全量配置列表原子替换内存中的所有存储实例。
 func (r *Registry) ReplaceAll(cfgs []BackendConfig) error {
 	next := make(map[string]*ManagedStore, len(cfgs))
@@ -61,35 +76,14 @@ func (r *Registry) ReplaceAll(cfgs []BackendConfig) error {
 		next[cfg.ID] = m
 	}
 	r.mu.Lock()
+	evicted := make([]*ManagedStore, 0, len(r.stores))
+	for _, old := range r.stores {
+		evicted = append(evicted, old)
+	}
 	r.stores = next
 	r.mu.Unlock()
+	closeIdleStores(evicted)
 	return nil
-}
-
-// Upsert 新增或热更新单个存储池实例。
-func (r *Registry) Upsert(cfg BackendConfig) error {
-	m, err := buildManaged(cfg)
-	if err != nil {
-		return err
-	}
-	r.mu.Lock()
-	if cfg.IsDefault {
-		for id, cur := range r.stores {
-			if id != cfg.ID && cur.Config.IsDefault {
-				cur.Config.IsDefault = false
-			}
-		}
-	}
-	r.stores[cfg.ID] = m
-	r.mu.Unlock()
-	return nil
-}
-
-// Remove 从注册表中移除指定存储池。
-func (r *Registry) Remove(id string) {
-	r.mu.Lock()
-	delete(r.stores, id)
-	r.mu.Unlock()
 }
 
 // Get 按 ID 返回已注册的存储池（用于读/删现有对象，即使处于 readonly 也允许读取）。
@@ -111,7 +105,7 @@ func (r *Registry) List() []BackendConfig {
 	r.mu.RLock()
 	out := make([]BackendConfig, 0, len(r.stores))
 	for _, m := range r.stores {
-		out = append(out, m.Config)
+		out = append(out, m.Config.Clone())
 	}
 	r.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool {
@@ -171,13 +165,13 @@ func (r *Registry) SelectForWrite(preferredID string, neededBytes int64, usedByI
 			continue
 		}
 		hasActive = true
-		if m.Config.MaxFileBytes > 0 && neededBytes > m.Config.MaxFileBytes {
+		if m.Config.MaxFileBytes != nil && neededBytes > *m.Config.MaxFileBytes {
 			quotaBlocked = true
 			continue
 		}
-		if m.Config.QuotaBytes > 0 {
+		if m.Config.QuotaBytes != nil {
 			used := usedByID[m.Config.ID]
-			if used+neededBytes > m.Config.QuotaBytes {
+			if used+neededBytes > *m.Config.QuotaBytes {
 				quotaBlocked = true
 				continue
 			}
@@ -195,6 +189,7 @@ func (r *Registry) SelectForWrite(preferredID string, neededBytes int64, usedByI
 }
 
 func buildManaged(cfg BackendConfig) (*ManagedStore, error) {
+	cfg = cfg.Clone()
 	cfg.NormalizeDefaults()
 	store, err := NewStore(cfg)
 	if err != nil {

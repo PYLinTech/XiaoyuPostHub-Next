@@ -1,27 +1,27 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <link rel="icon" type="image/svg+xml" href="/src/assets/logo.svg" />
-    <title>XiaoyuPostHub</title>
+    <title>XiaoyuPostHub-Next</title>
     <script>
-      ;(function () {
+      // 主题必须在首屏绘制前定下来，否则深色用户会看到一帧白屏。
+      (function () {
         try {
-          var t = localStorage.getItem('xph_theme')
-          if (t !== 'light' && t !== 'dark') {
-            t = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+          var t = localStorage.getItem("xph.theme");
+          if (t !== "light" && t !== "dark") {
+            t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
           }
-          document.documentElement.classList.toggle('dark', t === 'dark')
-          document.documentElement.dataset.theme = t
+          document.documentElement.dataset.theme = t;
         } catch (e) {
-          document.documentElement.dataset.theme = 'light'
+          document.documentElement.dataset.theme = "light";
         }
-      })()
+      })();
     </script>
   </head>
-  <body class="bg-gray-50 text-gray-900 dark:bg-gray-950 dark:text-gray-100 antialiased">
+  <body>
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

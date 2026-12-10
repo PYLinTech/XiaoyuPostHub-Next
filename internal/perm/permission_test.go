@@ -34,7 +34,7 @@ func TestBuiltinGroupsMailDefaults(t *testing.T) {
 		t.Fatal("访客不应具备 MailAccess")
 	}
 	admin := groups[GroupAdmin]
-	if !HasAll(admin.Permissions, MailAccess, AdminMail) {
+	if !Has(admin.Permissions, MailAccess) || !Has(admin.Permissions, AdminMail) {
 		t.Fatal("管理员应通过 All 具备全部邮件权限")
 	}
 }

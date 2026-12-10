@@ -161,3 +161,33 @@ func TestErrorsAreDistinguishable(t *testing.T) {
 		t.Errorf("穿越段应返回 ErrBadSegment，实得 %v", err)
 	}
 }
+
+func TestJoinRel(t *testing.T) {
+	ok := []struct {
+		base string
+		rel  string
+		want string
+	}{
+		{"/", "", "/"},
+		{"/", "/", "/"},
+		{"/docs", "/", "/docs"},
+		{"/docs", "/sub/a.txt", "/docs/sub/a.txt"},
+		{"/docs", "sub/nested/b.txt", "/docs/sub/nested/b.txt"},
+		{"/", "a/b", "/a/b"},
+	}
+	for _, tc := range ok {
+		got, err := JoinRel(tc.base, tc.rel)
+		if err != nil {
+			t.Errorf("JoinRel(%q, %q) 失败: %v", tc.base, tc.rel, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("JoinRel(%q, %q) = %q, want %q", tc.base, tc.rel, got, tc.want)
+		}
+	}
+	for _, badRel := range []string{"../secret", "/a/../b", ".", "..", "/sub/", "/a//b"} {
+		if _, err := JoinRel("/docs", badRel); err == nil {
+			t.Errorf("JoinRel(/docs, %q) 应拒绝", badRel)
+		}
+	}
+}

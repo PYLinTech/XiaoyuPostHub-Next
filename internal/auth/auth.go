@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/bcrypt"
@@ -32,7 +33,7 @@ func IsAPIKeyToken(token string) bool {
 }
 
 var (
-	ErrWeakPassword = errors.New("auth: 密码长度至少需要 8 个字符")
+	ErrWeakPassword = errors.New("auth: 密码长度需为 8~72 个字符")
 	ErrBadScope     = errors.New("auth: 非法的 API Key 作用域")
 )
 
@@ -40,7 +41,7 @@ var b32 = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(bas
 
 // HashPassword 对明文密码执行 bcrypt 哈希。
 func HashPassword(plain string) (string, error) {
-	if len(plain) < MinPasswordLength {
+	if utf8.RuneCountInString(plain) < MinPasswordLength || len(plain) > 72 {
 		return "", ErrWeakPassword
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(plain), bcryptCost)
@@ -127,7 +128,7 @@ func GenerateOpaqueToken(byteLen int) (raw, hash string, err error) {
 	if _, err = rand.Read(buf); err != nil {
 		return "", "", err
 	}
-	raw = strings.ToLower(b32.EncodeToString(buf))
+	raw = b32.EncodeToString(buf)
 	return raw, HashToken(raw), nil
 }
 
@@ -184,7 +185,7 @@ func NormalizeScopes(scopes []string) (string, error) {
 	for _, raw := range scopes {
 		s := Scope(strings.TrimSpace(raw))
 		if s == "" {
-			continue
+			return "", fmt.Errorf("%w: 作用域不能为空", ErrBadScope)
 		}
 		if _, ok := validScopes[s]; !ok {
 			return "", fmt.Errorf("%w: %s", ErrBadScope, s)
@@ -210,8 +211,14 @@ func HasScope(storedCSV string, target Scope) bool {
 	return false
 }
 
+const (
+	throttleMaxEntries  = 16384
+	throttleDecayWindow = 30 * time.Minute
+)
+
 type failEntry struct {
 	count      int
+	lastFail   time.Time
 	blockedTil time.Time
 }
 
@@ -232,12 +239,40 @@ func NewLoginThrottle(maxWait time.Duration) *LoginThrottle {
 	}
 }
 
+func (t *LoginThrottle) evictIfNeededLocked(now time.Time) {
+	for k, e := range t.entries {
+		if now.Sub(e.lastFail) > throttleDecayWindow && now.After(e.blockedTil) {
+			delete(t.entries, k)
+		}
+	}
+	for len(t.entries) >= throttleMaxEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, e := range t.entries {
+			if first || e.lastFail.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = e.lastFail
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(t.entries, oldestKey)
+	}
+}
+
 // Check 返回距离下次允许尝试的剩余等待时间（0 表示放行）。
 func (t *LoginThrottle) Check(key string, now time.Time) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e, ok := t.entries[key]
 	if !ok {
+		return 0
+	}
+	if now.Sub(e.lastFail) > throttleDecayWindow && !now.Before(e.blockedTil) {
+		delete(t.entries, key)
 		return 0
 	}
 	if now.Before(e.blockedTil) {
@@ -250,8 +285,16 @@ func (t *LoginThrottle) Check(key string, now time.Time) time.Duration {
 func (t *LoginThrottle) RecordFailure(key string, now time.Time) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	e := t.entries[key]
+	e, exists := t.entries[key]
+	if exists && now.Sub(e.lastFail) > throttleDecayWindow && !now.Before(e.blockedTil) {
+		e = failEntry{}
+		exists = false
+	}
+	if !exists && len(t.entries) >= throttleMaxEntries {
+		t.evictIfNeededLocked(now)
+	}
 	e.count++
+	e.lastFail = now
 	wait := time.Duration(0)
 	if e.count >= 3 {
 		shift := e.count - 3

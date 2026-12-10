@@ -1,18 +1,20 @@
-export interface ClientRSAJWK {
-  kty: string
-  n: string
-  e: string
-}
-
 interface KeyState {
   pair: CryptoKeyPair
-  jwk: ClientRSAJWK
+  publicKeySpki: string
 }
 
 let cachedPromise: Promise<KeyState | null> | null = null
 
 export function hasWebCrypto(): boolean {
   return typeof globalThis.crypto !== 'undefined' && !!globalThis.crypto.subtle
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = ''
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i])
+  }
+  return btoa(bin)
 }
 
 async function createEphemeralPair(): Promise<KeyState | null> {
@@ -28,27 +30,29 @@ async function createEphemeralPair(): Promise<KeyState | null> {
       false,
       ['encrypt', 'decrypt'],
     )
-    const exported = await crypto.subtle.exportKey('jwk', pair.publicKey)
-    if (!exported.n || !exported.e) return null
+    const spki = await crypto.subtle.exportKey('spki', pair.publicKey)
     return {
       pair,
-      jwk: { kty: 'RSA', n: exported.n, e: exported.e },
+      publicKeySpki: bytesToBase64(new Uint8Array(spki)),
     }
   } catch {
     return null
   }
 }
 
-export function getKeyPairState(): Promise<KeyState | null> {
+function getKeyPairState(): Promise<KeyState | null> {
   if (!cachedPromise) {
-    cachedPromise = createEphemeralPair()
+    cachedPromise = createEphemeralPair().then((res) => {
+      if (!res) cachedPromise = null
+      return res
+    })
   }
   return cachedPromise
 }
 
-export async function getClientJWK(): Promise<ClientRSAJWK | undefined> {
+export async function getClientPublicKey(): Promise<string | undefined> {
   const st = await getKeyPairState()
-  return st?.jwk
+  return st?.publicKeySpki
 }
 
 export async function unwrapDEK(keyEnvelopeBase64: string): Promise<Uint8Array> {

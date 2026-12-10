@@ -1,26 +1,124 @@
 package httpapi
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
-	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/auth"
-	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/perm"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/service"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/store"
 )
+
+func toShare(p service.Principal, sh store.Share) map[string]any {
+	var exp, maxViews, maxDel int64
+	if sh.ExpiresAt != nil {
+		exp = *sh.ExpiresAt
+	}
+	if sh.MaxViews != nil {
+		maxViews = *sh.MaxViews
+	}
+	if sh.MaxDownloads != nil {
+		maxDel = *sh.MaxDownloads
+	}
+	return map[string]any{
+		"id":             sh.ID,
+		"ownerId":        sh.UserID,
+		"rootPath":       p.RelativeWorkspacePath(sh.RootPath),
+		"kind":           sh.Kind,
+		"name":           sh.Name,
+		"accessMode":     sh.AccessMode,
+		"hasPassword":    sh.AccessMode == "password" || sh.PasswordHash != "",
+		"allowDownload":  true,
+		"allowPreview":   true,
+		"allowSubpath":   true,
+		"showSharerName": sh.SharerName != "",
+		"sharerName":     sh.SharerName,
+		"customMarkdown": sh.MarkdownBody,
+		"expiresAt":      exp,
+		"maxViews":       maxViews,
+		"views":          sh.Views,
+		"maxDeliveries":  maxDel,
+		"deliveries":     sh.Downloads,
+		"maxVisits":      maxDel,
+		"visits":         sh.Downloads,
+		"disabled":       sh.Status == 0,
+		"createdAt":      sh.CreatedAt,
+		"updatedAt":      sh.UpdatedAt,
+	}
+}
+
+func toPickup(pc store.PickupCode) map[string]any {
+	var maxUses, exp int64
+	if pc.MaxUses != nil {
+		maxUses = *pc.MaxUses
+	}
+	if pc.ExpiresAt != nil {
+		exp = *pc.ExpiresAt
+	}
+	return map[string]any{
+		"code":      pc.Code,
+		"shareId":   pc.ShareID,
+		"maxUses":   maxUses,
+		"usedCount": pc.Uses,
+		"expiresAt": exp,
+		"disabled":  false,
+		"createdBy": pc.UserID,
+		"createdAt": pc.CreatedAt,
+	}
+}
+
+func toDirectLink(p service.Principal, dl store.DirectLink) map[string]any {
+	var exp int64
+	if dl.ExpiresAt != nil {
+		exp = *dl.ExpiresAt
+	}
+	var maxHits int64
+	if dl.MaxDownloads != nil {
+		maxHits = *dl.MaxDownloads
+	}
+	return map[string]any{
+		"id":              dl.Token,
+		"ownerId":         dl.UserID,
+		"checksum":        dl.FileChecksum,
+		"sourcePath":      p.RelativeWorkspacePath(dl.LogicalPath),
+		"sourceName":      dl.FileName,
+		"mimeType":        dl.MimeType,
+		"size":            dl.SizePlain,
+		"expiresAt":       exp,
+		"maxHits":         maxHits,
+		"hits":            dl.Downloads,
+		"bytesServed":     dl.BytesServed,
+		"disabled":        !dl.Enabled,
+		"createdAt":       dl.CreatedAt,
+		"updatedAt":       dl.UpdatedAt,
+		"targetAvailable": dl.TargetAvailable,
+	}
+}
 
 func (s *Server) handleListShares(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.requireUser(w, r)
 	if !ok {
 		return
 	}
-	items, err := s.svc.DB.ListSharesByUser(r.Context(), p.User.ID)
+	shares, err := s.svc.ListShares(r.Context(), p)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, items)
+	limit := clampLimit(r.URL.Query().Get("limit"), 100, 500)
+	offset := clampOffset(r.URL.Query().Get("offset"))
+	page := paginateSlice(shares, limit, offset)
+	out := make([]map[string]any, 0, len(page))
+	for _, sh := range page {
+		out = append(out, toShare(p, sh))
+	}
+	rt := s.svc.Settings.Runtime(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":            out,
+		"markdownMaxChars": rt.Share.MarkdownMaxChars,
+	})
 }
 
 func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
@@ -28,17 +126,59 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var req service.CreateShareRequest
-	if err := decodeJSON(r, &req); err != nil {
+	var req struct {
+		Path           string `json:"path"`
+		AccessMode     string `json:"accessMode"`
+		Password       string `json:"password"`
+		CustomMarkdown string `json:"customMarkdown"`
+		ExpiresAt      int64  `json:"expiresAt"`
+		ExpiresInSec   *int64 `json:"expiresInSec"`
+		MaxViews       *int64 `json:"maxViews"`
+		MaxDeliveries  *int64 `json:"maxDeliveries"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
-	sh, err := s.svc.CreateShare(r.Context(), p, req)
+	if (req.MaxViews != nil && *req.MaxViews < 0) ||
+		(req.MaxDeliveries != nil && *req.MaxDeliveries < 0) ||
+		req.ExpiresAt < 0 {
+		writeErr(w, fmt.Errorf("%w: 有效期与次数上限不得为负", service.ErrBadRequest))
+		return
+	}
+	var maxV *int64
+	if req.MaxViews != nil && *req.MaxViews > 0 {
+		maxV = req.MaxViews
+	}
+	var maxD *int64
+	if req.MaxDeliveries != nil && *req.MaxDeliveries > 0 {
+		maxD = req.MaxDeliveries
+	}
+	expSec := req.ExpiresInSec
+	if expSec == nil && req.ExpiresAt > 0 {
+		diff := req.ExpiresAt - time.Now().Unix()
+		if diff <= 0 {
+			writeErr(w, fmt.Errorf("%w: expiresAt 必须大于当前时间", service.ErrBadRequest))
+			return
+		}
+		expSec = &diff
+	}
+	sh, err := s.svc.CreateShare(r.Context(), p, service.CreateShareRequest{
+		RootPath:     strings.TrimSpace(req.Path),
+		AccessMode:   req.AccessMode,
+		Password:     req.Password,
+		MarkdownBody: req.CustomMarkdown,
+		MaxViews:     maxV,
+		MaxDownloads: maxD,
+		ExpiresInSec: expSec,
+	})
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, sh)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"share": toShare(p, sh),
+	})
 }
 
 func (s *Server) handleUpdateShare(w http.ResponseWriter, r *http.Request) {
@@ -46,59 +186,92 @@ func (s *Server) handleUpdateShare(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sh, err := s.svc.DB.GetShare(r.Context(), r.PathValue("id"))
-	if err != nil || sh.UserID != p.User.ID {
-		writeErr(w, service.ErrNotFound)
-		return
-	}
 	var req struct {
-		AccessMode   *string `json:"accessMode"`
-		Password     *string `json:"password"`
-		MarkdownBody *string `json:"markdownBody"`
-		MaxViews     *int64  `json:"maxViews"`
-		MaxDownloads *int64  `json:"maxDownloads"`
-		Status       *int    `json:"status"`
-		ExpiresInSec *int64  `json:"expiresInSec"`
+		Path            *string `json:"path"`
+		AccessMode      *string `json:"accessMode"`
+		Password        *string `json:"password"`
+		CustomMarkdown  *string `json:"customMarkdown"`
+		ExpiresAt       *int64  `json:"expiresAt"`
+		ExpiresInSec    *int64  `json:"expiresInSec"`
+		MaxViews        *int64  `json:"maxViews"`
+		MaxDeliveries   *int64  `json:"maxDeliveries"`
+		Disabled        *bool   `json:"disabled"`
+		ExpectUpdatedAt int64   `json:"expectUpdatedAt"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
-	if req.AccessMode != nil {
-		sh.AccessMode = *req.AccessMode
+	in := service.UpdateShareInput{
+		RootPath:        req.Path,
+		AccessMode:      req.AccessMode,
+		Password:        req.Password,
+		MarkdownBody:    req.CustomMarkdown,
+		ExpectUpdatedAt: req.ExpectUpdatedAt,
 	}
-	if req.Password != nil && *req.Password != "" {
-		hash, err := auth.HashSharePassword(*req.Password)
-		if err != nil {
-			writeErr(w, service.ErrBadRequest)
-			return
+	if req.Disabled != nil {
+		st := 1
+		if *req.Disabled {
+			st = 0
 		}
-		sh.PasswordHash = hash
-	}
-	if req.MarkdownBody != nil {
-		sh.MarkdownBody = *req.MarkdownBody
+		in.Status = &st
 	}
 	if req.MaxViews != nil {
-		sh.MaxViews = *req.MaxViews
-	}
-	if req.MaxDownloads != nil {
-		sh.MaxDownloads = *req.MaxDownloads
-	}
-	if req.Status != nil {
-		sh.Status = *req.Status
-	}
-	if req.ExpiresInSec != nil {
-		if *req.ExpiresInSec > 0 {
-			sh.ExpiresAt = time.Now().Unix() + *req.ExpiresInSec
+		if *req.MaxViews < 0 {
+			writeErr(w, fmt.Errorf("%w: maxViews 不得为负", service.ErrBadRequest))
+			return
+		}
+		if *req.MaxViews == 0 {
+			in.ClearMaxViews = true
 		} else {
-			sh.ExpiresAt = 0
+			in.MaxViews = req.MaxViews
 		}
 	}
-	if err := s.svc.DB.UpdateShare(r.Context(), sh); err != nil {
+	if req.MaxDeliveries != nil {
+		if *req.MaxDeliveries < 0 {
+			writeErr(w, fmt.Errorf("%w: 下载次数上限不得为负", service.ErrBadRequest))
+			return
+		}
+		if *req.MaxDeliveries == 0 {
+			in.ClearMaxDown = true
+		} else {
+			in.MaxDownloads = req.MaxDeliveries
+		}
+	}
+	if req.ExpiresAt != nil {
+		if *req.ExpiresAt < 0 {
+			writeErr(w, fmt.Errorf("%w: expiresAt 不得为负", service.ErrBadRequest))
+			return
+		}
+		if *req.ExpiresAt == 0 {
+			in.ClearExpiration = true
+		} else {
+			diff := *req.ExpiresAt - time.Now().Unix()
+			if diff <= 0 {
+				writeErr(w, fmt.Errorf("%w: expiresAt 必须大于当前时间", service.ErrBadRequest))
+				return
+			}
+			in.ExpiresInSec = &diff
+		}
+	} else if req.ExpiresInSec != nil {
+		if *req.ExpiresInSec < 0 {
+			writeErr(w, fmt.Errorf("%w: expiresInSec 不得为负", service.ErrBadRequest))
+			return
+		}
+		if *req.ExpiresInSec == 0 {
+			in.ClearExpiration = true
+		} else {
+			in.ExpiresInSec = req.ExpiresInSec
+		}
+	}
+	sh, err := s.svc.UpdateShare(r.Context(), p, r.PathValue("id"), in)
+	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, sh)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"share": toShare(p, sh),
+	})
 }
 
 func (s *Server) handleDeleteShare(w http.ResponseWriter, r *http.Request) {
@@ -106,8 +279,8 @@ func (s *Server) handleDeleteShare(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.svc.DB.DeleteShare(r.Context(), p.User.ID, r.PathValue("id")); err != nil {
-		writeErr(w, service.ErrNotFound)
+	if err := s.svc.DeleteShare(r.Context(), p, r.PathValue("id")); err != nil {
+		writeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
@@ -118,17 +291,16 @@ func (s *Server) handleShareAccesses(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sh, err := s.svc.DB.GetShare(r.Context(), r.PathValue("id"))
-	if err != nil || (sh.UserID != p.User.ID && !p.HasPerm(perm.AdminFiles)) {
-		writeErr(w, service.ErrNotFound)
-		return
-	}
-	items, err := s.svc.DB.ListShareAccesses(r.Context(), sh.ID, 100)
+	limit := clampLimit(r.URL.Query().Get("limit"), 100, 500)
+	items, err := s.svc.ListShareAccesses(r.Context(), p, r.PathValue("id"), limit)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, items)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": nonNilSlice(items),
+		"total": len(items),
+	})
 }
 
 func (s *Server) handleCreatePickup(w http.ResponseWriter, r *http.Request) {
@@ -137,16 +309,37 @@ func (s *Server) handleCreatePickup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		MaxUses int64 `json:"maxUses"`
-		TTLSec  int64 `json:"ttlSec"`
+		MaxUses *int64 `json:"maxUses"`
+		TTLSec  *int64 `json:"ttlSec"`
 	}
-	_ = decodeJSON(r, &req)
-	pc, err := s.svc.CreatePickupCode(r.Context(), p, r.PathValue("id"), req.MaxUses, req.TTLSec)
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	maxUses := req.MaxUses
+	if maxUses != nil && *maxUses < 0 {
+		writeErr(w, fmt.Errorf("%w: maxUses 不能为负数（不限制请留空）", service.ErrBadRequest))
+		return
+	}
+	if maxUses != nil && *maxUses == 0 {
+		maxUses = nil
+	}
+	ttlSec := req.TTLSec
+	if ttlSec != nil && *ttlSec < 0 {
+		writeErr(w, fmt.Errorf("%w: ttlSec 不能为负数（永不过期请留空）", service.ErrBadRequest))
+		return
+	}
+	if ttlSec != nil && *ttlSec == 0 {
+		ttlSec = nil
+	}
+	pc, err := s.svc.CreatePickupCode(r.Context(), p, r.PathValue("id"), maxUses, ttlSec)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, pc)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pickup": toPickup(pc),
+	})
 }
 
 func (s *Server) handleListPickups(w http.ResponseWriter, r *http.Request) {
@@ -154,17 +347,16 @@ func (s *Server) handleListPickups(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sh, err := s.svc.DB.GetShare(r.Context(), r.PathValue("id"))
-	if err != nil || sh.UserID != p.User.ID {
-		writeErr(w, service.ErrNotFound)
-		return
-	}
-	items, err := s.svc.DB.ListPickupCodesByShare(r.Context(), sh.ID)
+	items, err := s.svc.ListPickupCodesByShare(r.Context(), p, r.PathValue("id"))
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, items)
+	out := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		out = append(out, toPickup(it))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
 }
 
 func (s *Server) handleDeletePickup(w http.ResponseWriter, r *http.Request) {
@@ -172,14 +364,14 @@ func (s *Server) handleDeletePickup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.svc.DB.DeletePickupCode(r.Context(), p.User.ID, r.PathValue("code")); err != nil {
-		writeErr(w, service.ErrNotFound)
+	if err := s.svc.DeletePickupCode(r.Context(), p, r.PathValue("code")); err != nil {
+		writeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
-func (s *Server) handleOpenShare(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleShareResolve(w http.ResponseWriter, r *http.Request) {
 	p, err := s.authn(r)
 	if err != nil {
 		writeErr(w, err)
@@ -188,45 +380,126 @@ func (s *Server) handleOpenShare(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Password string `json:"password"`
 	}
-	_ = decodeJSON(r, &req)
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
 	meta, nodes, openErr := s.svc.OpenShare(r.Context(), p, r.PathValue("id"), req.Password)
 	if openErr != nil {
+		if errors.Is(openErr, service.ErrTooManyRequests) {
+			writeErr(w, openErr)
+			return
+		}
 		if meta.RequiresAuth {
-			writeJSON(w, http.StatusOK, map[string]any{"meta": meta, "nodes": []any{}})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"meta":  meta,
+				"nodes": []any{},
+				"share": map[string]any{
+					"id":          meta.ID,
+					"kind":        meta.Kind,
+					"accessMode":  meta.AccessMode,
+					"hasPassword": meta.AccessMode == "password",
+					"rootName":    meta.Name,
+					"sharerName":  meta.SharerName,
+				},
+				"target": map[string]any{"path": meta.Name},
+			})
 			return
 		}
 		writeErr(w, openErr)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"meta": meta, "nodes": nodes})
+	var totalSize int64
+	for _, n := range nodes {
+		if n.NodeType == store.NodeFile {
+			totalSize += n.SizePlain
+		}
+	}
+	var exp, maxD int64
+	if meta.ExpiresAt != nil {
+		exp = *meta.ExpiresAt
+	}
+	if meta.MaxDownloads != nil {
+		maxD = *meta.MaxDownloads
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"meta":  meta,
+		"nodes": nonNilSlice(nodes),
+		"share": map[string]any{
+			"customMarkdown": meta.MarkdownBody,
+			"id":             meta.ID,
+			"kind":           meta.Kind,
+			"accessMode":     meta.AccessMode,
+			"hasPassword":    meta.AccessMode == "password",
+			"allowDownload":  true,
+			"allowPreview":   true,
+			"allowSubpath":   true,
+			"expiresAt":      exp,
+			"maxDeliveries":  maxD,
+			"deliveries":     meta.Downloads,
+			"maxVisits":      maxD,
+			"visits":         meta.Downloads,
+			"rootName":       meta.Name,
+			"sharerName":     meta.SharerName,
+			"size":           totalSize,
+		},
+		"target": map[string]any{"path": meta.Name},
+	})
 }
 
-func (s *Server) handleShareDelivery(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleShareList(w http.ResponseWriter, r *http.Request) {
 	p, err := s.authn(r)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	var req struct {
-		Password   string                `json:"password"`
-		TargetPath string                `json:"targetPath"`
-		Purpose    store.Purpose         `json:"purpose"`
-		PreferMode store.DeliveryMode    `json:"preferMode"`
-		ClientJWK  *service.ClientRSAJWK `json:"clientJwk"`
+		Password string `json:"password"`
+		RelPath  string `json:"relPath"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
-	if req.Purpose == "" {
-		req.Purpose = store.PurposeDownload
+	items, listErr := s.svc.ListShareNodes(r.Context(), p, r.PathValue("id"), req.RelPath, req.Password)
+	if listErr != nil {
+		writeErr(w, listErr)
+		return
 	}
-	plan, err := s.svc.PrepareShareDelivery(r.Context(), p, r.PathValue("id"), req.Password, req.TargetPath, req.Purpose, req.PreferMode, req.ClientJWK)
+	writeJSON(w, http.StatusOK, map[string]any{"items": nonNilSlice(items)})
+}
+
+func (s *Server) handleShareDownload(w http.ResponseWriter, r *http.Request) {
+	s.handleShareDelivery(w, r, store.PurposeDownload)
+}
+
+func (s *Server) handleSharePreview(w http.ResponseWriter, r *http.Request) {
+	s.handleShareDelivery(w, r, store.PurposePreview)
+}
+
+func (s *Server) handleShareDelivery(w http.ResponseWriter, r *http.Request, purpose store.Purpose) {
+	p, err := s.authn(r)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, plan)
+	var req struct {
+		Password        string             `json:"password"`
+		TargetPath      string             `json:"targetPath"`
+		RelPath         string             `json:"relPath"`
+		ClientPublicKey string             `json:"clientPublicKey"`
+		PreferMode      store.DeliveryMode `json:"preferMode"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	plan, err := s.svc.PrepareShareDelivery(r.Context(), p, r.PathValue("id"), req.Password, req.TargetPath, req.RelPath, purpose, req.PreferMode, req.ClientPublicKey)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toDeliveryPlan(plan))
 }
 
 func (s *Server) handleResolvePickup(w http.ResponseWriter, r *http.Request) {
@@ -235,84 +508,258 @@ func (s *Server) handleResolvePickup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	meta, nodes, err := s.svc.ResolvePickupCode(r.Context(), p, r.PathValue("code"))
+	meta, nodes, pc, err := s.svc.ResolvePickupCode(r.Context(), p, r.PathValue("code"))
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"meta": meta, "nodes": nodes})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"meta":   meta,
+		"nodes":  nonNilSlice(nodes),
+		"pickup": toPickup(pc),
+	})
+}
+
+func (s *Server) handlePickupDownload(w http.ResponseWriter, r *http.Request) {
+	s.handlePickupDelivery(w, r, store.PurposeDownload)
+}
+
+func (s *Server) handlePickupPreview(w http.ResponseWriter, r *http.Request) {
+	s.handlePickupDelivery(w, r, store.PurposePreview)
+}
+
+func (s *Server) handlePickupDelivery(w http.ResponseWriter, r *http.Request, purpose store.Purpose) {
+	p, err := s.authn(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var req struct {
+		TargetPath      string             `json:"targetPath"`
+		RelPath         string             `json:"relPath"`
+		ClientPublicKey string             `json:"clientPublicKey"`
+		PreferMode      store.DeliveryMode `json:"preferMode"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	plan, err := s.svc.PreparePickupDelivery(r.Context(), p, r.PathValue("code"), req.TargetPath, req.RelPath, purpose, req.PreferMode, req.ClientPublicKey)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toDeliveryPlan(plan))
 }
 
 func (s *Server) handleListDirectLinks(w http.ResponseWriter, r *http.Request) {
+	if !s.svc.Settings.Runtime(r.Context()).Site.DirectLinkEnabled {
+		writeErr(w, service.ErrNotFound)
+		return
+	}
 	p, ok := s.requireUser(w, r)
 	if !ok {
 		return
 	}
-	items, err := s.svc.DB.ListDirectLinksByUser(r.Context(), p.User.ID)
+	items, err := s.svc.ListDirectLinks(r.Context(), p)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, items)
+	limit := clampLimit(r.URL.Query().Get("limit"), 100, 500)
+	offset := clampOffset(r.URL.Query().Get("offset"))
+	page := paginateSlice(items, limit, offset)
+	out := make([]map[string]any, 0, len(page))
+	for _, it := range page {
+		out = append(out, toDirectLink(p, it))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
 }
 
 func (s *Server) handleCreateDirectLink(w http.ResponseWriter, r *http.Request) {
+	if !s.svc.Settings.Runtime(r.Context()).Site.DirectLinkEnabled {
+		writeErr(w, service.ErrNotFound)
+		return
+	}
 	p, ok := s.requireUser(w, r)
 	if !ok {
 		return
 	}
 	var req struct {
 		Path         string `json:"path"`
-		MaxDownloads int64  `json:"maxDownloads"`
-		ExpiresInSec int64  `json:"expiresInSec"`
+		ExpiresAt    int64  `json:"expiresAt"`
+		MaxHits      int64  `json:"maxHits"`
+		ExpiresInSec *int64 `json:"expiresInSec"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
-	dl, err := s.svc.CreateDirectLink(r.Context(), p, req.Path, req.MaxDownloads, req.ExpiresInSec)
+	if req.ExpiresAt < 0 || req.MaxHits < 0 {
+		writeErr(w, fmt.Errorf("%w: 有效期与次数上限不得为负", service.ErrBadRequest))
+		return
+	}
+	var maxD *int64
+	if req.MaxHits > 0 {
+		maxD = store.Int64Ptr(req.MaxHits)
+	}
+	expSec := req.ExpiresInSec
+	if expSec == nil && req.ExpiresAt > 0 {
+		diff := req.ExpiresAt - time.Now().Unix()
+		if diff <= 0 {
+			writeErr(w, fmt.Errorf("%w: expiresAt 必须大于当前时间", service.ErrBadRequest))
+			return
+		}
+		expSec = store.Int64Ptr(diff)
+	}
+	dl, err := s.svc.CreateDirectLink(r.Context(), p, req.Path, maxD, expSec)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, dl)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"link": toDirectLink(p, dl),
+	})
 }
 
 func (s *Server) handleUpdateDirectLink(w http.ResponseWriter, r *http.Request) {
+	if !s.svc.Settings.Runtime(r.Context()).Site.DirectLinkEnabled {
+		writeErr(w, service.ErrNotFound)
+		return
+	}
 	p, ok := s.requireUser(w, r)
 	if !ok {
 		return
 	}
 	var req struct {
-		Enabled      bool  `json:"enabled"`
-		MaxDownloads int64 `json:"maxDownloads"`
-		ExpiresInSec int64 `json:"expiresInSec"`
+		Path            *string `json:"path"`
+		Disabled        *bool   `json:"disabled"`
+		MaxHits         *int64  `json:"maxHits"`
+		ExpiresAt       *int64  `json:"expiresAt"`
+		ExpiresInSec    *int64  `json:"expiresInSec"`
+		ExpectUpdatedAt int64   `json:"expectUpdatedAt"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
-	exp := int64(0)
-	if req.ExpiresInSec > 0 {
-		exp = time.Now().Unix() + req.ExpiresInSec
+	in := service.UpdateDirectLinkInput{
+		Path:            req.Path,
+		ExpectUpdatedAt: req.ExpectUpdatedAt,
 	}
-	if err := s.svc.DB.UpdateDirectLink(r.Context(), p.User.ID, r.PathValue("id"), req.Enabled, req.MaxDownloads, exp); err != nil {
-		writeErr(w, service.ErrNotFound)
+	if req.Disabled != nil {
+		en := !*req.Disabled
+		in.Enabled = &en
+	}
+	if req.MaxHits != nil {
+		if *req.MaxHits < 0 {
+			writeErr(w, fmt.Errorf("%w: maxHits 不得为负", service.ErrBadRequest))
+			return
+		}
+		in.MaxDownloadsSet = true
+		if *req.MaxHits == 0 {
+			in.MaxDownloads = nil
+		} else {
+			in.MaxDownloads = req.MaxHits
+		}
+	}
+	if req.ExpiresAt != nil {
+		if *req.ExpiresAt < 0 {
+			writeErr(w, fmt.Errorf("%w: expiresAt 不得为负", service.ErrBadRequest))
+			return
+		}
+		in.ExpiresAtSet = true
+		if *req.ExpiresAt == 0 {
+			in.ExpiresAt = nil
+		} else {
+			if *req.ExpiresAt <= time.Now().Unix() {
+				writeErr(w, fmt.Errorf("%w: expiresAt 必须大于当前时间", service.ErrBadRequest))
+				return
+			}
+			in.ExpiresAt = req.ExpiresAt
+		}
+	} else if req.ExpiresInSec != nil {
+		if *req.ExpiresInSec < 0 {
+			writeErr(w, fmt.Errorf("%w: expiresInSec 不得为负", service.ErrBadRequest))
+			return
+		}
+		in.ExpiresAtSet = true
+		if *req.ExpiresInSec == 0 {
+			in.ExpiresAt = nil
+		} else {
+			in.ExpiresAt = store.Int64Ptr(time.Now().Unix() + *req.ExpiresInSec)
+		}
+	}
+	dl, err := s.svc.UpdateDirectLink(r.Context(), p, r.PathValue("id"), in)
+	if err != nil {
+		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"updated": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"link": toDirectLink(p, dl),
+	})
 }
 
 func (s *Server) handleDeleteDirectLink(w http.ResponseWriter, r *http.Request) {
+	if !s.svc.Settings.Runtime(r.Context()).Site.DirectLinkEnabled {
+		writeErr(w, service.ErrNotFound)
+		return
+	}
 	p, ok := s.requireUser(w, r)
 	if !ok {
 		return
 	}
-	if err := s.svc.DB.DeleteDirectLink(r.Context(), p.User.ID, r.PathValue("id")); err != nil {
-		writeErr(w, service.ErrNotFound)
+	if err := s.svc.DeleteDirectLink(r.Context(), p, r.PathValue("id")); err != nil {
+		writeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleDirectLinkTarget(w http.ResponseWriter, r *http.Request) {
+	if !s.svc.Settings.Runtime(r.Context()).Site.DirectLinkEnabled {
+		writeErr(w, service.ErrNotFound)
+		return
+	}
+	p, ok := s.requireUser(w, r)
+	if !ok {
+		return
+	}
+	dl, err := s.svc.GetDirectLinkForCaller(r.Context(), p, r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path": p.RelativeWorkspacePath(dl.LogicalPath),
+	})
+}
+
+func (s *Server) handleNodeDirectLinks(w http.ResponseWriter, r *http.Request) {
+	if !s.svc.Settings.Runtime(r.Context()).Site.DirectLinkEnabled {
+		writeErr(w, service.ErrNotFound)
+		return
+	}
+	p, ok := s.requireUser(w, r)
+	if !ok {
+		return
+	}
+	var checksums []string
+	for _, raw := range strings.Split(r.URL.Query().Get("checksums"), ",") {
+		if t := strings.TrimSpace(raw); t != "" {
+			checksums = append(checksums, t)
+		}
+	}
+	items, err := s.svc.ListDirectLinksByChecksums(r.Context(), p, checksums)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		out = append(out, toDirectLink(p, it))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
 }
 
 func (s *Server) handleDirectLinkServe(w http.ResponseWriter, r *http.Request) {

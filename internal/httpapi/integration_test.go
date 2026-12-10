@@ -7,24 +7,28 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
-	"math/big"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/httpapi"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/mailin"
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/perm"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/secretbox"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/service"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/settings"
@@ -258,8 +262,28 @@ func TestV2EndToEndFlow(t *testing.T) {
 		t.Fatalf("unexpected initial setup status: %+v", stStatus)
 	}
 
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/setup/validate", "", map[string]any{
+		"step": "token", "token": "wrong-token",
+	})
+	if code != 403 {
+		t.Fatalf("expected invalid setup token 403, got %d", code)
+	}
+	setupTok := svc.SetupToken(ctx)
+	code, res = doReq(t, "POST", appSrv.URL+"/api/setup/validate", "", map[string]any{
+		"step": "token", "token": setupTok,
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("expected valid setup token 200, got %d %+v", code, res)
+	}
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/setup", "", map[string]any{
+		"token": "wrong-token", "account": "admin", "password": "Password123!",
+	})
+	if code != 403 {
+		t.Fatalf("expected setup with wrong token 403, got %d", code)
+	}
+
 	code, res = doReq(t, "POST", appSrv.URL+"/api/setup", "", map[string]any{
-		"account": "admin", "password": "Password123!", "displayName": "Root", "siteName": "XPH-V2-Test", "systemMode": "both",
+		"token": setupTok, "account": "admin", "password": "Password123!", "displayName": "Root", "siteName": "XPH-V2-Test", "systemMode": "both",
 	})
 	if code != 200 || !res.OK {
 		t.Fatalf("setup admin failed: %d %+v", code, res)
@@ -269,15 +293,15 @@ func TestV2EndToEndFlow(t *testing.T) {
 	adminTok := authRes.Token
 
 	code, _ = doReq(t, "POST", appSrv.URL+"/api/setup", "", map[string]any{
-		"account": "admin2", "password": "Password123!",
+		"token": setupTok, "account": "admin2", "password": "Password123!",
 	})
 	if code != 409 {
 		t.Fatalf("expected duplicate setup 409, got %d", code)
 	}
 
 	// 2. Upload blocked when 0 storage pools configured
-	code, _ = doReq(t, "POST", appSrv.URL+"/api/fs/upload/init", adminTok, map[string]any{
-		"parentPath": "/docs", "fileName": "empty.txt", "size": 10,
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/upload/init", adminTok, map[string]any{
+		"parentPath": "/docs", "name": "empty.txt", "sizePlain": 10,
 	})
 	if code != 503 {
 		t.Fatalf("expected 503 when 0 storage configured, got %d", code)
@@ -298,41 +322,45 @@ func TestV2EndToEndFlow(t *testing.T) {
 	_ = json.Unmarshal(res.Data, &localView)
 
 	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/storages", adminTok, map[string]any{
-		"name": "cos-main", "driver": "cos", "status": "active", "isDefault": false, "priority": 20,
+		"name": "obj-main", "driver": "object", "status": "active", "isDefault": false, "priority": 20,
 		"quotaBytes": 100 << 20, "uploadChunkBytes": 8 << 20, "uploadConcurrency": 4, "downloadConcurrency": 8,
 		"deliveryPolicy": "direct_preferred", "verify": true,
-		"cos": map[string]any{
-			"secretId": "AKIDTEST", "secretKey": "SECRETKEYTEST", "bucket": "test-125000", "region": "ap-shanghai",
+		"object": map[string]any{
+			"provider": "cos", "accessKeyId": "AKIDTEST", "accessKeySecret": "SECRETKEYTEST",
+			"bucket": "test-125000", "region": "ap-shanghai",
 			"endpointInternal": cosInternalSrv.URL, "endpointPublic": cosPublicSrv.URL,
 			"serverFetchMode": "internal", "directDownloadEnabled": true, "presignTtlSeconds": 300,
 		},
 	})
 	if code != 200 || !res.OK {
-		t.Fatalf("create cos storage failed: %d %+v", code, res.Error)
+		t.Fatalf("create object storage failed: %d %+v", code, res.Error)
 	}
 	var cosView service.StoragePoolView
 	_ = json.Unmarshal(res.Data, &cosView)
-	if cosView.COS.SecretKey != "***" {
-		t.Fatalf("expected COS secret masked, got %q", cosView.COS.SecretKey)
+	if cosView.Object.AccessKeySecret != "***" {
+		t.Fatalf("expected Object secret masked, got %q", cosView.Object.AccessKeySecret)
 	}
 
 	// 4. Upload #1 (fits Local 300B quota: 120B plain => 200B wire) via chunked Init->Chunk->Complete
 	plain1 := bytes.Repeat([]byte("A123456789"), 12) // 120 bytes
 	sum1 := sha256.Sum256(plain1)
 	sum1Hex := hex.EncodeToString(sum1[:])
-	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/upload/init", adminTok, map[string]any{
-		"parentPath": "/docs", "fileName": "file1.txt", "size": len(plain1), "checksum": sum1Hex,
+	code, res = doReq(t, "POST", appSrv.URL+"/api/upload/init", adminTok, map[string]any{
+		"parentPath": "/docs", "name": "file1.txt", "sizePlain": len(plain1), "checksum": sum1Hex,
 	})
 	if code != 200 || !res.OK {
 		t.Fatalf("init upload #1 failed: %d %+v", code, res.Error)
 	}
-	var init1 service.InitUploadResponse
+	var init1 struct {
+		Dedup     bool   `json:"dedup"`
+		SessionID string `json:"sessionId"`
+	}
 	_ = json.Unmarshal(res.Data, &init1)
-	if init1.StorageID != localView.ID || init1.Deduplicated {
-		t.Fatalf("expected upload #1 routed to local pool, got %+v", init1)
+	if init1.Dedup || init1.SessionID == "" {
+		t.Fatalf("expected upload session #1, got %+v", init1)
 	}
 
-	reqPut, _ := http.NewRequest("PUT", fmt.Sprintf("%s/api/fs/upload/%s/chunk/0", appSrv.URL, init1.Task.ID), bytes.NewReader(plain1))
+	reqPut, _ := http.NewRequest("PUT", fmt.Sprintf("%s/api/upload/%s/chunk/0", appSrv.URL, init1.SessionID), bytes.NewReader(plain1))
 	reqPut.Header.Set("Authorization", "Bearer "+adminTok)
 	putResp, err := http.DefaultClient.Do(reqPut)
 	if err != nil || putResp.StatusCode != 200 {
@@ -340,21 +368,34 @@ func TestV2EndToEndFlow(t *testing.T) {
 	}
 	_ = putResp.Body.Close()
 
-	code, res = doReq(t, "POST", fmt.Sprintf("%s/api/fs/upload/%s/complete", appSrv.URL, init1.Task.ID), adminTok, nil)
+	code, res = doReq(t, "POST", fmt.Sprintf("%s/api/upload/%s/complete", appSrv.URL, init1.SessionID), adminTok, nil)
 	if code != 200 || !res.OK {
 		t.Fatalf("complete upload #1 failed: %d %+v", code, res.Error)
 	}
+	code, res = doReq(t, "GET", appSrv.URL+"/api/fs/stat?path=/docs/file1.txt", adminTok, nil)
+	var stat1 struct {
+		File struct {
+			StorageID string `json:"storageId"`
+		} `json:"file"`
+	}
+	_ = json.Unmarshal(res.Data, &stat1)
+	if stat1.File.StorageID != localView.ID {
+		t.Fatalf("expected upload #1 routed to local pool (%s), got %s", localView.ID, stat1.File.StorageID)
+	}
 
 	// Global dedup instant hit
-	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/upload/init", adminTok, map[string]any{
-		"parentPath": "/docs", "fileName": "file1-copy.txt", "size": len(plain1), "checksum": sum1Hex,
+	code, res = doReq(t, "POST", appSrv.URL+"/api/upload/init", adminTok, map[string]any{
+		"parentPath": "/docs", "name": "file1-copy.txt", "sizePlain": len(plain1), "checksum": sum1Hex,
 	})
 	if code != 200 {
 		t.Fatalf("dedup upload failed: %d", code)
 	}
-	var dedupRes service.InitUploadResponse
+	var dedupRes struct {
+		Dedup bool            `json:"dedup"`
+		Node  *store.UserNode `json:"node"`
+	}
 	_ = json.Unmarshal(res.Data, &dedupRes)
-	if !dedupRes.Deduplicated || dedupRes.Node == nil {
+	if !dedupRes.Dedup || dedupRes.Node == nil {
 		t.Fatalf("expected dedup=true, got %+v", dedupRes)
 	}
 
@@ -403,20 +444,27 @@ func TestV2EndToEndFlow(t *testing.T) {
 
 	// 6. 3-Mode Delivery verification: proxy_decrypt (Range 206), proxy (RSA-OAEP), direct (COS public presign + RSA-OAEP)
 	rsaPriv, _ := rsa.GenerateKey(rand.Reader, 2048)
-	jwk := map[string]any{
-		"kty": "RSA",
-		"n":   base64.RawURLEncoding.EncodeToString(rsaPriv.N.Bytes()),
-		"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaPriv.E)).Bytes()),
+	spkiDER, _ := x509.MarshalPKIXPublicKey(&rsaPriv.PublicKey)
+	clientPubB64 := base64.StdEncoding.EncodeToString(spkiDER)
+
+	type apiDeliveryPlan struct {
+		Mode       store.DeliveryMode `json:"mode"`
+		TicketID   string             `json:"ticketId"`
+		URL        string             `json:"url"`
+		StreamURL  string             `json:"streamUrl"`
+		Encryption *struct {
+			KeyEnvelope string `json:"keyEnvelope"`
+		} `json:"encryption"`
 	}
 
 	// 6a. proxy_decrypt + Range 206
-	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/download-plan", adminTok, map[string]any{
+	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/download", adminTok, map[string]any{
 		"path": "/media/big.bin", "preferMode": "proxy_decrypt",
 	})
 	if code != 200 || !res.OK {
 		t.Fatalf("proxy_decrypt plan failed: %d %+v", code, res.Error)
 	}
-	var planDec service.DeliveryPlan
+	var planDec apiDeliveryPlan
 	_ = json.Unmarshal(res.Data, &planDec)
 	rangeReq, _ := http.NewRequest("GET", appSrv.URL+planDec.StreamURL, nil)
 	rangeReq.Header.Set("Range", "bytes=10-59")
@@ -431,18 +479,18 @@ func TestV2EndToEndFlow(t *testing.T) {
 	}
 
 	// 6b. proxy + RSA-OAEP unwrap + xph.DecryptAll
-	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/download-plan", adminTok, map[string]any{
-		"path": "/docs/file1.txt", "preferMode": "proxy", "clientJwk": jwk,
+	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/download", adminTok, map[string]any{
+		"path": "/docs/file1.txt", "preferMode": "proxy", "clientPublicKey": clientPubB64,
 	})
-	var planProxy service.DeliveryPlan
+	var planProxy apiDeliveryPlan
 	_ = json.Unmarshal(res.Data, &planProxy)
-	if planProxy.Mode != "proxy" || planProxy.KeyEnvelope == "" {
+	if planProxy.Mode != "proxy" || planProxy.Encryption == nil || planProxy.Encryption.KeyEnvelope == "" {
 		t.Fatalf("expected proxy mode with keyEnvelope, got %+v", planProxy)
 	}
 	cipherResp, _ := http.Get(appSrv.URL + planProxy.StreamURL)
 	cipher1, _ := io.ReadAll(cipherResp.Body)
 	_ = cipherResp.Body.Close()
-	envBytes, _ := base64.StdEncoding.DecodeString(planProxy.KeyEnvelope)
+	envBytes, _ := base64.StdEncoding.DecodeString(planProxy.Encryption.KeyEnvelope)
 	dek1, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, rsaPriv, envBytes, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -453,21 +501,21 @@ func TestV2EndToEndFlow(t *testing.T) {
 	}
 
 	// 6c. direct on COS pool -> presigned public URL -> decrypt
-	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/download-plan", adminTok, map[string]any{
-		"path": "/media/big.bin", "preferMode": "direct", "clientJwk": jwk,
+	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/download", adminTok, map[string]any{
+		"path": "/media/big.bin", "preferMode": "direct", "clientPublicKey": clientPubB64,
 	})
-	var planDirect service.DeliveryPlan
+	var planDirect apiDeliveryPlan
 	_ = json.Unmarshal(res.Data, &planDirect)
-	if planDirect.Mode != "direct" || !strings.HasPrefix(planDirect.DirectURL, cosPublicSrv.URL) {
+	if planDirect.Mode != "direct" || !strings.HasPrefix(planDirect.URL, cosPublicSrv.URL) || planDirect.Encryption == nil {
 		t.Fatalf("expected direct URL hitting public COS (%s), got %+v", cosPublicSrv.URL, planDirect)
 	}
-	cosResp, err := http.Get(planDirect.DirectURL)
+	cosResp, err := http.Get(planDirect.URL)
 	if err != nil || cosResp.StatusCode != 200 {
 		t.Fatalf("fetch presigned COS URL failed: %v %v", err, cosResp)
 	}
 	cipher2, _ := io.ReadAll(cosResp.Body)
 	_ = cosResp.Body.Close()
-	env2Bytes, _ := base64.StdEncoding.DecodeString(planDirect.KeyEnvelope)
+	env2Bytes, _ := base64.StdEncoding.DecodeString(planDirect.Encryption.KeyEnvelope)
 	dek2, _ := rsa.DecryptOAEP(sha256.New(), rand.Reader, rsaPriv, env2Bytes, nil)
 	dec2, err := xph.DecryptAll(cipher2, dek2)
 	if err != nil || !bytes.Equal(dec2, plain2) {
@@ -475,29 +523,161 @@ func TestV2EndToEndFlow(t *testing.T) {
 	}
 
 	// 7. Share + Pickup code + DirectLink /d/{token} + Archive & Restore
-	code, res = doReq(t, "POST", appSrv.URL+"/api/shares", adminTok, map[string]any{
-		"rootPath": "/docs/file1.txt", "accessMode": "password", "password": "s3cr3t", "markdownBody": "# Hello",
+	type apiShare struct {
+		ID       string `json:"id"`
+		Kind     string `json:"kind"`
+		RootPath string `json:"rootPath"`
+		Name     string `json:"name"`
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/share", adminTok, map[string]any{
+		"path": "/docs/file1.txt", "accessMode": "password", "password": "s3cr3t", "customMarkdown": "# Hello",
 	})
 	if code != 200 || !res.OK {
 		t.Fatalf("create share failed: %d %+v", code, res.Error)
 	}
-	var sh store.Share
-	_ = json.Unmarshal(res.Data, &sh)
-	code, res = doReq(t, "POST", fmt.Sprintf("%s/api/shares/%s/pickup", appSrv.URL, sh.ID), adminTok, map[string]any{"maxUses": 2})
+	var shWrap struct {
+		Share apiShare `json:"share"`
+	}
+	_ = json.Unmarshal(res.Data, &shWrap)
+	sh := shWrap.Share
+	code, res = doReq(t, "POST", fmt.Sprintf("%s/api/share/%s/pickup", appSrv.URL, sh.ID), adminTok, map[string]any{"maxUses": 2})
 	if code != 200 || !res.OK {
 		t.Fatalf("create pickup failed: %d %+v", code, res.Error)
 	}
-	var pickup store.PickupCode
-	_ = json.Unmarshal(res.Data, &pickup)
+	var pkWrap struct {
+		Pickup struct {
+			Code string `json:"code"`
+		} `json:"pickup"`
+	}
+	_ = json.Unmarshal(res.Data, &pkWrap)
+	pickup := pkWrap.Pickup
 	code, res = doReq(t, "POST", fmt.Sprintf("%s/api/p/%s/resolve", appSrv.URL, pickup.Code), "", nil)
 	if code != 200 || !res.OK {
 		t.Fatalf("resolve pickup failed: %d", code)
 	}
+	code, res = doReq(t, "POST", fmt.Sprintf("%s/api/p/%s/download", appSrv.URL, pickup.Code), "", map[string]any{
+		"preferMode": "proxy_decrypt",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("pickup delivery failed: %d %+v", code, res.Error)
+	}
+	var pickupPlan apiDeliveryPlan
+	_ = json.Unmarshal(res.Data, &pickupPlan)
+	pkResp, err := http.Get(appSrv.URL + pickupPlan.StreamURL)
+	if err != nil || pkResp.StatusCode != 200 {
+		t.Fatalf("pickup stream failed: %v %v", err, pkResp)
+	}
+	pkGot, _ := io.ReadAll(pkResp.Body)
+	_ = pkResp.Body.Close()
+	if !bytes.Equal(pkGot, plain1) {
+		t.Fatalf("pickup plaintext mismatch")
+	}
 
-	code, res = doReq(t, "POST", appSrv.URL+"/api/direct-links", adminTok, map[string]any{"path": "/media/big.bin"})
-	var dl store.DirectLink
-	_ = json.Unmarshal(res.Data, &dl)
-	dlReq, _ := http.NewRequest("GET", appSrv.URL+"/d/"+dl.Token, nil)
+	// 7b. Ticket Range reuse on MaxUses=1 + settle idempotency + preview vs download share counters
+	code, _ = doReq(t, "PUT", appSrv.URL+"/api/admin/settings", adminTok, map[string]any{
+		"delivery.ticket_max_uses": "1",
+	})
+	if code != 200 {
+		t.Fatalf("set delivery.ticket_max_uses=1 failed: %d", code)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/download", adminTok, map[string]any{
+		"path": "/media/big.bin", "preferMode": "proxy_decrypt",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("single-use plan failed: %d %+v", code, res.Error)
+	}
+	var singlePlan apiDeliveryPlan
+	_ = json.Unmarshal(res.Data, &singlePlan)
+	for _, rSpec := range []string{"bytes=0-9", "bytes=10-19"} {
+		rReq, _ := http.NewRequest("GET", appSrv.URL+singlePlan.StreamURL, nil)
+		rReq.Header.Set("Range", rSpec)
+		rResp, err := http.DefaultClient.Do(rReq)
+		if err != nil || rResp.StatusCode != 206 {
+			t.Fatalf("expected 206 for Range %s on MaxUses=1 ticket, got err=%v resp=%v", rSpec, err, rResp)
+		}
+		_ = rResp.Body.Close()
+	}
+	fullReq, _ := http.NewRequest("GET", appSrv.URL+singlePlan.StreamURL, nil)
+	fullResp, err := http.DefaultClient.Do(fullReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = fullResp.Body.Close()
+	if fullResp.StatusCode == 200 {
+		t.Fatalf("expected second full GET on exhausted MaxUses=1 ticket to fail, got 200")
+	}
+	code, _ = doReq(t, "PUT", appSrv.URL+"/api/admin/settings", adminTok, map[string]any{
+		"delivery.ticket_max_uses": "4096",
+	})
+	if code != 200 {
+		t.Fatalf("restore delivery.ticket_max_uses failed: %d", code)
+	}
+
+	readShareDownloads := func() int64 {
+		t.Helper()
+		c, r := doReq(t, "POST", fmt.Sprintf("%s/api/s/%s/resolve", appSrv.URL, sh.ID), "", map[string]any{"password": "s3cr3t"})
+		if c != 200 || !r.OK {
+			t.Fatalf("resolve share failed: %d %+v", c, r.Error)
+		}
+		var out struct {
+			Meta service.SharePublicMeta `json:"meta"`
+		}
+		_ = json.Unmarshal(r.Data, &out)
+		return out.Meta.Downloads
+	}
+	dlBefore := readShareDownloads()
+	code, res = doReq(t, "POST", fmt.Sprintf("%s/api/s/%s/preview", appSrv.URL, sh.ID), "", map[string]any{
+		"password": "s3cr3t", "preferMode": "proxy", "clientPublicKey": clientPubB64,
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("share preview delivery failed: %d %+v", code, res.Error)
+	}
+	var shPreviewPlan apiDeliveryPlan
+	_ = json.Unmarshal(res.Data, &shPreviewPlan)
+	for i := 0; i < 2; i++ {
+		code, _ = doReq(t, "POST", appSrv.URL+"/api/fs/settle", "", map[string]any{
+			"ticketId": shPreviewPlan.TicketID, "bytes": len(plain1),
+		})
+		if code != 200 {
+			t.Fatalf("settle preview #%d failed: %d", i+1, code)
+		}
+	}
+	if dlAfterPreview := readShareDownloads(); dlAfterPreview != dlBefore {
+		t.Fatalf("expected preview settle not to increment share downloads (%d -> %d)", dlBefore, dlAfterPreview)
+	}
+	code, res = doReq(t, "POST", fmt.Sprintf("%s/api/s/%s/download", appSrv.URL, sh.ID), "", map[string]any{
+		"password": "s3cr3t", "preferMode": "proxy", "clientPublicKey": clientPubB64,
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("share download delivery failed: %d %+v", code, res.Error)
+	}
+	var shDownloadPlan apiDeliveryPlan
+	_ = json.Unmarshal(res.Data, &shDownloadPlan)
+	for i := 0; i < 2; i++ {
+		code, _ = doReq(t, "POST", appSrv.URL+"/api/fs/settle", "", map[string]any{
+			"ticketId": shDownloadPlan.TicketID, "bytes": len(plain1),
+		})
+		if code != 200 {
+			t.Fatalf("settle download #%d failed: %d", i+1, code)
+		}
+	}
+	if dlAfterDownload := readShareDownloads(); dlAfterDownload != dlBefore+1 {
+		t.Fatalf("expected idempotent download settle to increment downloads once (%d -> %d)", dlBefore, dlAfterDownload)
+	}
+
+	type apiDirectLink struct {
+		ID         string `json:"id"`
+		SourcePath string `json:"sourcePath"`
+		SourceName string `json:"sourceName"`
+		Disabled   bool   `json:"disabled"`
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/direct-link", adminTok, map[string]any{"path": "/media/big.bin"})
+	var dlWrap struct {
+		Link apiDirectLink `json:"link"`
+	}
+	_ = json.Unmarshal(res.Data, &dlWrap)
+	dl := dlWrap.Link
+	dlReq, _ := http.NewRequest("GET", appSrv.URL+"/d/"+dl.ID, nil)
 	dlReq.Header.Set("Range", "bytes=0-19")
 	dlResp, _ := http.DefaultClient.Do(dlReq)
 	dlSlice, _ := io.ReadAll(dlResp.Body)
@@ -506,10 +686,81 @@ func TestV2EndToEndFlow(t *testing.T) {
 		t.Fatalf("direct link range failed: status=%d", dlResp.StatusCode)
 	}
 
-	code, res = doReq(t, "DELETE", appSrv.URL+"/api/fs/node?path=/docs/file1.txt", adminTok, nil)
-	var batch store.ArchiveBatch
-	_ = json.Unmarshal(res.Data, &batch)
-	code, _ = doReq(t, "POST", fmt.Sprintf("%s/api/archive/%s/restore", appSrv.URL, batch.ID), adminTok, nil)
+	// 7b. Re-target share & direct link without changing ID/token
+	code, res = doReq(t, "PATCH", fmt.Sprintf("%s/api/share/%s", appSrv.URL, sh.ID), adminTok, map[string]any{
+		"path": "/media/big.bin",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("retarget share to file failed: %d %+v", code, res.Error)
+	}
+	var retargetShWrap struct {
+		Share apiShare `json:"share"`
+	}
+	_ = json.Unmarshal(res.Data, &retargetShWrap)
+	retargetSh := retargetShWrap.Share
+	if retargetSh.ID != sh.ID || retargetSh.Kind != "file" || retargetSh.RootPath != "/media/big.bin" || retargetSh.Name != "big.bin" {
+		t.Fatalf("unexpected retargeted share: %+v", retargetSh)
+	}
+	code, res = doReq(t, "POST", fmt.Sprintf("%s/api/s/%s/resolve", appSrv.URL, sh.ID), adminTok, map[string]any{"password": ""})
+	if code != 200 || !res.OK {
+		t.Fatalf("open retargeted share failed: %d %+v", code, res.Error)
+	}
+	var openRetarget struct {
+		Meta service.SharePublicMeta `json:"meta"`
+	}
+	_ = json.Unmarshal(res.Data, &openRetarget)
+	if openRetarget.Meta.Kind != "file" || openRetarget.Meta.Name != "big.bin" {
+		t.Fatalf("unexpected public share meta after retarget: %+v", openRetarget.Meta)
+	}
+	code, res = doReq(t, "PATCH", fmt.Sprintf("%s/api/share/%s", appSrv.URL, sh.ID), adminTok, map[string]any{
+		"path": "/docs",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("retarget share to folder failed: %d %+v", code, res.Error)
+	}
+	_ = json.Unmarshal(res.Data, &retargetShWrap)
+	retargetSh = retargetShWrap.Share
+	if retargetSh.Kind != "folder" || retargetSh.RootPath != "/docs" || retargetSh.Name != "docs" {
+		t.Fatalf("unexpected folder retargeted share: %+v", retargetSh)
+	}
+
+	code, _ = doReq(t, "PATCH", fmt.Sprintf("%s/api/direct-link/%s", appSrv.URL, dl.ID), adminTok, map[string]any{
+		"path": "/docs",
+	})
+	if code != 400 {
+		t.Fatalf("expected 400 retargeting direct link to folder, got %d", code)
+	}
+	code, res = doReq(t, "PATCH", fmt.Sprintf("%s/api/direct-link/%s", appSrv.URL, dl.ID), adminTok, map[string]any{
+		"path": "/docs/file1.txt",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("retarget direct link failed: %d %+v", code, res.Error)
+	}
+	var retargetDLWrap struct {
+		Link apiDirectLink `json:"link"`
+	}
+	_ = json.Unmarshal(res.Data, &retargetDLWrap)
+	retargetDL := retargetDLWrap.Link
+	if retargetDL.ID != dl.ID || retargetDL.SourcePath != "/docs/file1.txt" || retargetDL.SourceName != "file1.txt" || retargetDL.Disabled {
+		t.Fatalf("unexpected retargeted direct link: %+v", retargetDL)
+	}
+	dlResp2, err := http.Get(appSrv.URL + "/d/" + dl.ID)
+	if err != nil || dlResp2.StatusCode != 200 {
+		t.Fatalf("GET retargeted direct link failed: %v %v", err, dlResp2)
+	}
+	dlBody2, _ := io.ReadAll(dlResp2.Body)
+	_ = dlResp2.Body.Close()
+	if !bytes.Equal(dlBody2, plain1) {
+		t.Fatalf("retargeted direct link content mismatch: got %q", string(dlBody2))
+	}
+
+	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/delete", adminTok, map[string]any{"path": "/docs/file1.txt"})
+	var delWrap struct {
+		OK    bool               `json:"ok"`
+		Batch store.ArchiveBatch `json:"batch"`
+	}
+	_ = json.Unmarshal(res.Data, &delWrap)
+	code, _ = doReq(t, "POST", fmt.Sprintf("%s/api/archive/%s/restore", appSrv.URL, delWrap.Batch.ID), adminTok, nil)
 	if code != 200 {
 		t.Fatalf("restore archive failed: %d", code)
 	}
@@ -564,29 +815,1127 @@ func TestV2EndToEndFlow(t *testing.T) {
 		t.Fatalf("save mail attachment failed: %d", code)
 	}
 
-	// 9. API Key workspace + scope isolation + DB integrity
-	code, res = doReq(t, "POST", appSrv.URL+"/api/apikeys", adminTok, map[string]any{
+	// 9. API Key workspace + scope isolation + rename/scope update + DB integrity
+	code, res = doReq(t, "POST", appSrv.URL+"/api/api-keys", adminTok, map[string]any{
 		"name": "docs-reader", "scopes": []string{"fs:read"}, "workspace": "/docs",
 	})
 	var akResp struct {
-		Key string `json:"key"`
+		Key    string `json:"key"`
+		Record struct {
+			ID     string `json:"id"`
+			Name   string `json:"name"`
+			Scopes string `json:"scopes"`
+		} `json:"record"`
 	}
 	_ = json.Unmarshal(res.Data, &akResp)
-	code, _ = doReq(t, "GET", appSrv.URL+"/api/fs/list?path=/docs", akResp.Key, nil)
+	code, _ = doReq(t, "GET", appSrv.URL+"/api/fs/list?path=/", akResp.Key, nil)
 	if code != 200 {
-		t.Fatalf("API key reading /docs failed: %d", code)
+		t.Fatalf("API key reading workspace root / failed: %d", code)
 	}
-	code, _ = doReq(t, "GET", appSrv.URL+"/api/fs/list?path=/media", akResp.Key, nil)
-	if code != 403 {
-		t.Fatalf("expected 403 reading outside workspace, got %d", code)
+	code, _ = doReq(t, "GET", appSrv.URL+"/api/fs/stat?path=/missing-outside", akResp.Key, nil)
+	if code != 404 {
+		t.Fatalf("expected 404 for nonexistent path inside scoped workspace, got %d", code)
 	}
-	code, _ = doReq(t, "POST", appSrv.URL+"/api/fs/mkdir", akResp.Key, map[string]any{"path": "/docs/sub"})
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/fs/mkdir", akResp.Key, map[string]any{"path": "/sub"})
 	if code != 403 {
 		t.Fatalf("expected 403 writing with read-only API key, got %d", code)
+	}
+
+	// API Key cannot modify itself (403); invalid scopes / blank name rejected (400)
+	code, _ = doReq(t, "PATCH", appSrv.URL+"/api/api-keys/"+akResp.Record.ID, akResp.Key, map[string]any{
+		"name": "self-edit",
+	})
+	if code != 403 {
+		t.Fatalf("expected 403 updating API key with API key auth, got %d", code)
+	}
+	code, _ = doReq(t, "PATCH", appSrv.URL+"/api/api-keys/"+akResp.Record.ID, adminTok, map[string]any{
+		"scopes": []string{"bad:scope"},
+	})
+	if code != 400 {
+		t.Fatalf("expected 400 for invalid scope on PATCH, got %d", code)
+	}
+	code, _ = doReq(t, "PATCH", appSrv.URL+"/api/api-keys/"+akResp.Record.ID, adminTok, map[string]any{
+		"name": "   ",
+	})
+	if code != 400 {
+		t.Fatalf("expected 400 for blank name on PATCH, got %d", code)
+	}
+
+	// Session user can rename API key & expand scopes, taking effect immediately
+	code, res = doReq(t, "PATCH", appSrv.URL+"/api/api-keys/"+akResp.Record.ID, adminTok, map[string]any{
+		"name":   "docs-editor",
+		"scopes": []string{"fs:read", "fs:write"},
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("expected 200 updating API key, got %d %+v", code, res.Error)
+	}
+	var updatedAK struct {
+		ID     string `json:"id"`
+		Name   string `json:"name"`
+		Scopes string `json:"scopes"`
+	}
+	_ = json.Unmarshal(res.Data, &updatedAK)
+	if updatedAK.Name != "docs-editor" || updatedAK.Scopes != "fs:read,fs:write" {
+		t.Fatalf("unexpected updated API key record: %+v", updatedAK)
+	}
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/fs/mkdir", akResp.Key, map[string]any{"path": "/sub"})
+	if code != 200 {
+		t.Fatalf("expected 200 writing after scope update, got %d", code)
 	}
 
 	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/database/integrity", adminTok, nil)
 	if code != 200 || !res.OK {
 		t.Fatalf("DB integrity check failed: %d", code)
+	}
+
+	// 10. Verify explicit unlimited semantic (never accept 0 as unlimited)
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/admin/storages", adminTok, map[string]any{
+		"name": "bad-zero-quota", "driver": "local", "status": "active",
+		"quotaBytes": 0,
+		"local":      map[string]any{"rootDir": filepath.Join(tmp, "bad-zero")},
+	})
+	if code != 400 {
+		t.Fatalf("expected 400 when quotaBytes=0, got %d", code)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/storages", adminTok, map[string]any{
+		"name": "unlimited-pool", "driver": "local", "status": "active",
+		"quotaBytes": nil, "maxFileBytes": nil,
+		"local":      map[string]any{"rootDir": filepath.Join(tmp, "unlim-pool")},
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("expected 200 creating unlimited pool, got %d %+v", code, res.Error)
+	}
+	code, _ = doReq(t, "PUT", appSrv.URL+"/api/admin/settings", adminTok, map[string]any{
+		"upload.max_file_bytes": "0",
+	})
+	if code != 400 {
+		t.Fatalf("expected 400 setting upload.max_file_bytes=0, got %d", code)
+	}
+	code, _ = doReq(t, "PUT", appSrv.URL+"/api/admin/settings", adminTok, map[string]any{
+		"upload.max_file_bytes": "unlimited",
+		"share.pickup_ttl":      "unlimited",
+	})
+	if code != 200 {
+		t.Fatalf("expected 200 setting explicit unlimited values, got %d", code)
+	}
+	// On unified v1 share/direct-link routes, 0 means unlimited; negative limits are rejected with 400.
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/share", adminTok, map[string]any{
+		"path": "/docs/file1.txt", "accessMode": "public", "maxViews": -1,
+	})
+	if code != 400 {
+		t.Fatalf("expected 400 creating share with maxViews=-1, got %d", code)
+	}
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/direct-link", adminTok, map[string]any{
+		"path": "/media/big.bin", "maxHits": -1,
+	})
+	if code != 400 {
+		t.Fatalf("expected 400 creating direct link with maxHits=-1, got %d", code)
+	}
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/admin/invites", adminTok, map[string]any{
+		"groupName": "normal", "maxUses": 0,
+	})
+	if code != 400 {
+		t.Fatalf("expected 400 creating invite with maxUses=0, got %d", code)
+	}
+
+	// Verify removed duplicate v2 routes return 404
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{"GET", "/api/auth/me"},
+		{"GET", "/api/apikeys"},
+		{"GET", "/api/shares"},
+		{"GET", "/api/direct-links"},
+		{"POST", "/api/fs/download-plan"},
+		{"POST", "/api/fs/preview-plan"},
+		{"POST", "/api/fs/upload/init"},
+		{"DELETE", "/api/fs/node"},
+		{"POST", "/api/s/any/open"},
+		{"POST", "/api/s/any/delivery"},
+		{"POST", "/api/p/123456/delivery"},
+	} {
+		code, _ = doReq(t, tc.method, appSrv.URL+tc.path, adminTok, nil)
+		if code != 404 {
+			t.Fatalf("expected removed duplicate route %s %s to return 404, got %d", tc.method, tc.path, code)
+		}
+	}
+}
+
+func TestHardeningRegressions(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	box, err := secretbox.New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(tmp, "xph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st := settings.NewStore(db, box)
+	svc, err := service.NewService(ctx, db, st, box, service.Options{TempDir: filepath.Join(tmp, "tmp")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appSrv := httptest.NewServer(httpapi.New(svc, nil))
+	defer appSrv.Close()
+
+	setupTok := svc.SetupToken(ctx)
+	code, res := doReq(t, "POST", appSrv.URL+"/api/setup", "", map[string]any{
+		"token": setupTok, "account": "admin", "password": "Password123!", "displayName": "Root", "siteName": "Hardening", "systemMode": "both",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("setup admin failed: %d %+v", code, res.Error)
+	}
+	var authRes service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &authRes)
+	adminTok := authRes.Token
+
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/storages", adminTok, map[string]any{
+		"name": "local-main", "driver": "local", "status": "active", "isDefault": true, "priority": 10,
+		"local": map[string]any{"rootDir": filepath.Join(tmp, "pool"), "atomicWrite": true},
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("create storage failed: %d %+v", code, res.Error)
+	}
+
+	uploadRaw := func(parent, name string, data []byte) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, appSrv.URL+"/api/fs/upload?parentPath="+parent+"&fileName="+name, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+adminTok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("upload %s/%s failed: %d %s", parent, name, resp.StatusCode, b)
+		}
+	}
+
+	payload := []byte("alpha-reupload-content-123456")
+	uploadRaw("/docs", "alpha.txt", payload)
+	uploadRaw("/media", "alpha.bin", []byte("other-alpha-content"))
+
+	// Create fs:read API key scoped to /docs
+	code, res = doReq(t, "POST", appSrv.URL+"/api/api-keys", adminTok, map[string]any{
+		"name": "docs-reader", "scopes": []string{"fs:read"}, "workspace": "/docs",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("create api key failed: %d %+v", code, res.Error)
+	}
+	var akResp struct {
+		Key    string `json:"key"`
+		Record struct {
+			ID string `json:"id"`
+		} `json:"record"`
+	}
+	_ = json.Unmarshal(res.Data, &akResp)
+
+	// 1. API key escalation blocked on session-only & admin endpoints
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{"PATCH", "/api/auth/profile", map[string]any{"displayName": "Hacked"}},
+		{"POST", "/api/auth/password", map[string]any{"oldPassword": "Password123!", "newPassword": "NewPassword123!"}},
+		{"GET", "/api/api-keys", nil},
+		{"POST", "/api/api-keys", map[string]any{"name": "escalate", "scopes": []string{"fs:write"}}},
+		{"DELETE", "/api/api-keys/" + akResp.Record.ID, nil},
+		{"GET", "/api/admin/overview", nil},
+	} {
+		code, _ = doReq(t, tc.method, appSrv.URL+tc.path, akResp.Key, tc.body)
+		if code != 403 {
+			t.Fatalf("expected 403 for API key calling %s %s, got %d", tc.method, tc.path, code)
+		}
+	}
+
+	// 2. SearchNodes workspace isolation for API key
+	code, res = doReq(t, "GET", appSrv.URL+"/api/fs/search?q=alpha", akResp.Key, nil)
+	if code != 200 || !res.OK {
+		t.Fatalf("API key search failed: %d %+v", code, res.Error)
+	}
+	var searched []store.UserNode
+	_ = json.Unmarshal(res.Data, &searched)
+	if len(searched) != 1 || searched[0].LogicalPath != "/alpha.txt" {
+		t.Fatalf("expected only workspace-relative /alpha.txt within workspace, got %+v", searched)
+	}
+
+	// 3. settings.IsSecretKey blocked via admin settings API
+	code, _ = doReq(t, "PUT", appSrv.URL+"/api/admin/settings", adminTok, map[string]any{"crypto.keys": "x"})
+	if code != 403 {
+		t.Fatalf("expected 403 updating secret key via admin settings, got %d", code)
+	}
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/admin/settings/reset", adminTok, map[string]any{"key": "crypto.keys"})
+	if code != 403 {
+		t.Fatalf("expected 403 resetting secret key via admin settings, got %d", code)
+	}
+
+	// 4. Re-uploading a FilePurged checksum succeeds
+	code, res = doReq(t, "GET", appSrv.URL+"/api/fs/stat?path=/docs/alpha.txt", adminTok, nil)
+	if code != 200 || !res.OK {
+		t.Fatalf("stat failed: %d", code)
+	}
+	var statResp struct {
+		File struct {
+			Checksum string           `json:"checksum"`
+			Status   store.FileStatus `json:"status"`
+		} `json:"file"`
+	}
+	_ = json.Unmarshal(res.Data, &statResp)
+	if statResp.File.Checksum == "" {
+		t.Fatal("missing checksum in stat response")
+	}
+
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/fs/delete", adminTok, map[string]any{"path": "/docs/alpha.txt"})
+	if code != 200 {
+		t.Fatalf("delete node failed: %d", code)
+	}
+	code, res = doReq(t, "DELETE", appSrv.URL+"/api/admin/files/"+statResp.File.Checksum, adminTok, nil)
+	if code != 200 || !res.OK {
+		t.Fatalf("purge file failed: %d %+v", code, res.Error)
+	}
+
+	uploadRaw("/docs", "alpha2.txt", payload)
+	code, res = doReq(t, "GET", appSrv.URL+"/api/fs/stat?path=/docs/alpha2.txt", adminTok, nil)
+	if code != 200 || !res.OK {
+		t.Fatalf("stat re-uploaded file failed: %d", code)
+	}
+	var statResp2 struct {
+		File struct {
+			Checksum string           `json:"checksum"`
+			Status   store.FileStatus `json:"status"`
+		} `json:"file"`
+	}
+	_ = json.Unmarshal(res.Data, &statResp2)
+	if statResp2.File.Checksum != statResp.File.Checksum || statResp2.File.Status != store.FileNormal {
+		t.Fatalf("expected re-uploaded purged checksum to become FileNormal, got %+v", statResp2.File)
+	}
+}
+
+func TestSetupAndAdminCryptoKeyLifecycle(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	master := make([]byte, 32)
+	_, _ = rand.Read(master)
+	box, err := secretbox.New(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(tmp, "crypto.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st := settings.NewStore(db, box)
+	svc, err := service.NewService(ctx, db, st, box, service.Options{TempDir: filepath.Join(tmp, "tmp")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appSrv := httptest.NewServer(httpapi.New(svc, nil))
+	defer appSrv.Close()
+
+	// Before setup: encryptionConfigured is false and encryption validation rejects invalid keys
+	code, res := doReq(t, "GET", appSrv.URL+"/api/setup/status", "", nil)
+	if code != 200 || !res.OK {
+		t.Fatalf("setup status failed: %d", code)
+	}
+	var stStatus service.SetupStatus
+	_ = json.Unmarshal(res.Data, &stStatus)
+	if !stStatus.NeedsSetup || stStatus.EncryptionConfigured {
+		t.Fatalf("expected unconfigured encryption before setup, got %+v", stStatus)
+	}
+
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/setup/validate", "", map[string]any{
+		"step": "encryption", "encryptionKey": "not-valid-key",
+	})
+	if code != 400 {
+		t.Fatalf("expected 400 for invalid encryption key, got %d", code)
+	}
+	customKeyBytes := make([]byte, 32)
+	_, _ = rand.Read(customKeyBytes)
+	customRawURL := base64.RawURLEncoding.EncodeToString(customKeyBytes)
+	customStd := base64.StdEncoding.EncodeToString(customKeyBytes)
+	for _, k := range []string{"", customRawURL, customStd} {
+		code, _ = doReq(t, "POST", appSrv.URL+"/api/setup/validate", "", map[string]any{
+			"step": "encryption", "encryptionKey": k,
+		})
+		if code != 200 {
+			t.Fatalf("expected 200 validating key %q, got %d", k, code)
+		}
+	}
+
+	// Setup with auto-generated key -> returns ID 1 and one-time 43-char URL-safe base64 key
+	setupTok := svc.SetupToken(ctx)
+	code, res = doReq(t, "POST", appSrv.URL+"/api/setup", "", map[string]any{
+		"token": setupTok, "account": "admin", "password": "Password123!", "siteName": "CryptoTest", "systemMode": "both",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("setup admin failed: %d %+v", code, res.Error)
+	}
+	var authRes service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &authRes)
+	if !authRes.EncryptionGenerated || authRes.KeyID != 1 || len(authRes.EncryptionKey) != 43 {
+		t.Fatalf("unexpected generated key result: generated=%v keyId=%d len=%d", authRes.EncryptionGenerated, authRes.KeyID, len(authRes.EncryptionKey))
+	}
+	adminTok := authRes.Token
+
+	// Replace unused key 1 with customStd key
+	code, res = doReq(t, "PUT", appSrv.URL+"/api/admin/crypto/keys/1", adminTok, map[string]any{
+		"mode": "custom", "encryptionKey": customStd,
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("replace unused key 1 failed: %d %+v", code, res.Error)
+	}
+
+	// Configure local pool & upload file A under sole key 1
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/storages", adminTok, map[string]any{
+		"name": "local-crypto", "driver": "local", "status": "active", "isDefault": true, "priority": 10,
+		"local": map[string]any{"rootDir": filepath.Join(tmp, "pool"), "atomicWrite": true},
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("create storage failed: %d %+v", code, res.Error)
+	}
+
+	uploadRaw := func(name string, data []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, appSrv.URL+"/api/fs/upload?parentPath=/&fileName="+name, bytes.NewReader(data))
+		req.Header.Set("Authorization", "Bearer "+adminTok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("upload %s failed: %d %s", name, resp.StatusCode, b)
+		}
+	}
+	downloadRaw := func(path string) []byte {
+		t.Helper()
+		c, planRes := doReq(t, "POST", appSrv.URL+"/api/fs/download", adminTok, map[string]any{
+			"path": path, "preferMode": "proxy_decrypt",
+		})
+		if c != 200 || !planRes.OK {
+			t.Fatalf("download plan %s failed: %d %+v", path, c, planRes.Error)
+		}
+		var plan struct {
+			StreamURL string `json:"streamUrl"`
+		}
+		_ = json.Unmarshal(planRes.Data, &plan)
+		resp, err := http.Get(appSrv.URL + plan.StreamURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 200 {
+			t.Fatalf("stream %s failed: %d %s", path, resp.StatusCode, b)
+		}
+		return b
+	}
+
+	dataA := []byte("file-under-key-1-content")
+	uploadRaw("a.txt", dataA)
+
+	// Attempting to replace or delete in-use sole key 1 fails with 409
+	code, _ = doReq(t, "PUT", appSrv.URL+"/api/admin/crypto/keys/1", adminTok, map[string]any{
+		"mode": "generate",
+	})
+	if code != 409 {
+		t.Fatalf("expected 409 replacing in-use key 1, got %d", code)
+	}
+	code, _ = doReq(t, "DELETE", appSrv.URL+"/api/admin/crypto/keys/1", adminTok, nil)
+	if code != 409 {
+		t.Fatalf("expected 409 deleting sole key 1, got %d", code)
+	}
+
+	// Add generated key -> gets monotonic ID 2
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/crypto/keys", adminTok, map[string]any{
+		"mode": "generate",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("add key 2 failed: %d %+v", code, res.Error)
+	}
+	var cfgRes service.AdminConfigureCryptoKeyResult
+	_ = json.Unmarshal(res.Data, &cfgRes)
+	if cfgRes.KeyID != 2 || !cfgRes.Generated || len(cfgRes.EncryptionKey) != 43 || cfgRes.Keyring.KeyCount != 2 {
+		t.Fatalf("unexpected add key 2 result: %+v", cfgRes)
+	}
+
+	// Add key 3, delete unused key 3, then add another -> gets ID 4 (IDs never reuse)
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/crypto/keys", adminTok, map[string]any{"mode": "generate"})
+	if code != 200 {
+		t.Fatalf("add key 3 failed: %d", code)
+	}
+	var add3 service.AdminConfigureCryptoKeyResult
+	_ = json.Unmarshal(res.Data, &add3)
+	if add3.KeyID != 3 {
+		t.Fatalf("expected keyId 3, got %d", add3.KeyID)
+	}
+	if c, _ := doReq(t, "DELETE", appSrv.URL+"/api/admin/crypto/keys/3", adminTok, nil); c != 200 {
+		t.Fatalf("delete unused key 3 failed: %d", c)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/crypto/keys", adminTok, map[string]any{"mode": "generate"})
+	if code != 200 {
+		t.Fatalf("add key 4 failed: %d", code)
+	}
+	var add4 service.AdminConfigureCryptoKeyResult
+	_ = json.Unmarshal(res.Data, &add4)
+	if add4.KeyID != 4 {
+		t.Fatalf("expected monotonic keyId 4 (never reuse deleted 3), got %d", add4.KeyID)
+	}
+	if c, _ := doReq(t, "DELETE", appSrv.URL+"/api/admin/crypto/keys/4", adminTok, nil); c != 200 {
+		t.Fatalf("delete unused key 4 failed: %d", c)
+	}
+
+	// Removed primary endpoint no longer exists
+	if c, _ := doReq(t, "PUT", appSrv.URL+"/api/admin/crypto/keys/1/primary", adminTok, nil); c != 404 {
+		t.Fatalf("expected 404 on removed primary route, got %d", c)
+	}
+
+	// Upload 24 distinct files -> randomly distributed across keys 1 and 2, and all decrypt cleanly
+	for i := 0; i < 24; i++ {
+		name := fmt.Sprintf("f%d.txt", i)
+		payload := []byte(fmt.Sprintf("random-group-payload-%d", i))
+		uploadRaw(name, payload)
+		if got := downloadRaw("/" + name); !bytes.Equal(got, payload) {
+			t.Fatalf("%s decrypt mismatch: got=%q", name, got)
+		}
+	}
+	if got := downloadRaw("/a.txt"); !bytes.Equal(got, dataA) {
+		t.Fatalf("a.txt decrypt mismatch: got=%q", got)
+	}
+
+	code, res = doReq(t, "GET", appSrv.URL+"/api/admin/crypto/keys", adminTok, nil)
+	if code != 200 || !res.OK {
+		t.Fatalf("get keyring failed: %d", code)
+	}
+	var ring service.CryptoKeyringView
+	_ = json.Unmarshal(res.Data, &ring)
+	if !ring.Ready || ring.KeyCount != 2 || ring.TotalEncryptedFiles != 25 || len(ring.Keys) != 2 {
+		t.Fatalf("unexpected keyring stats: %+v", ring)
+	}
+	if ring.Keys[0].FileCount == 0 || ring.Keys[1].FileCount == 0 {
+		t.Fatalf("expected both keys in group to be selected randomly across 24 uploads: %+v", ring.Keys)
+	}
+}
+
+func TestRegressionSecurityValidationAndQuotaRefund(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	master := make([]byte, 32)
+	_, _ = rand.Read(master)
+	box, err := secretbox.New(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(tmp, "reg.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st := settings.NewStore(db, box)
+	svc, err := service.NewService(ctx, db, st, box, service.Options{TempDir: filepath.Join(tmp, "tmp")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appSrv := httptest.NewServer(httpapi.New(svc, nil))
+	defer appSrv.Close()
+
+	code, res := doReq(t, "POST", appSrv.URL+"/api/setup", "", map[string]any{
+		"token": svc.SetupToken(ctx), "account": "rootadmin", "password": "Password123!",
+		"siteName": "SecTest", "systemMode": "both",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("setup failed: %d %+v", code, res.Error)
+	}
+	var setupRes service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &setupRes)
+	adminTok := setupRes.Token
+
+	// Create local storage pool
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/admin/storages", adminTok, map[string]any{
+		"name": "LocalMain", "driver": "local", "status": "active", "isDefault": true, "priority": 1,
+		"local": map[string]any{"rootDir": filepath.Join(tmp, "blobs"), "atomicWrite": true},
+	})
+	if code != 200 {
+		t.Fatalf("create storage failed: %d", code)
+	}
+
+	// Create delegated user-manager group lacking AdminSystem & AdminGroups
+	code, _ = doReq(t, "PUT", appSrv.URL+"/api/admin/groups/user_mgr", adminTok, map[string]any{
+		"DisplayName": "User Manager",
+		"Permissions": int64(perm.AdminUsers | perm.Upload | perm.Download),
+		"Priority":    10,
+		"quotas":      map[string]any{},
+	})
+	if code != 200 {
+		t.Fatalf("create user_mgr group failed: %d", code)
+	}
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/admin/users", adminTok, map[string]any{
+		"account": "subadmin", "password": "Password123!", "groupName": "user_mgr",
+	})
+	if code != 200 {
+		t.Fatalf("create subadmin failed: %d", code)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/auth/login", "", map[string]any{
+		"account": "subadmin", "password": "Password123!",
+	})
+	if code != 200 {
+		t.Fatalf("subadmin login failed: %d", code)
+	}
+	var subAuth service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &subAuth)
+
+	// Privilege escalation checks: user_mgr cannot create admin user or update rootadmin
+	if c, _ := doReq(t, "POST", appSrv.URL+"/api/admin/users", subAuth.Token, map[string]any{
+		"account": "escalated", "password": "Password123!", "groupName": "admin",
+	}); c != 403 {
+		t.Fatalf("expected 403 creating admin-group user by user_mgr, got %d", c)
+	}
+	if c, _ := doReq(t, "PATCH", fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, setupRes.User.ID), subAuth.Token, map[string]any{
+		"displayName": "Hacked",
+	}); c != 403 {
+		t.Fatalf("expected 403 updating admin user by user_mgr, got %d", c)
+	}
+
+	// Announcement validation & unknown read 404
+	if c, _ := doReq(t, "POST", appSrv.URL+"/api/admin/announcements", adminTok, map[string]any{
+		"kind": "invalid", "audience": "all", "body": "hello",
+	}); c != 400 {
+		t.Fatalf("expected 400 on invalid announcement kind, got %d", c)
+	}
+	if c, _ := doReq(t, "POST", appSrv.URL+"/api/admin/announcements", adminTok, map[string]any{
+		"kind": "announcement", "audience": "all", "body": "   ",
+	}); c != 400 {
+		t.Fatalf("expected 400 on blank announcement body, got %d", c)
+	}
+	if c, _ := doReq(t, "POST", appSrv.URL+"/api/announcements/999999/read", subAuth.Token, nil); c != 404 {
+		t.Fatalf("expected 404 reading nonexistent announcement, got %d", c)
+	}
+
+	// Upload a file and verify negative limit / past expiresAt rejection on share & direct link
+	adminUser, _ := db.GetUserByID(ctx, setupRes.User.ID)
+	adminGroup, _ := db.GetUserGroup(ctx, adminUser.GroupName)
+	node, err := svc.UploadDirect(ctx, service.Principal{User: adminUser, Group: adminGroup}, "/", "note.txt", 11, "rename", "", bytes.NewReader([]byte("hello-world")))
+	if err != nil {
+		t.Fatalf("UploadDirect failed: %v", err)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/share", adminTok, map[string]any{
+		"path": node.LogicalPath, "kind": "file", "accessMode": "public",
+	})
+	if code != 200 {
+		t.Fatalf("create share failed: %d", code)
+	}
+	var shResp struct {
+		Share struct {
+			ID string `json:"id"`
+		} `json:"share"`
+	}
+	_ = json.Unmarshal(res.Data, &shResp)
+	if c, _ := doReq(t, "PATCH", appSrv.URL+"/api/share/"+shResp.Share.ID, adminTok, map[string]any{
+		"maxViews": -5,
+	}); c != 400 {
+		t.Fatalf("expected 400 on negative share maxViews, got %d", c)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/direct-link", adminTok, map[string]any{
+		"path": node.LogicalPath,
+	})
+	if code != 200 {
+		t.Fatalf("create direct link failed: %d", code)
+	}
+	var dlResp struct {
+		Link struct {
+			ID string `json:"id"`
+		} `json:"link"`
+	}
+	_ = json.Unmarshal(res.Data, &dlResp)
+	if c, _ := doReq(t, "PATCH", appSrv.URL+"/api/direct-link/"+dlResp.Link.ID, adminTok, map[string]any{
+		"expiresAt": time.Now().Unix() - 60,
+	}); c != 400 {
+		t.Fatalf("expected 400 on past direct-link expiresAt, got %d", c)
+	}
+	if c, _ := doReq(t, "PATCH", appSrv.URL+"/api/direct-link/"+dlResp.Link.ID, adminTok, map[string]any{
+		"maxHits": -1,
+	}); c != 400 {
+		t.Fatalf("expected 400 on negative direct-link maxHits, got %d", c)
+	}
+
+	// Expired unsettled download ticket refunds reserved_bytes from quota_counters
+	now := time.Now().UTC()
+	dayPeriod := now.Format("2006-01-02")
+	monthPeriod := now.Format("2006-01")
+	if err := db.AddQuotaUsage(ctx, store.ActorUser, strconv.FormatInt(subAuth.User.ID, 10), "traffic_daily", dayPeriod, 4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddQuotaUsage(ctx, store.ActorUser, strconv.FormatInt(subAuth.User.ID, 10), "traffic_monthly", monthPeriod, 4096); err != nil {
+		t.Fatal(err)
+	}
+	fRow, err := db.GetFile(ctx, node.FileChecksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CreateDownloadTicket(ctx, store.DownloadTicket{
+		FileChecksum:  node.FileChecksum,
+		StorageID:     fRow.StorageID,
+		ActorType:     store.ActorUser,
+		ActorID:       strconv.FormatInt(subAuth.User.ID, 10),
+		OwnerUserID:   setupRes.User.ID,
+		BillingUserID: subAuth.User.ID,
+		Purpose:       store.PurposeDownload,
+		Mode:          store.DeliveryDirect,
+		FileName:      "note.txt",
+		ReservedBytes: 4096,
+		MaxUses:       10,
+		ExpiresAt:     now.Unix() - 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.PurgeExpiredTickets(ctx, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	usedDaily, err := db.GetQuotaUsage(ctx, store.ActorUser, strconv.FormatInt(subAuth.User.ID, 10), "traffic_daily", dayPeriod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usedDaily != 0 {
+		t.Fatalf("expected expired unsettled ticket to refund daily quota to 0, got %d", usedDaily)
+	}
+}
+
+func TestRound3SecurityAndLifecycleRegressions(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	master := make([]byte, 32)
+	_, _ = rand.Read(master)
+	box, err := secretbox.New(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(tmp, "r3int.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st := settings.NewStore(db, box)
+	svc, err := service.NewService(ctx, db, st, box, service.Options{TempDir: filepath.Join(tmp, "tmp")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appSrv := httptest.NewServer(httpapi.New(svc, nil))
+	defer appSrv.Close()
+
+	code, res := doReq(t, "POST", appSrv.URL+"/api/setup", "", map[string]any{
+		"token": svc.SetupToken(ctx), "account": "r3admin", "password": "Password123!",
+		"siteName": "R3Test", "systemMode": "both",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("setup failed: %d %+v", code, res.Error)
+	}
+	var setupRes service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &setupRes)
+	adminTok := setupRes.Token
+
+	if code, _ = doReq(t, "POST", appSrv.URL+"/api/admin/storages", adminTok, map[string]any{
+		"name": "LocalMain", "driver": "local", "status": "active", "isDefault": true, "priority": 1,
+		"local": map[string]any{"rootDir": filepath.Join(tmp, "blobs"), "atomicWrite": false},
+	}); code != 200 {
+		t.Fatalf("create storage failed: %d", code)
+	}
+	// Reload storage and set ticket max uses = 1 + open registration.
+	if code, _ = doReq(t, "PUT", appSrv.URL+"/api/admin/settings", adminTok, map[string]string{
+		"delivery.ticket_max_uses": "1",
+		"auth.register_mode":       "open",
+	}); code != 200 {
+		t.Fatalf("settings update failed: %d", code)
+	}
+
+	// Register regular user and create API key.
+	code, res = doReq(t, "POST", appSrv.URL+"/api/auth/register", "", map[string]any{
+		"account": "r3user", "password": "Password123!", "displayName": "R3 User",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("register failed: %d %+v", code, res.Error)
+	}
+	var userAuth service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &userAuth)
+	userTok := userAuth.Token
+
+	code, res = doReq(t, "POST", appSrv.URL+"/api/api-keys", adminTok, map[string]any{
+		"name": "r3key", "scopes": []string{"fs:read", "fs:write", "delivery:plan", "share:write", "direct_link:write"},
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("create api key failed: %d %+v", code, res.Error)
+	}
+	var keyRes struct {
+		Key string `json:"key"`
+	}
+	_ = json.Unmarshal(res.Data, &keyRes)
+
+	// Upload /hello.txt via v1 upload API using multipart/form-data.
+	var upBuf bytes.Buffer
+	mw := multipart.NewWriter(&upBuf)
+	_ = mw.WriteField("parentPath", "/")
+	_ = mw.WriteField("conflictAction", "overwrite")
+	fw, _ := mw.CreateFormFile("file", "hello.txt")
+	_, _ = fw.Write([]byte("hello-round3"))
+	_ = mw.Close()
+	upReq, _ := http.NewRequest("POST", appSrv.URL+"/api/fs/upload", &upBuf)
+	upReq.Header.Set("Authorization", "Bearer "+userTok)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != 200 {
+		t.Fatalf("direct upload failed: %d", upResp.StatusCode)
+	}
+
+	// 1. Download ticket: full stream consumes use; subsequent HEAD returns 404; Range use metering works.
+	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/download", userTok, map[string]any{
+		"path": "/hello.txt", "preferMode": "proxy_decrypt",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("prepare download failed: %d %+v", code, res.Error)
+	}
+	var plan1 service.DeliveryPlan
+	_ = json.Unmarshal(res.Data, &plan1)
+	sResp, err := http.Get(appSrv.URL + plan1.StreamURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(sResp.Body)
+	_ = sResp.Body.Close()
+	if sResp.StatusCode != 200 {
+		t.Fatalf("expected 200 on stream, got %d", sResp.StatusCode)
+	}
+	headReq, _ := http.NewRequest("HEAD", appSrv.URL+plan1.StreamURL, nil)
+	headResp, err := http.DefaultClient.Do(headReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = headResp.Body.Close()
+	if headResp.StatusCode != 404 {
+		t.Fatalf("expected 404 on HEAD after ticket uses exhausted, got %d", headResp.StatusCode)
+	}
+
+	// 2. Direct link returns 404 after underlying file at path is overwritten.
+	code, res = doReq(t, "POST", appSrv.URL+"/api/direct-link", userTok, map[string]any{"path": "/hello.txt"})
+	if code != 200 || !res.OK {
+		t.Fatalf("create direct link failed: %d %+v", code, res.Error)
+	}
+	var dlOut struct {
+		Link struct {
+			ID string `json:"id"`
+		} `json:"link"`
+	}
+	_ = json.Unmarshal(res.Data, &dlOut)
+	dlGet1, err := http.Get(appSrv.URL + "/d/" + dlOut.Link.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dlGet1.Body.Close()
+	if dlGet1.StatusCode != 200 {
+		t.Fatalf("expected 200 before overwrite, got %d", dlGet1.StatusCode)
+	}
+	var upBuf2 bytes.Buffer
+	mw2 := multipart.NewWriter(&upBuf2)
+	_ = mw2.WriteField("parentPath", "/")
+	_ = mw2.WriteField("conflictAction", "overwrite")
+	fw2, _ := mw2.CreateFormFile("file", "hello.txt")
+	_, _ = fw2.Write([]byte("hello-round3-v2"))
+	_ = mw2.Close()
+	upReq2, _ := http.NewRequest("POST", appSrv.URL+"/api/fs/upload", &upBuf2)
+	upReq2.Header.Set("Authorization", "Bearer "+userTok)
+	upReq2.Header.Set("Content-Type", mw2.FormDataContentType())
+	upResp2, err := http.DefaultClient.Do(upReq2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = upResp2.Body.Close()
+	if upResp2.StatusCode != 200 {
+		t.Fatalf("overwrite upload failed: %d", upResp2.StatusCode)
+	}
+	dlGet2, err := http.Get(appSrv.URL + "/d/" + dlOut.Link.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dlGet2.Body.Close()
+	if dlGet2.StatusCode != 404 {
+		t.Fatalf("expected 404 on direct link after path checksum changed, got %d", dlGet2.StatusCode)
+	}
+
+	// 3. Share: UpdateShare clears PasswordHash when leaving password mode; throttle returns 429 on resolve; pickup rejects <0 & rolls back on error.
+	code, res = doReq(t, "POST", appSrv.URL+"/api/share", userTok, map[string]any{
+		"path": "/hello.txt", "accessMode": "password", "password": "pass1234",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("create share failed: %d %+v", code, res.Error)
+	}
+	var shOut struct {
+		Share struct {
+			ID string `json:"id"`
+		} `json:"share"`
+	}
+	_ = json.Unmarshal(res.Data, &shOut)
+
+	// Switch to public and try switching back to password without supplying password -> must reject 400.
+	if code, _ = doReq(t, "PATCH", appSrv.URL+"/api/share/"+shOut.Share.ID, userTok, map[string]any{
+		"accessMode": "public",
+	}); code != 200 {
+		t.Fatalf("patch share public failed: %d", code)
+	}
+	if code, _ = doReq(t, "PATCH", appSrv.URL+"/api/share/"+shOut.Share.ID, userTok, map[string]any{
+		"accessMode": "password",
+	}); code != 400 {
+		t.Fatalf("expected 400 switching back to password without password after clearing hash, got %d", code)
+	}
+	if code, _ = doReq(t, "PATCH", appSrv.URL+"/api/share/"+shOut.Share.ID, userTok, map[string]any{
+		"accessMode": "password", "password": "pass1234",
+	}); code != 200 {
+		t.Fatalf("set password failed: %d", code)
+	}
+	// Empty password calls must NOT burn throttle quota.
+	for i := 0; i < 6; i++ {
+		c, _ := doReq(t, "POST", appSrv.URL+"/api/s/"+shOut.Share.ID+"/resolve", "", map[string]any{"password": ""})
+		if c != 200 {
+			t.Fatalf("expected empty password resolve to prompt with 200 (not 429), got %d on try %d", c, i)
+		}
+	}
+	// 5 bad passwords lock out; 6th returns HTTP 429 rather than 200 RequiresAuth.
+	var saw429 bool
+	for i := 0; i < 8; i++ {
+		c, _ := doReq(t, "POST", appSrv.URL+"/api/s/"+shOut.Share.ID+"/resolve", "", map[string]any{"password": "wrong"})
+		if c == 429 {
+			saw429 = true
+			break
+		}
+	}
+	if !saw429 {
+		t.Fatal("expected HTTP 429 from handleShareResolve after bad password attempts")
+	}
+
+	if code, _ = doReq(t, "POST", appSrv.URL+"/api/share/"+shOut.Share.ID+"/pickup", userTok, map[string]any{"maxUses": -1}); code != 400 {
+		t.Fatalf("expected 400 for negative pickup maxUses, got %d", code)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/share/"+shOut.Share.ID+"/pickup", userTok, map[string]any{"maxUses": 2})
+	if code != 200 {
+		t.Fatalf("create pickup failed: %d", code)
+	}
+	var pcOut struct {
+		Pickup struct {
+			Code string `json:"code"`
+		} `json:"pickup"`
+	}
+	_ = json.Unmarshal(res.Data, &pcOut)
+	// Disable underlying file so PreparePickupDelivery fails -> pickup uses must roll back to 0!
+	statCode, statRes := doReq(t, "GET", appSrv.URL+"/api/fs/stat?path=/hello.txt", userTok, nil)
+	if statCode != 200 {
+		t.Fatalf("stat failed: %d", statCode)
+	}
+	var statPayload struct {
+		Node struct {
+			Checksum string `json:"checksum"`
+		} `json:"node"`
+	}
+	_ = json.Unmarshal(statRes.Data, &statPayload)
+	if c, _ := doReq(t, "PATCH", appSrv.URL+"/api/admin/files/"+statPayload.Node.Checksum+"/status", adminTok, map[string]any{
+		"status": 2, "reason": "test rollback",
+	}); c != 200 {
+		t.Fatalf("disable file failed: %d", c)
+	}
+	if c, _ := doReq(t, "POST", appSrv.URL+"/api/p/"+pcOut.Pickup.Code+"/download", "", map[string]any{"preferMode": "proxy_decrypt"}); c == 200 {
+		t.Fatal("expected pickup download on disabled file to fail")
+	}
+	pcRow, err := db.GetPickupCode(ctx, pcOut.Pickup.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pcRow.Uses != 0 {
+		t.Fatalf("expected pickup uses rolled back to 0 on delivery failure, got %d", pcRow.Uses)
+	}
+
+	// 4. Announcements & Admin group delete audit.
+	if c, _ := doReq(t, "POST", appSrv.URL+"/api/admin/announcements", adminTok, map[string]any{
+		"kind": "announcement", "audience": "users", "title": "Bad", "body": "Body", "targetUserIds": []int64{999999},
+	}); c != 400 {
+		t.Fatalf("expected 400 for nonexistent targetUserIds, got %d", c)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/announcements", adminTok, map[string]any{
+		"kind": "announcement", "audience": "users", "title": "AdminOnly", "body": "Secret", "targetUserIds": []int64{setupRes.User.ID},
+	})
+	if code != 200 {
+		t.Fatalf("create announcement failed: %d", code)
+	}
+	var annItem store.Announcement
+	_ = json.Unmarshal(res.Data, &annItem)
+	// API key must receive 403 on MarkAnnouncementRead; non-targeted session user must receive 404.
+	if c, _ := doReq(t, "POST", fmt.Sprintf("%s/api/announcements/%d/read", appSrv.URL, annItem.ID), keyRes.Key, nil); c != 403 {
+		t.Fatalf("expected 403 on announcement read with API key, got %d", c)
+	}
+	if c, _ := doReq(t, "POST", fmt.Sprintf("%s/api/announcements/%d/read", appSrv.URL, annItem.ID), userTok, nil); c != 404 {
+		t.Fatalf("expected 404 on invisible announcement read, got %d", c)
+	}
+	if c, _ := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/r3custom", adminTok, map[string]any{
+		"name": "r3custom", "displayName": "R3 Custom", "permissions": 1,
+	}); c != 200 {
+		t.Fatalf("create group failed: %d", c)
+	}
+	if c, _ := doReq(t, "DELETE", appSrv.URL+"/api/admin/groups/r3custom", adminTok, nil); c != 200 {
+		t.Fatalf("delete group failed: %d", c)
+	}
+	auditCode, auditRes := doReq(t, "GET", appSrv.URL+"/api/admin/audit?action=admin.group", adminTok, nil)
+	if auditCode != 200 {
+		t.Fatalf("audit query failed: %d", auditCode)
+	}
+	var auditPage struct {
+		Total int `json:"total"`
+	}
+	_ = json.Unmarshal(auditRes.Data, &auditPage)
+	if auditPage.Total < 1 {
+		t.Fatalf("expected admin.group.delete audit log entry, got total=%d", auditPage.Total)
+	}
+}
+
+func TestRound6Regressions(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	master := make([]byte, 32)
+	_, _ = rand.Read(master)
+	box, err := secretbox.New(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(tmp, "r6int.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st := settings.NewStore(db, box)
+	svc, err := service.NewService(ctx, db, st, box, service.Options{TempDir: filepath.Join(tmp, "tmp")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appSrv := httptest.NewServer(httpapi.New(svc, nil))
+	defer appSrv.Close()
+
+	code, res := doReq(t, "POST", appSrv.URL+"/api/setup", "", map[string]any{
+		"token": svc.SetupToken(ctx), "account": "r6admin", "password": "Password123!",
+		"siteName": "R6Test", "systemMode": "both",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("setup failed: %d %+v", code, res.Error)
+	}
+	var setupRes service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &setupRes)
+	adminTok := setupRes.Token
+
+	if code, _ = doReq(t, "POST", appSrv.URL+"/api/admin/storages", adminTok, map[string]any{
+		"name": "LocalR6", "driver": "local", "status": "active", "isDefault": true, "priority": 1,
+		"local": map[string]any{"rootDir": filepath.Join(tmp, "blobs"), "atomicWrite": false},
+	}); code != 200 {
+		t.Fatalf("create storage failed: %d", code)
+	}
+
+	// (a) AbortUpload on a done session must return 409 and preserve the live physical object.
+	payload := []byte("keep-alive-chunk-payload")
+	sum := sha256.Sum256(payload)
+	code, res = doReq(t, "POST", appSrv.URL+"/api/upload/init", adminTok, map[string]any{
+		"checksum": hex.EncodeToString(sum[:]), "sizePlain": len(payload),
+		"parentPath": "/", "name": "keep.bin", "conflictAction": "overwrite",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("upload init failed: %d %+v", code, res.Error)
+	}
+	var initOut struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(res.Data, &initOut)
+	cReq, _ := http.NewRequest("PUT", appSrv.URL+"/api/upload/"+initOut.SessionID+"/chunk/0", bytes.NewReader(payload))
+	cReq.Header.Set("Authorization", "Bearer "+adminTok)
+	cResp, err := http.DefaultClient.Do(cReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cResp.Body.Close()
+	if cResp.StatusCode != 200 {
+		t.Fatalf("upload chunk failed: %d", cResp.StatusCode)
+	}
+	if code, _ = doReq(t, "POST", appSrv.URL+"/api/upload/"+initOut.SessionID+"/complete", adminTok, nil); code != 200 {
+		t.Fatalf("upload complete failed: %d", code)
+	}
+	if code, _ = doReq(t, "POST", appSrv.URL+"/api/upload/"+initOut.SessionID+"/cancel", adminTok, nil); code != 409 {
+		t.Fatalf("expected 409 cancelling done upload session, got %d", code)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/download", adminTok, map[string]any{
+		"path": "/keep.bin", "preferMode": "proxy_decrypt",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("download keep.bin failed: %d %+v", code, res.Error)
+	}
+	var dlPlan struct {
+		StreamURL string `json:"streamUrl"`
+	}
+	_ = json.Unmarshal(res.Data, &dlPlan)
+	dlResp, err := http.Get(appSrv.URL + dlPlan.StreamURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBody, _ := io.ReadAll(dlResp.Body)
+	_ = dlResp.Body.Close()
+	if dlResp.StatusCode != 200 || !bytes.Equal(gotBody, payload) {
+		t.Fatalf("expected live /keep.bin payload preserved, got status=%d body=%q", dlResp.StatusCode, string(gotBody))
+	}
+
+	// (b) MoveNode preserves nested CJK paths accurately.
+	for _, dir := range []string{"/测试目录", "/测试目录/子文件夹", "/新父目录"} {
+		if code, _ = doReq(t, "POST", appSrv.URL+"/api/fs/mkdir", adminTok, map[string]any{"path": dir}); code != 200 {
+			t.Fatalf("mkdir %s failed: %d", dir, code)
+		}
+	}
+	var upBuf bytes.Buffer
+	mw := multipart.NewWriter(&upBuf)
+	_ = mw.WriteField("parentPath", "/测试目录/子文件夹")
+	_ = mw.WriteField("conflictAction", "overwrite")
+	fw, _ := mw.CreateFormFile("file", "文件.txt")
+	_, _ = fw.Write([]byte("cjk-nested-payload"))
+	_ = mw.Close()
+	uReq, _ := http.NewRequest("POST", appSrv.URL+"/api/fs/upload", &upBuf)
+	uReq.Header.Set("Authorization", "Bearer "+adminTok)
+	uReq.Header.Set("Content-Type", mw.FormDataContentType())
+	uResp, err := http.DefaultClient.Do(uReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = uResp.Body.Close()
+	if uResp.StatusCode != 200 {
+		t.Fatalf("upload CJK file failed: %d", uResp.StatusCode)
+	}
+	if code, _ = doReq(t, "POST", appSrv.URL+"/api/fs/move", adminTok, map[string]any{
+		"path": "/测试目录", "destParent": "/新父目录",
+	}); code != 200 {
+		t.Fatalf("move CJK folder failed: %d", code)
+	}
+	if code, _ = doReq(t, "GET", appSrv.URL+"/api/fs/stat?path="+url.QueryEscape("/新父目录/测试目录/子文件夹/文件.txt"), adminTok, nil); code != 200 {
+		t.Fatalf("expected moved CJK file stat 200, got %d", code)
+	}
+	if code, _ = doReq(t, "GET", appSrv.URL+"/api/fs/stat?path="+url.QueryEscape("/测试目录/子文件夹/文件.txt"), adminTok, nil); code != 404 {
+		t.Fatalf("expected old CJK file path 404, got %d", code)
 	}
 }

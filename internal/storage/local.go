@@ -102,7 +102,11 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, size int6
 		writeTo = dst + ".tmp." + hex.EncodeToString(rnd[:])
 	}
 
-	f, err := os.OpenFile(writeTo, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if s.cfg.AtomicWrite {
+		flags = os.O_CREATE | os.O_EXCL | os.O_WRONLY
+	}
+	f, err := os.OpenFile(writeTo, flags, 0o644)
 	if err != nil {
 		return err
 	}
@@ -128,6 +132,7 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, size int6
 			_ = os.Remove(writeTo)
 			return err
 		}
+		syncDir(filepath.Dir(dst))
 	}
 	return nil
 }
@@ -172,24 +177,34 @@ func (s *LocalStore) UploadPart(ctx context.Context, key, uploadID string, partN
 		return UploadedPart{}, err
 	}
 	partPath := filepath.Join(dir, fmt.Sprintf("part-%05d", partNo))
-	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	var rnd [6]byte
+	_, _ = rand.Read(rnd[:])
+	tmpPart := partPath + ".tmp." + hex.EncodeToString(rnd[:])
+	f, err := os.OpenFile(tmpPart, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return UploadedPart{}, err
 	}
 	h := md5.New()
 	written, copyErr := copyWithContext(ctx, io.MultiWriter(f, h), r)
+	if copyErr == nil {
+		copyErr = f.Sync()
+	}
 	closeErr := f.Close()
 	if copyErr != nil {
-		_ = os.Remove(partPath)
+		_ = os.Remove(tmpPart)
 		return UploadedPart{}, copyErr
 	}
 	if closeErr != nil {
-		_ = os.Remove(partPath)
+		_ = os.Remove(tmpPart)
 		return UploadedPart{}, closeErr
 	}
 	if size >= 0 && written != size {
-		_ = os.Remove(partPath)
+		_ = os.Remove(tmpPart)
 		return UploadedPart{}, fmt.Errorf("分片长度不匹配: got=%d want=%d", written, size)
+	}
+	if err := os.Rename(tmpPart, partPath); err != nil {
+		_ = os.Remove(tmpPart)
+		return UploadedPart{}, err
 	}
 	return UploadedPart{
 		PartNumber: partNo,
@@ -219,19 +234,36 @@ func (s *LocalStore) CompleteMultipart(ctx context.Context, key, uploadID string
 
 	sorted := append([]UploadedPart(nil), parts...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].PartNumber < sorted[j].PartNumber })
+	var totalSize int64
+	for i, p := range sorted {
+		if p.PartNumber <= 0 {
+			return fmt.Errorf("%w: 非法分片序号 %d", ErrInvalidConfig, p.PartNumber)
+		}
+		if i > 0 && p.PartNumber == sorted[i-1].PartNumber {
+			return fmt.Errorf("%w: 重复分片序号 %d", ErrInvalidConfig, p.PartNumber)
+		}
+		partPath := filepath.Join(dir, fmt.Sprintf("part-%05d", p.PartNumber))
+		if fi, serr := os.Stat(partPath); serr == nil {
+			totalSize += fi.Size()
+		}
+	}
+	if err := s.checkFreeSpace(totalSize); err != nil {
+		return err
+	}
 
 	writeTo := dst
+	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 	if s.cfg.AtomicWrite {
 		var rnd [6]byte
 		_, _ = rand.Read(rnd[:])
 		writeTo = dst + ".tmp." + hex.EncodeToString(rnd[:])
+		flags = os.O_CREATE | os.O_EXCL | os.O_WRONLY
 	}
 
-	out, err := os.OpenFile(writeTo, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	out, err := os.OpenFile(writeTo, flags, 0o644)
 	if err != nil {
 		return err
 	}
-	buf := make([]byte, 256*1024)
 	var copyErr error
 	for _, p := range sorted {
 		partPath := filepath.Join(dir, fmt.Sprintf("part-%05d", p.PartNumber))
@@ -240,14 +272,10 @@ func (s *LocalStore) CompleteMultipart(ctx context.Context, key, uploadID string
 			copyErr = perr
 			break
 		}
-		_, perr = io.CopyBuffer(out, pf, buf)
+		_, perr = copyWithContext(ctx, out, pf)
 		_ = pf.Close()
 		if perr != nil {
 			copyErr = perr
-			break
-		}
-		if err := ctx.Err(); err != nil {
-			copyErr = err
 			break
 		}
 	}
@@ -268,9 +296,17 @@ func (s *LocalStore) CompleteMultipart(ctx context.Context, key, uploadID string
 			_ = os.Remove(writeTo)
 			return err
 		}
+		syncDir(filepath.Dir(dst))
 	}
 	_ = os.RemoveAll(dir)
 	return nil
+}
+
+func syncDir(dir string) {
+	if df, err := os.Open(dir); err == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
 }
 
 func (s *LocalStore) AbortMultipart(_ context.Context, _ string, uploadID string) error {

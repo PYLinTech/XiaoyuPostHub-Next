@@ -3,11 +3,12 @@
 package smtpd
 
 import (
+	"net/netip"
 	"sync"
 	"time"
 )
 
-// ipBucket 是单个来源 IP 的计数状态。
+// ipBucket 是单个来源 IP（IPv6 按 /64 前缀）的计数状态。
 type ipBucket struct {
 	conns  int     // 当前存活连接数
 	stamps []int64 // 最近一分钟内进入 DATA 的时间戳（UnixNano）
@@ -16,16 +17,36 @@ type ipBucket struct {
 // maxTrackedIPs 是限流表允许跟踪的来源 IP 上限。桶只在有连接或有未过期
 // 投递记录时才有意义，release 后立刻删除空闲桶，IPv6 下由一个 /64 派生
 // 出的海量来源就无法靠不断新增桶撑大内存。
-const maxTrackedIPs = 8192
+const (
+	maxTrackedIPs    = 8192
+	defaultMaxGlobal = 16384
+)
+
+func bucketKey(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		p, err := addr.Prefix(64)
+		if err == nil {
+			return p.Masked().String()
+		}
+	}
+	return addr.String()
+}
 
 // limiter 用一张 map 维护所有来源 IP 的桶。
 type limiter struct {
-	mu         sync.Mutex
-	m          map[string]*ipBucket
-	maxConns   int
-	msgsPerMin int
-	window     time.Duration
-	now        func() time.Time
+	mu            sync.Mutex
+	m             map[string]*ipBucket
+	totalConns    int
+	maxTotalConns int
+	maxConns      int
+	msgsPerMin    int
+	window        time.Duration
+	now           func() time.Time
 }
 
 func newLimiter(maxConns, msgsPerMin int, now func() time.Time) *limiter {
@@ -33,46 +54,56 @@ func newLimiter(maxConns, msgsPerMin int, now func() time.Time) *limiter {
 		now = time.Now
 	}
 	return &limiter{
-		m:          map[string]*ipBucket{},
-		maxConns:   maxConns,
-		msgsPerMin: msgsPerMin,
-		window:     time.Minute,
-		now:        now,
+		m:             map[string]*ipBucket{},
+		maxTotalConns: defaultMaxGlobal,
+		maxConns:      maxConns,
+		msgsPerMin:    msgsPerMin,
+		window:        time.Minute,
+		now:           now,
 	}
 }
 
 // acquire 尝试占用一个连接名额；超限返回 false。
 func (l *limiter) acquire(ip string) bool {
+	key := bucketKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	b := l.m[ip]
+	if l.maxTotalConns > 0 && l.totalConns >= l.maxTotalConns {
+		return false
+	}
+	b := l.m[key]
 	if b == nil {
 		if !l.makeRoom() {
 			return false
 		}
 		b = &ipBucket{}
-		l.m[ip] = b
+		l.m[key] = b
 	}
 	if b.conns >= l.maxConns {
 		return false
 	}
 	b.conns++
+	l.totalConns++
 	return true
 }
 
 // release 归还一个连接名额。
 func (l *limiter) release(ip string) {
+	key := bucketKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	b := l.m[ip]
+	b := l.m[key]
 	if b == nil || b.conns == 0 {
 		return
 	}
 	b.conns--
+	if l.totalConns > 0 {
+		l.totalConns--
+	}
 	// 既无存活连接又无未过期投递记录时，这个桶已无信息量：留着就是纯粹的
 	// 内存泄漏（每个曾经连过的来源 IP 一条，且永不回收）。
 	if b.conns == 0 && !l.hasLiveStamps(b) {
-		delete(l.m, ip)
+		delete(l.m, key)
 	}
 }
 
@@ -104,12 +135,16 @@ func (l *limiter) makeRoom() bool {
 
 // allowMessage 为一封邮件记账；超过每分钟上限返回 false（调用方应回 451）。
 func (l *limiter) allowMessage(ip string) bool {
+	key := bucketKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	b := l.m[ip]
+	b := l.m[key]
 	if b == nil {
+		if !l.makeRoom() {
+			return false
+		}
 		b = &ipBucket{}
-		l.m[ip] = b
+		l.m[key] = b
 	}
 	cutoff := l.now().Add(-l.window).UnixNano()
 	keep := b.stamps[:0]

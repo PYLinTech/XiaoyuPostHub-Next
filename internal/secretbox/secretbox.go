@@ -1,12 +1,8 @@
 // Package secretbox 负责"落库的敏感配置值"的静态加密。
 //
-// 配置从环境变量搬进数据库后，123 的 ClientSecret、URL 鉴权私钥、KEK 集合都会
-// 出现在 SQLite 文件里。原样存储等于"备份一份数据库"就是"泄露全部密钥"，比放
-// 环境变量里更糟——数据库文件会被复制、被同步到对象存储、被开发机拉走。
-//
-// 因此敏感值统一加密后再入库，密钥来自部署侧的 master secret（见 config 包的
-// 解析顺序）。这个 master secret 是唯一必须留在环境变量/本机文件里的秘密，
-// 也让"把数据库交给别人"不再等于交出一切。
+// 存储池凭证、邮件加密私钥与文件加密密钥组（KEK）会序列化存入 SQLite。
+// 原样存储等于备份数据库即可泄露全部敏感凭证与内容加密密钥，
+// 因此所有敏感配置统一使用部署侧主密钥派生的 AEAD 密钥加密后再入库。
 package secretbox
 
 import (
@@ -93,19 +89,6 @@ func (b *Box) Open(stored, aad string) (string, error) {
 		return "", fmt.Errorf("%w: %v", ErrCorrupted, err)
 	}
 	return string(plain), nil
-}
-
-// Mask 生成用于展示的掩码。只保留首尾各 2 个字符：
-// 管理员需要能分辨"是不是换过"，但不需要看到完整内容。
-func Mask(plain string) string {
-	if plain == "" {
-		return ""
-	}
-	runes := []rune(plain)
-	if len(runes) <= 4 {
-		return strings.Repeat("*", len(runes))
-	}
-	return string(runes[:2]) + strings.Repeat("*", 6) + string(runes[len(runes)-2:])
 }
 
 // hkdfSHA256 实现 RFC 5869 的 Extract + Expand（单块输出）。

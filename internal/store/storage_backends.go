@@ -47,7 +47,7 @@ func CreateStorageBackend(ctx context.Context, db *DB, rec StorageBackendRecord)
 			download_concurrency, delivery_policy, config_enc_json, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.ID, rec.Name, string(rec.Driver), string(rec.Status), boolToInt(rec.IsDefault), rec.Priority,
-		rec.QuotaBytes, rec.MaxFileBytes, rec.UploadChunkBytes, rec.UploadConcurrency,
+		nullInt64Arg(rec.QuotaBytes), nullInt64Arg(rec.MaxFileBytes), rec.UploadChunkBytes, rec.UploadConcurrency,
 		rec.DownloadConcurrency, string(rec.DeliveryPolicy), rec.ConfigEncJSON, rec.CreatedAt, rec.UpdatedAt)
 	if err != nil {
 		if isUniqueConstraint(err) {
@@ -85,7 +85,7 @@ func UpdateStorageBackend(ctx context.Context, db *DB, rec StorageBackendRecord)
 		    download_concurrency = ?, delivery_policy = ?, config_enc_json = ?, updated_at = ?
 		WHERE id = ?`,
 		rec.Name, string(rec.Driver), string(rec.Status), boolToInt(rec.IsDefault), rec.Priority,
-		rec.QuotaBytes, rec.MaxFileBytes, rec.UploadChunkBytes, rec.UploadConcurrency,
+		nullInt64Arg(rec.QuotaBytes), nullInt64Arg(rec.MaxFileBytes), rec.UploadChunkBytes, rec.UploadConcurrency,
 		rec.DownloadConcurrency, string(rec.DeliveryPolicy), rec.ConfigEncJSON, rec.UpdatedAt, rec.ID)
 	if err != nil {
 		if isUniqueConstraint(err) {
@@ -186,17 +186,38 @@ func DeleteStorageBackend(ctx context.Context, db *DB, id string) error {
 	defer func() { _ = tx.Rollback() }()
 
 	var cnt int64
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE storage_id = ?`, id).Scan(&cnt); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE storage_id = ? AND status != ?`, id, FilePurged).Scan(&cnt); err != nil {
 		return err
 	}
 	if cnt > 0 {
 		return ErrStorageInUse
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM upload_tasks WHERE storage_id = ?`, id).Scan(&cnt); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM upload_tasks WHERE storage_id = ? AND state NOT IN ('done', 'error', 'cancelled')`, id).Scan(&cnt); err != nil {
 		return err
 	}
 	if cnt > 0 {
 		return ErrStorageInUse
+	}
+	now := time.Now().Unix()
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM download_tickets WHERE storage_id = ? AND expires_at > ?`, id, now).Scan(&cnt); err != nil {
+		return err
+	}
+	if cnt > 0 {
+		return ErrStorageInUse
+	}
+	// 清理已终结的上传任务、已过期票据（含退还未使用配额）、指向已清理文件的直链和已物理删除的墓碑行，避免外键阻止删除空存储池。
+	if _, err := tx.ExecContext(ctx, `DELETE FROM upload_tasks WHERE storage_id = ? AND state IN ('done', 'error', 'cancelled')`, id); err != nil {
+		return err
+	}
+	if _, err := refundExpiredTicketsTx(ctx, tx, now, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM direct_links WHERE file_checksum IN (SELECT checksum FROM files WHERE storage_id = ? AND status = ?)`, id, FilePurged); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM files WHERE storage_id = ? AND status = ?`, id, FilePurged); err != nil {
+		return err
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM storage_backends WHERE id = ?`, id)
 	if err != nil {
@@ -240,14 +261,17 @@ func scanStorageBackend(s rowScanner) (StorageBackendRecord, error) {
 	var rec StorageBackendRecord
 	var driver, status, policy string
 	var isDef int
+	var quota, maxFile sql.NullInt64
 	err := s.Scan(
 		&rec.ID, &rec.Name, &driver, &status, &isDef, &rec.Priority,
-		&rec.QuotaBytes, &rec.MaxFileBytes, &rec.UploadChunkBytes, &rec.UploadConcurrency,
+		&quota, &maxFile, &rec.UploadChunkBytes, &rec.UploadConcurrency,
 		&rec.DownloadConcurrency, &policy, &rec.ConfigEncJSON, &rec.CreatedAt, &rec.UpdatedAt,
 	)
 	if err != nil {
 		return StorageBackendRecord{}, err
 	}
+	rec.QuotaBytes = fromNullInt64(quota)
+	rec.MaxFileBytes = fromNullInt64(maxFile)
 	rec.Driver = storage.Driver(driver)
 	rec.Status = storage.Status(status)
 	rec.DeliveryPolicy = storage.DeliveryPolicy(policy)

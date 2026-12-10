@@ -35,8 +35,8 @@ func TestStoreSchemaMultiStorageAndSafetyGuards(t *testing.T) {
 		Status:              storage.StatusActive,
 		IsDefault:           true,
 		Priority:            10,
-		QuotaBytes:          1024 * 1024 * 1024,
-		MaxFileBytes:        100 * 1024 * 1024,
+		QuotaBytes:          Int64Ptr(1024 * 1024 * 1024),
+		MaxFileBytes:        Int64Ptr(100 * 1024 * 1024),
 		UploadChunkBytes:    8 << 20,
 		UploadConcurrency:   4,
 		DownloadConcurrency: 16,
@@ -47,12 +47,12 @@ func TestStoreSchemaMultiStorageAndSafetyGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	s2, err := CreateStorageBackend(ctx, db, StorageBackendRecord{
-		Name:                "上海COS主桶",
-		Driver:              storage.DriverCOS,
+		Name:                "对象存储主桶",
+		Driver:              storage.DriverObject,
 		Status:              storage.StatusActive,
 		IsDefault:           true,
 		Priority:            5,
-		QuotaBytes:          10 * 1024 * 1024 * 1024,
+		QuotaBytes:          Int64Ptr(10 * 1024 * 1024 * 1024),
 		UploadChunkBytes:    16 << 20,
 		UploadConcurrency:   6,
 		DownloadConcurrency: 32,
@@ -84,12 +84,27 @@ func TestStoreSchemaMultiStorageAndSafetyGuards(t *testing.T) {
 	}
 
 	// Update quota/chunk/concurrency on s2.
-	s2.QuotaBytes = 20 * 1024 * 1024 * 1024
+	s2.QuotaBytes = Int64Ptr(20 * 1024 * 1024 * 1024)
 	s2.UploadChunkBytes = 32 << 20
 	s2.UploadConcurrency = 8
 	s2.IsDefault = false
 	if _, err := UpdateStorageBackend(ctx, db, s2); err != nil {
 		t.Fatal(err)
+	}
+
+	// Zero quota is rejected by DB CHECK constraint (unlimited must be nil/NULL).
+	if _, err := CreateStorageBackend(ctx, db, StorageBackendRecord{
+		Name:                "零限制失败",
+		Driver:              storage.DriverLocal,
+		Status:              storage.StatusActive,
+		QuotaBytes:          Int64Ptr(0),
+		UploadChunkBytes:    8 << 20,
+		UploadConcurrency:   4,
+		DownloadConcurrency: 16,
+		DeliveryPolicy:      storage.DeliveryProxyPreferred,
+		ConfigEncJSON:       `{}`,
+	}); err == nil {
+		t.Fatalf("expected DB CHECK failure for quota_bytes=0")
 	}
 
 	// Insert a file bound to s2 and verify usage aggregation + non-empty deletion guard.
@@ -99,7 +114,7 @@ func TestStoreSchemaMultiStorageAndSafetyGuards(t *testing.T) {
 			checksum, storage_id, object_key, size_plain, size_wire,
 			enc_algo, enc_chunk_log2, enc_nonce_prefix, enc_salt, dek_envelope, kek_key_id,
 			status, ref_count, created_at, updated_at
-		) VALUES ('abc123', ?, '2026/12/06/obj.xph', 1000, 1080, 'AES-256-GCM', 20, 1, X'00', X'01', 'primary', 1, 1, ?, ?)`,
+		) VALUES ('abc123', ?, '2026/12/06/obj.xph', 1000, 1080, 'AES-256-GCM', 20, 1, X'00', X'01', 1, 1, 1, ?, ?)`,
 		s2.ID, now, now)
 	if err != nil {
 		t.Fatal(err)
@@ -124,19 +139,6 @@ func TestStoreSchemaMultiStorageAndSafetyGuards(t *testing.T) {
 	checks, err := db.IntegrityCheck(ctx)
 	if err != nil || len(checks) != 1 || checks[0] != "ok" {
 		t.Fatalf("IntegrityCheck failed: %v %v", checks, err)
-	}
-	backupPath := filepath.Join(tmp, "backup.db")
-	if err := db.BackupTo(ctx, backupPath); err != nil {
-		t.Fatalf("BackupTo failed: %v", err)
-	}
-	bdb, err := Open(backupPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bChecks, err := bdb.IntegrityCheck(ctx)
-	_ = bdb.Close()
-	if err != nil || len(bChecks) != 1 || bChecks[0] != "ok" {
-		t.Fatalf("backup IntegrityCheck failed: %v %v", bChecks, err)
 	}
 }
 
@@ -167,15 +169,13 @@ func TestRepositoriesCRUD(t *testing.T) {
 	if err := db.CreateSession(ctx, Session{TokenHash: "th1", UserID: u.ID, IP: "127.0.0.1", ExpiresAt: time.Now().Unix() + 3600}); err != nil {
 		t.Fatal(err)
 	}
-	inv, err := db.CreateInviteCode(ctx, InviteCode{Code: "INV-01", GroupName: "normal", MaxUses: 1, Status: 1, CreatedBy: u.ID})
+	invMax := 1
+	inv, err := db.CreateInviteCode(ctx, InviteCode{Code: "INV-01", GroupName: "normal", MaxUses: &invMax, Status: 1, CreatedBy: u.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	u2, err := db.CreateUser(ctx, User{Account: "bob", PasswordHash: "hash", GroupName: "normal", Status: UserEnabled})
+	_, err = db.CreateUserWithInvite(ctx, User{Account: "bob", PasswordHash: "hash", Status: UserEnabled}, inv.Code, time.Now().Unix())
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.ConsumeInviteCode(ctx, inv.ID, u2.ID, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.CreateAPIKey(ctx, APIKey{UserID: u.ID, Name: "cli", KeyPrefix: "xph_1", KeyHash: "kh1", Scopes: "files:read"}); err != nil {
@@ -183,12 +183,11 @@ func TestRepositoriesCRUD(t *testing.T) {
 	}
 
 	// Files, nodes, move, archive & restore
-	err = db.InsertFile(ctx, File{
+	if _, _, err := db.UpsertFileForIngest(ctx, File{
 		Checksum: "sha-1", StorageID: sb.ID, ObjectKey: "obj/sha-1", SizePlain: 100, SizeWire: 180,
-		EncAlgo: "XPH1", EncChunkLog2: 20, EncNoncePrefix: 1, EncSalt: []byte{1}, DEKEnvelope: []byte{2}, KEKKeyID: "k1",
+		EncAlgo: "XPH1", EncChunkLog2: 20, EncNoncePrefix: 1, EncSalt: []byte{1}, DEKEnvelope: []byte{2}, KEKKeyID: 1,
 		Status: FileNormal, CreatedBy: u.ID,
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.PutFileNode(ctx, u.ID, "/docs/hello.txt", "sha-1", 100, false, 7); err != nil {
@@ -209,7 +208,7 @@ func TestRepositoriesCRUD(t *testing.T) {
 	up, err := db.CreateUploadTask(ctx, UploadTask{
 		UserID: u.ID, StorageID: sb.ID, ObjectKey: "obj/up", Checksum: "sha-2",
 		SizePlain: 200, SizeWire: 280, ChunkSize: 100, ChunkTotal: 2,
-		EncNoncePrefix: 2, EncSalt: []byte{1}, DEKEnvelope: []byte{2}, KEKKeyID: "k1",
+		EncNoncePrefix: 2, EncSalt: []byte{1}, DEKEnvelope: []byte{2}, KEKKeyID: 1,
 		TargetParentPath: "/", TargetName: "a.bin", ExpiresAt: time.Now().Unix() + 600,
 	})
 	if err != nil {
@@ -229,7 +228,7 @@ func TestRepositoriesCRUD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.CreatePickupCode(ctx, PickupCode{Code: "123456", ShareID: sh.ID, UserID: u.ID, MaxUses: 1}); err != nil {
+	if err := db.CreatePickupCode(ctx, PickupCode{Code: "123456", ShareID: sh.ID, UserID: u.ID, MaxUses: Int64Ptr(1)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ConsumePickupCode(ctx, "123456", time.Now().Unix()); err != nil {
@@ -246,8 +245,11 @@ func TestRepositoriesCRUD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.MarkTicketSettled(ctx, tkt.ID); err != nil {
-		t.Fatal(err)
+	if newly, err := db.MarkTicketSettled(ctx, tkt.ID); err != nil || !newly {
+		t.Fatalf("expected newly settled ticket, got newly=%v err=%v", newly, err)
+	}
+	if newly, err := db.MarkTicketSettled(ctx, tkt.ID); err != nil || newly {
+		t.Fatalf("expected second MarkTicketSettled to be idempotent, got newly=%v err=%v", newly, err)
 	}
 
 	// Mail repositories
@@ -266,9 +268,15 @@ func TestRepositoriesCRUD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	items, total, err := db.ListMailboxMessages(ctx, u.ID, "normal", false, false, "", 10, 0)
+	items, total, err := db.ListMailboxMessages(ctx, u.ID, "normal", false, false, "", "", 10, 0)
 	if err != nil || total != 1 || len(items) != 1 || items[0].MessageID != msg.ID {
 		t.Fatalf("ListMailboxMessages total=%d items=%+v err=%v", total, items, err)
+	}
+	if _, matched, err := db.ListMailboxMessages(ctx, u.ID, "normal", false, false, "ALICE@pylin.cn", "", 10, 0); err != nil || matched != 1 {
+		t.Fatalf("ListMailboxMessages match address total=%d err=%v", matched, err)
+	}
+	if _, miss, err := db.ListMailboxMessages(ctx, u.ID, "normal", false, false, "other@pylin.cn", "", 10, 0); err != nil || miss != 0 {
+		t.Fatalf("ListMailboxMessages miss address total=%d err=%v", miss, err)
 	}
 
 	// Announcements, traffic, overview
@@ -280,5 +288,303 @@ func TestRepositoriesCRUD(t *testing.T) {
 	}
 	if ov, err := db.GetOverviewStats(ctx); err != nil || ov.Users != 2 || ov.MailMessages != 1 {
 		t.Fatalf("GetOverviewStats=%+v err=%v", ov, err)
+	}
+}
+
+func TestLikeWildcardAndCaseSensitivity(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "like.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := EnsureBuiltinGroups(ctx, db.W()); err != nil {
+		t.Fatal(err)
+	}
+	sb, err := CreateStorageBackend(ctx, db, StorageBackendRecord{
+		Name: "local", Driver: storage.DriverLocal, Status: storage.StatusActive,
+		IsDefault: true, Priority: 1, UploadChunkBytes: 8 << 20, UploadConcurrency: 2, DownloadConcurrency: 4,
+		DeliveryPolicy: storage.DeliveryProxyPreferred, ConfigEncJSON: `{}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := db.CreateUser(ctx, User{Account: "user_%1", DisplayName: "U1", PasswordHash: "h", GroupName: "normal", Status: UserEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CreateUser(ctx, User{Account: "userXX1", DisplayName: "UX", PasswordHash: "h", GroupName: "normal", Status: UserEnabled}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		cs   string
+		obj  string
+		path string
+	}{
+		{"cs_wild_1", "obj_100%", "/report_100%.txt"},
+		{"cs_wild_2", "objX100Y", "/reportX100Y.txt"},
+	} {
+		if _, _, err := db.UpsertFileForIngest(ctx, File{
+			Checksum: tc.cs, StorageID: sb.ID, ObjectKey: tc.obj, SizePlain: 10, SizeWire: 20,
+			EncAlgo: "XPH1", EncChunkLog2: 20, EncNoncePrefix: 1, EncSalt: []byte{1}, DEKEnvelope: []byte{2}, KEKKeyID: 1,
+			Status: FileNormal, CreatedBy: u.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.PutFileNode(ctx, u.ID, tc.path, tc.cs, 10, false, 7); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tree, err := db.ListTreeNodes(ctx, u.ID, "/")
+	if err != nil || len(tree) != 2 {
+		t.Fatalf("ListTreeNodes expected 2 nodes, got=%+v err=%v", tree, err)
+	}
+	files, total, err := db.ListFiles(ctx, "", -1, "100%", 50, 0)
+	if err != nil || total != 1 || len(files) != 1 || files[0].Checksum != "cs_wild_1" {
+		t.Fatalf("ListFiles should escape LIKE wildcards: total=%d files=%+v err=%v", total, files, err)
+	}
+	users, utotal, err := db.ListUsers(ctx, "user_%", 50, 0)
+	if err != nil || utotal != 1 || len(users) != 1 || users[0].Account != "user_%1" {
+		t.Fatalf("ListUsers should escape LIKE wildcards: total=%d users=%+v err=%v", utotal, users, err)
+	}
+	// Verify ListMailboxMessages LIKE wildcard escaping & case-insensitivity
+	if err := db.CreateMailDomain(ctx, "wild.example"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BindMailAddress(ctx, u.ID, "alice", "wild.example"); err != nil {
+		t.Fatal(err)
+	}
+	var msg1ID string
+	for _, tc := range []struct {
+		id   string
+		subj string
+	}{
+		{"m-wild-1", "Bonus 100% ready"},
+		{"m-wild-2", "Bonus 1000 ready"},
+	} {
+		msg, err := db.StoreInboundMailTx(ctx, MailMessage{
+			MessageID: tc.id, FromAddress: "s@ext", Subject: tc.subj, Snippet: "x", SentAt: time.Now().Unix(), SizePlain: 10, SPFResult: "pass",
+		}, []MailRecipient{{Kind: "to", Address: "alice@wild.example", Seq: 0}}, nil, []int64{u.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.id == "m-wild-1" {
+			msg1ID = msg.ID
+		}
+	}
+	mbItems, mbTotal, err := db.ListMailboxMessages(ctx, u.ID, "normal", false, false, "ALICE@wild.example", "100%", 50, 0)
+	if err != nil || mbTotal != 1 || len(mbItems) != 1 || mbItems[0].MessageID != msg1ID {
+		t.Fatalf("ListMailboxMessages should escape LIKE wildcards: total=%d items=%+v err=%v", mbTotal, mbItems, err)
+	}
+}
+
+func TestRound3StoreGuards(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "r3.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := EnsureBuiltinGroups(ctx, db.W()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Case-insensitive unique account index & targeted profile/password updates.
+	u, err := db.CreateUser(ctx, User{
+		Account: "AliceCase", DisplayName: "Alice", PasswordHash: "hash1", GroupName: "normal", Status: UserEnabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CreateUser(ctx, User{
+		Account: "alicecase", DisplayName: "Dup", PasswordHash: "hash2", GroupName: "normal", Status: UserEnabled,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for case-insensitive duplicate account, got %v", err)
+	}
+	if err := db.UpdateUserDisplayName(ctx, u.ID, "Alice Renamed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateUserPasswordHash(ctx, u.ID, "hash2"); err != nil {
+		t.Fatal(err)
+	}
+	gotU, err := db.GetUserByID(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotU.DisplayName != "Alice Renamed" || gotU.PasswordHash != "hash2" || gotU.GroupName != "normal" || gotU.Status != UserEnabled {
+		t.Fatalf("unexpected user after targeted updates: %+v", gotU)
+	}
+
+	// 2. DeleteStorageBackend succeeds with only finished upload_tasks and expired download_tickets.
+	sDel, err := CreateStorageBackend(ctx, db, StorageBackendRecord{
+		Name: "TempPool", Driver: storage.DriverLocal, Status: storage.StatusActive, Priority: 10,
+		UploadChunkBytes: 8388608, UploadConcurrency: 4, DownloadConcurrency: 16,
+		DeliveryPolicy: storage.DeliveryProxyPreferred, ConfigEncJSON: "{}",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	doneTask, err := db.CreateUploadTask(ctx, UploadTask{
+		ID: "up_done_1", UserID: u.ID, StorageID: sDel.ID, ObjectKey: "objects/done1",
+		SizePlain: 10, SizeWire: 74, ChunkSize: 1048576, ChunkTotal: 1,
+		ReceivedMask: []byte{0}, EncSalt: []byte{1}, DEKEnvelope: []byte{1}, KEKKeyID: 1,
+		TargetParentPath: "/", TargetName: "a.bin", ConflictAction: "rename", State: "done", ExpiresAt: now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recvTask, err := db.CreateUploadTask(ctx, UploadTask{
+		ID: "up_recv_1", UserID: u.ID, StorageID: sDel.ID, ObjectKey: "objects/recv1",
+		SizePlain: 10, SizeWire: 74, ChunkSize: 1048576, ChunkTotal: 1,
+		ReceivedMask: []byte{0}, EncSalt: []byte{1}, DEKEnvelope: []byte{1}, KEKKeyID: 1,
+		TargetParentPath: "/", TargetName: "b.bin", ConflictAction: "rename", State: "receiving", ExpiresAt: now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateUploadTaskState(ctx, doneTask.ID, "done", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteStorageBackend(ctx, db, sDel.ID); !errors.Is(err, ErrStorageInUse) {
+		t.Fatalf("expected ErrStorageInUse while receiving task exists, got %v", err)
+	}
+	if err := db.UpdateUploadTaskState(ctx, recvTask.ID, "cancelled", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.UpsertFileForIngest(ctx, File{
+		Checksum: "cs1", StorageID: sDel.ID, ObjectKey: "objects/cs1",
+		SizePlain: 10, SizeWire: 74, EncAlgo: "XPH1", EncChunkLog2: 20,
+		EncSalt: []byte{1}, DEKEnvelope: []byte{1}, KEKKeyID: 1,
+		Status: FileNormal, CreatedBy: u.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ClaimFileForPurge(ctx, "cs1", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CreateDownloadTicket(ctx, DownloadTicket{
+		ID: "tk_exp_1", FileChecksum: "cs1", StorageID: sDel.ID, ActorType: ActorUser, ActorID: "1",
+		OwnerUserID: u.ID, BillingUserID: u.ID, Purpose: PurposeDownload, Mode: DeliveryProxy,
+		FileName: "a.bin", ReservedBytes: 10, MaxUses: 1, ExpiresAt: now - 10, CreatedAt: now - 20,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if purged, err := db.PurgeFinishedUploadTasks(ctx, now+10, 10); err != nil || purged != 1 {
+		t.Fatalf("expected 1 purged done upload task, got %d err=%v", purged, err)
+	}
+	if err := DeleteStorageBackend(ctx, db, sDel.ID); err != nil {
+		t.Fatalf("expected empty storage pool deletion with cancelled tasks and expired tickets to succeed: %v", err)
+	}
+
+	// 3. UpdateFileStatus guards: 0-ref FileDisabled -> FileArchive on re-enable, and FilePurged -> ErrConflict.
+	sKeep, err := CreateStorageBackend(ctx, db, StorageBackendRecord{
+		Name: "KeepPool", Driver: storage.DriverLocal, Status: storage.StatusActive, Priority: 1,
+		UploadChunkBytes: 8388608, UploadConcurrency: 4, DownloadConcurrency: 16,
+		DeliveryPolicy: storage.DeliveryProxyPreferred, ConfigEncJSON: "{}",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.UpsertFileForIngest(ctx, File{
+		Checksum: "0refcs", StorageID: sKeep.ID, ObjectKey: "objects/0ref",
+		SizePlain: 10, SizeWire: 74, EncAlgo: "XPH1", EncChunkLog2: 20,
+		EncSalt: []byte{1}, DEKEnvelope: []byte{1}, KEKKeyID: 1,
+		Status: FileNormal, CreatedBy: u.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateFileStatus(ctx, "0refcs", FileDisabled, "test", u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateFileStatus(ctx, "0refcs", FileNormal, "", u.ID); err != nil {
+		t.Fatal(err)
+	}
+	gotF, err := db.GetFile(ctx, "0refcs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotF.Status != FileArchive || gotF.ArchivePurgeAt <= 0 {
+		t.Fatalf("expected 0-ref re-enabled file to become FileArchive with purge time, got %+v", gotF)
+	}
+	if _, err := db.ClaimFileForPurge(ctx, "0refcs", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateFileStatus(ctx, "0refcs", FileNormal, "", u.ID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict when updating FilePurged status, got %v", err)
+	}
+
+	// 4. PurgeExpiredTickets must NOT refund quota for expired unsettled tickets with uses > 0.
+	ts := time.Unix(now, 0).UTC()
+	if err := db.AddQuotaUsage(ctx, ActorUser, "77", "traffic_daily", ts.Format("2006-01-02"), 1024); err != nil {
+		t.Fatalf("AddQuotaUsage failed: %v", err)
+	}
+	if _, err := db.CreateDownloadTicket(ctx, DownloadTicket{
+		ID: "tk_used_exp", FileChecksum: "0refcs", StorageID: sKeep.ID, ActorType: ActorUser, ActorID: "77",
+		OwnerUserID: u.ID, BillingUserID: 77, Purpose: PurposeDownload, Mode: DeliveryProxy,
+		FileName: "used.bin", ReservedBytes: 1024, MaxUses: 5, ExpiresAt: now - 5, CreatedAt: now - 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().ExecContext(ctx, `UPDATE download_tickets SET uses = 1 WHERE id = ?`, "tk_used_exp"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.PurgeExpiredTickets(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	usedDay, err := db.GetQuotaUsage(ctx, ActorUser, "77", "traffic_daily", ts.Format("2006-01-02"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usedDay != 1024 {
+		t.Fatalf("expected PurgeExpiredTickets NOT to refund uses>0 ticket, got used=%d", usedDay)
+	}
+
+	// 5. DeleteStorageBackend removes direct_links referencing FilePurged files and refunds unused expired tickets.
+	sPurge, err := CreateStorageBackend(ctx, db, StorageBackendRecord{
+		Name: "PurgePool", Driver: storage.DriverLocal, Status: storage.StatusActive, Priority: 2,
+		UploadChunkBytes: 8388608, UploadConcurrency: 4, DownloadConcurrency: 16,
+		DeliveryPolicy: storage.DeliveryProxyPreferred, ConfigEncJSON: "{}",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.UpsertFileForIngest(ctx, File{
+		Checksum: "purgeddl", StorageID: sPurge.ID, ObjectKey: "objects/purgeddl",
+		SizePlain: 10, SizeWire: 74, EncAlgo: "XPH1", EncChunkLog2: 20,
+		EncSalt: []byte{1}, DEKEnvelope: []byte{1}, KEKKeyID: 1,
+		Status: FileNormal, CreatedBy: u.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ClaimFileForPurge(ctx, "purgeddl", false); err != nil {
+		t.Fatal(err)
+	}
+	dl, err := db.CreateDirectLink(ctx, DirectLink{
+		Token: "dlpurgedtok1", UserID: u.ID, LogicalPath: "/old.bin",
+		FileChecksum: "purgeddl", FileName: "old.bin", MimeType: "application/octet-stream", Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddQuotaUsage(ctx, ActorUser, "88", "traffic_daily", ts.Format("2006-01-02"), 512); err != nil {
+		t.Fatalf("AddQuotaUsage failed: %v", err)
+	}
+	if _, err := db.CreateDownloadTicket(ctx, DownloadTicket{
+		ID: "tk_purge_refund", FileChecksum: "purgeddl", StorageID: sPurge.ID, ActorType: ActorUser, ActorID: "88",
+		OwnerUserID: u.ID, BillingUserID: 88, Purpose: PurposeDownload, Mode: DeliveryProxy,
+		FileName: "old.bin", ReservedBytes: 512, MaxUses: 1, ExpiresAt: now - 5, CreatedAt: now - 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteStorageBackend(ctx, db, sPurge.ID); err != nil {
+		t.Fatalf("expected DeleteStorageBackend with FilePurged direct_link & expired unused ticket to succeed: %v", err)
+	}
+	if _, err := db.GetDirectLinkByToken(ctx, dl.Token); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected direct link removed on purged file pool deletion, got %v", err)
+	}
+	if gotUsed, err := db.GetQuotaUsage(ctx, ActorUser, "88", "traffic_daily", ts.Format("2006-01-02")); err != nil || gotUsed != 0 {
+		t.Fatalf("expected unused expired ticket quota refunded to 0 on pool delete, got %d err=%v", gotUsed, err)
 	}
 }

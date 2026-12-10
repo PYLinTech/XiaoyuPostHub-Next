@@ -29,7 +29,6 @@ type Supervisor struct {
 	mu         sync.Mutex
 	runningKey string // 当前实际在跑的配置指纹；空串表示未运行
 	srv        *Server
-	ln         net.Listener
 	serveDone  chan struct{}
 	listen     func(addr string) (net.Listener, error)
 }
@@ -52,6 +51,19 @@ func (sup *Supervisor) Reconcile(ctx context.Context, d Desired) error {
 	sup.mu.Lock()
 	defer sup.mu.Unlock()
 
+	if sup.srv != nil && sup.serveDone != nil {
+		select {
+		case <-sup.serveDone:
+			shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = sup.srv.Shutdown(shutdownCtx)
+			cancel()
+			sup.srv = nil
+			sup.serveDone = nil
+			sup.runningKey = ""
+		default:
+		}
+	}
+
 	target := ""
 	if d.Enabled && d.Listen != "" {
 		target = desiredKey(d)
@@ -64,9 +76,14 @@ func (sup *Supervisor) Reconcile(ctx context.Context, d Desired) error {
 	if sup.srv != nil {
 		shutdownCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		_ = sup.srv.Shutdown(shutdownCtx)
+		if sup.serveDone != nil {
+			select {
+			case <-sup.serveDone:
+			case <-shutdownCtx.Done():
+			}
+		}
 		cancel()
 		sup.srv = nil
-		sup.ln = nil
 		sup.serveDone = nil
 	}
 	sup.runningKey = ""
@@ -90,7 +107,6 @@ func (sup *Supervisor) Reconcile(ctx context.Context, d Desired) error {
 		close(done)
 	}()
 	sup.srv = srv
-	sup.ln = ln
 	sup.serveDone = done
 	sup.runningKey = target
 	return nil
@@ -102,7 +118,6 @@ func (sup *Supervisor) Close(ctx context.Context) error {
 	srv := sup.srv
 	done := sup.serveDone
 	sup.srv = nil
-	sup.ln = nil
 	sup.serveDone = nil
 	sup.runningKey = ""
 	sup.mu.Unlock()
@@ -114,7 +129,11 @@ func (sup *Supervisor) Close(ctx context.Context) error {
 		return err
 	}
 	if done != nil {
-		<-done
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	return nil
 }

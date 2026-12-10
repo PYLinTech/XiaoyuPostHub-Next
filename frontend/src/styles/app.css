@@ -1,41 +1,1531 @@
-@import "tailwindcss";
-@import "flowbite-vue/index.css";
-@import "flowbite-vue/tailwind.css";
-@import "./remixicon.css";
+@import "./tokens.css";
 
-@custom-variant dark (&:where(.dark, .dark *));
+/* ---------------------------------------------------------------- 基础 */
 
-@layer base {
-  html,
-  body {
-    height: 100%;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
-      "Microsoft YaHei", "Source Han Sans SC", "Noto Sans CJK SC", sans-serif;
-  }
-
-  button {
-    cursor: pointer;
-  }
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
 }
 
-.thin-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+html,
+body,
+#app {
+  height: 100%;
 }
-.thin-scroll::-webkit-scrollbar {
+
+body {
+  margin: 0;
+  background: var(--c-bg);
+  color: var(--c-text);
+  font-family: var(--font-sans);
+  font-size: var(--fs-base);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  text-size-adjust: 100%;
+}
+
+/* 弹窗打开时锁住背景滚动。
+ *
+ * 用类名而不是内联 style：内联的 overflow 会盖掉别处对 body 的设置，
+ * 而"关掉内层弹窗却把外层也解锁了"这类问题的根因是没计数——AppModal
+ * 自己维护引用计数，只有计数归零才摘掉这个类。 */
+body.modal-open {
+  overflow: hidden;
+}
+
+h1,
+h2,
+h3,
+h4,
+p,
+figure {
+  margin: 0;
+}
+
+a {
+  color: var(--c-accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+code,
+kbd,
+.mono {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: var(--c-accent-weak);
+}
+
+/* 全局自定义滚动条（默认替换浏览器原生样式；.ovscroll 容器继续隐藏原生条由 OverlayScrollTrack 接管） */
+*::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
-.thin-scroll::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.35);
-  border-radius: 9999px;
-}
-.thin-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.55);
+
+*::-webkit-scrollbar-track {
+  background: transparent;
 }
 
-.drag-drop-active {
-  outline: 2px dashed #2563eb;
-  outline-offset: -4px;
-  background-color: rgba(37, 99, 235, 0.05);
+*::-webkit-scrollbar-thumb {
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--c-text-muted) 42%, transparent);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--c-text-muted) 72%, transparent);
+}
+
+*::-webkit-scrollbar-thumb:active {
+  background: color-mix(in srgb, var(--c-text-muted) 88%, transparent);
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--c-text-muted) 48%, transparent) transparent;
+  }
+}
+
+/* ---------------------------------------------------------------- 布局骨架 */
+
+/* 壳自己占满视口、不滚动：滚动的是顶栏下面那块内容区，
+   自绘滚动条因此只附着在那块区域上。 */
+.shell {
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.shell__sidebar {
+  background: var(--c-surface);
+  border-right: 1px solid var(--c-border);
+  display: flex;
+  flex-direction: column;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  padding-bottom: var(--sp-4);
+  /* 壳不滚动：品牌区与底部账号区固定，只有中间的菜单层滚动。
+     指示条挂在 .shell__sidebar-mid（滚动层的兄弟）上——放进滚动容器的话，
+     绝对定位子元素会跟着内容一起被滚走，位置永远对不上实际滚动。 */
+}
+
+/* 菜单滚动层的定位壳：flex 撑满品牌区与底部区之间，同时作为指示条的
+   包含块——指示条的活动范围就只有真正在滚的这一段。 */
+.shell__sidebar-mid {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+/* 滚动层：只装菜单；原生滚动条隐藏，滚动由自绘指示条表达。 */
+.shell__sidebar-scroll {
+  height: 100%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  scrollbar-width: none;
+}
+
+.shell__sidebar-scroll::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
+.shell__main {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 内容区是唯一的纵向滚动容器（壳自己不滚）。宽度上限与内边距因此挂在内层
+   包装上，而不是滚动容器本身——否则窄栏居中时自绘滚动条会飘在屏幕中间。
+   外面这层只负责给滑块定位（见"自绘滚动条"一节），自己不滚。 */
+.shell__scroll {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.shell__content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  width: 100%;
+}
+
+.shell__content > .route-anim {
+  width: 100%;
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: var(--sp-5) var(--sp-4) var(--sp-10);
+}
+
+/* 全画布工作区：铺满视口剩余空间，页面自己管理内部滚动条与分栏。 */
+.shell--workspace .shell__scroll {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.shell--workspace .shell__content {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.shell--workspace .shell__content > .route-anim {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 窄屏：侧栏变成抽屉，内容占满。 */
+@media (max-width: 760px) {
+  .shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .shell__sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(80vw, var(--sidebar-w));
+    height: 100dvh;
+    z-index: var(--z-drawer);
+    transform: translateX(-100%);
+    visibility: hidden;
+    pointer-events: none;
+    box-shadow: none;
+    transition: transform 0.2s ease, visibility 0.2s ease;
+  }
+
+  .shell__sidebar--open {
+    transform: translateX(0);
+    visibility: visible;
+    pointer-events: auto;
+    box-shadow: var(--shadow-lg);
+  }
+
+  .shell__content > .route-anim {
+    padding: var(--sp-4) var(--sp-3) var(--sp-10);
+  }
+
+  .shell--workspace .shell__content > .route-anim {
+    padding: 0;
+  }
+}
+
+.scrim {
+  position: fixed;
+  inset: 0;
+  background: rgba(16, 24, 40, 0.45);
+  z-index: var(--z-scrim);
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+@media (min-width: 761px) {
+  .scrim {
+    display: none;
+  }
+}
+
+/* ---------------------------------------------------------------- 通用排版 */
+
+.page-head__title {
+  font-size: var(--fs-xl);
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.muted {
+  color: var(--c-text-muted);
+}
+
+.faint {
+  color: var(--c-text-faint);
+}
+
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ---------------------------------------------------------------- 容器 */
+
+.card {
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-sm);
+}
+
+.card__body {
+  padding: var(--sp-4);
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.row--between {
+  justify-content: space-between;
+}
+
+.row--end {
+  justify-content: flex-end;
+}
+
+.spacer {
+  flex: 1;
+}
+
+/* ------------------------------------------------------ 自绘滚动条 */
+
+/* 原生滚动条（系统"始终显示"时）会占掉一条宽度、样式也跟着系统走，所以站内滚动
+   容器都把它藏掉，改由 useOverlayScroll 定位一条浮在内容上的滑块。
+
+   轨道不能挂在滚动容器里：绝对定位的盒子跟着内容一起滚，一滚就跑出可视区。
+   所以外面再包一层不滚动的宿主（.ovscroll-layer）提供定位上下文，轨道的高度
+   就等于滚动视口——只覆盖真正滚动的那块区域，不跨到顶栏，也不占内容宽度。 */
+
+.ovscroll-layer {
+  position: relative;
+}
+
+.ovscroll {
+  scrollbar-width: none;
+}
+
+.ovscroll::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
+.ovscroll__track {
+  position: absolute;
+  z-index: 5;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+  /* 只让滑块接事件，轨道本身不挡内容。 */
+  pointer-events: none;
+}
+
+.ovscroll__track--on {
+  opacity: 1;
+}
+
+.ovscroll__track--y {
+  top: 0;
+  bottom: 0;
+  right: 2px;
+  width: 6px;
+}
+
+.ovscroll__track--x {
+  left: 0;
+  right: 0;
+  bottom: 2px;
+  height: 6px;
+}
+
+.ovscroll-layer--y > .ovscroll__track {
+  top: 0;
+  bottom: 0;
+  right: 1px;
+  width: 6px;
+}
+
+.ovscroll__thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--c-text-muted) 55%, transparent);
+  pointer-events: auto;
+  cursor: grab;
+  transition: background-color 0.12s ease;
+}
+
+.ovscroll__thumb:hover {
+  background: color-mix(in srgb, var(--c-text-muted) 80%, transparent);
+}
+
+.ovscroll__thumb:active {
+  cursor: grabbing;
+}
+
+.ovscroll__track--y > .ovscroll__thumb,
+.ovscroll-layer--y .ovscroll__thumb {
+  right: 0;
+}
+
+.ovscroll__track--x > .ovscroll__thumb {
+  bottom: 0;
+}
+
+/* ---------------------------------------------------------------- 按钮 */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  min-height: 34px;
+  padding: 0 var(--sp-4);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--c-border-strong);
+  background: var(--c-surface);
+  color: var(--c-text);
+  font-size: var(--fs-sm);
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--c-hover);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn--primary {
+  background: var(--c-accent);
+  border-color: var(--c-accent);
+  color: #fff;
+}
+
+.btn--primary:hover:not(:disabled) {
+  background: var(--c-accent-hover);
+  border-color: var(--c-accent-hover);
+}
+
+.btn--danger {
+  background: var(--c-danger);
+  border-color: var(--c-danger);
+  color: #fff;
+}
+
+.btn--danger:hover:not(:disabled) {
+  background: var(--c-danger-hover);
+  border-color: var(--c-danger-hover);
+}
+
+.btn--ghost {
+  border-color: transparent;
+  background: transparent;
+}
+
+.btn--ghost:hover:not(:disabled) {
+  background: var(--c-hover);
+}
+
+.btn--sm {
+  height: var(--control-h-sm);
+  min-height: var(--control-h-sm);
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-xs);
+}
+
+/* 小号按钮里的转圈跟着小号图标（14px）走：用默认的 16px 会把按钮撑宽 2px，
+   "图标 ⇄ 转圈"一切换，同一排按钮就整体抖一下。 */
+.btn--sm .spinner {
+  width: 14px;
+  height: 14px;
+}
+
+.btn--block {
+  width: 100%;
+}
+
+@media (max-width: 640px) and (pointer: coarse) {
+  .btn {
+    min-height: var(--tap);
+  }
+
+  /* sm 按钮不吃上面的触摸目标高度：它和同一排的输入框共用 --control-h-sm，
+     这条必须排在 .btn 之后，否则两者就差一截（一行里一高一低）。 */
+  .btn--sm {
+    height: var(--control-h-sm);
+    min-height: var(--control-h-sm);
+  }
+}
+
+/* 图标工具按钮：侧栏底部（公告、主题）这类只有图标的小按钮。 */
+.toolbtn {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--c-text-faint);
+  cursor: pointer;
+}
+
+/* 悬停只变图标颜色，不铺灰底：侧栏里"安静的图标按钮"多，
+   每个都浮起一块底色会显得躁。 */
+.toolbtn:hover {
+  color: var(--c-text);
+}
+
+/* ---------------------------------------------------------------- 表单 */
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.field__label {
+  font-size: var(--fs-sm);
+  font-weight: 550;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.field__hint {
+  color: var(--c-text-muted);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+
+.field__error {
+  color: var(--c-danger);
+  font-size: var(--fs-xs);
+}
+
+.input,
+.textarea {
+  display: block;
+  width: 100%;
+  min-height: 38px;
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--c-border-strong);
+  background: var(--c-surface);
+  font-size: var(--fs-base);
+  line-height: 1.4;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.input {
+  height: 38px;
+}
+
+.input.mono {
+  font-size: var(--fs-base);
+  line-height: 1.4;
+}
+
+.input::placeholder,
+.textarea::placeholder {
+  color: var(--c-text-faint);
+  opacity: 1;
+}
+
+.input::-ms-reveal,
+.input::-ms-clear {
+  display: none;
+}
+
+.input:hover:not(:disabled):not(:focus),
+.textarea:hover:not(:disabled):not(:focus) {
+  border-color: color-mix(in srgb, var(--c-text) 24%, var(--c-border-strong));
+}
+
+.input:focus,
+.textarea:focus {
+  outline: none;
+  border-color: var(--c-accent);
+  box-shadow: none;
+}
+
+.input:disabled,
+.textarea:disabled {
+  background: var(--c-surface-sunken);
+  color: var(--c-text-muted);
+  cursor: not-allowed;
+}
+
+.input-reveal {
+  position: relative;
+  display: block;
+}
+
+.input-reveal .input {
+  padding-right: 40px;
+}
+
+.input-reveal__btn {
+  position: absolute;
+  z-index: 1;
+  top: 50%;
+  right: 5px;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--c-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.input-reveal__btn:hover {
+  background: var(--c-hover);
+  color: var(--c-text);
+}
+
+.input-reveal__btn:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 1px;
+}
+
+.textarea {
+  height: auto;
+  min-height: 96px;
+  padding: var(--sp-2) var(--sp-3);
+  resize: vertical;
+  line-height: 1.6;
+}
+
+@media (max-width: 640px) and (pointer: coarse) {
+  .input {
+    height: var(--tap);
+    min-height: var(--tap);
+    font-size: 16px; /* 小于 16px 会让 iOS 在聚焦时自动放大页面。 */
+  }
+  .textarea {
+    min-height: 96px;
+    font-size: 16px;
+  }
+}
+
+/* 自定义勾选框：接管原生外观，勾选态 = 强调色底 + 反色对勾。
+   对勾用 clip-path 画而不是字符，任何字体环境下形状一致；
+   :indeterminate（全选半选）用横杠表达。 */
+input[type="checkbox"] {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border: 1.5px solid var(--c-border-strong);
+  border-radius: calc(var(--r-sm) / 2);
+  background: var(--c-surface);
+  cursor: pointer;
+  flex: none;
+  display: inline-grid;
+  place-content: center;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+input[type="checkbox"]::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  background: var(--c-text-inverse);
+  clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
+  transform: scale(0);
+  transition: transform 0.1s ease;
+}
+
+input[type="checkbox"]:hover:not(:disabled) {
+  border-color: var(--c-accent);
+}
+
+input[type="checkbox"]:checked,
+input[type="checkbox"]:indeterminate {
+  background: var(--c-accent);
+  border-color: var(--c-accent);
+}
+
+input[type="checkbox"]:checked::before {
+  transform: scale(1);
+}
+
+input[type="checkbox"]:indeterminate::before {
+  transform: scale(1);
+  clip-path: polygon(0 42%, 100% 42%, 100% 58%, 0 58%);
+}
+
+input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 2px;
+}
+
+input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ---------------------------------------------------------------- 徽标 */
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 1px var(--sp-2);
+  border-radius: var(--r-pill);
+  font-size: var(--fs-xs);
+  font-weight: 550;
+  background: var(--c-surface-sunken);
+  color: var(--c-text-muted);
+  white-space: nowrap;
+}
+
+.badge--accent {
+  background: var(--c-accent-weak);
+  color: var(--c-accent);
+}
+
+.badge--danger {
+  background: var(--c-danger-weak);
+  color: var(--c-danger);
+}
+
+.badge--success {
+  background: var(--c-success-weak);
+  color: var(--c-success);
+}
+
+.badge--warn {
+  background: var(--c-warn-weak);
+  color: var(--c-warn);
+}
+
+/* ---------------------------------------------------------------- 弹窗 */
+
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-4);
+}
+
+.modal__backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(16, 24, 40, 0.5);
+  border: 0;
+  padding: 0;
+}
+
+.modal__panel {
+  position: relative;
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-lg);
+  width: min(560px, 100%);
+  max-height: min(88dvh, 900px);
+  display: flex;
+  flex-direction: column;
+}
+
+.modal__panel--wide {
+  width: min(880px, 100%);
+}
+
+/* 面板是 tabindex="-1" 的兜底落点：弹窗打开时由脚本聚焦，好让键盘用户
+   从弹窗内部开始 Tab。但那不是一次用户发起的聚焦，画出整圈描边只会让人
+   以为整个弹窗被选中了。真正的键盘入口（标题、关闭按钮、输入框）仍照常
+   显示 :focus-visible 描边。 */
+.modal__panel:focus {
+  outline: none;
+}
+
+/* 小窗：比普通弹窗更紧凑（更窄、上限更矮），给"随手看一眼"的内容用，
+   不把大半屏占掉。 */
+.modal__panel--compact {
+  width: min(440px, 100%);
+  max-height: min(76dvh, 620px);
+}
+
+.modal__head {
+  padding: var(--sp-4) var(--sp-5);
+  border-bottom: 1px solid var(--c-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+
+/* 右上角那一组：标题之外的操作与关闭按钮。标题允许被挤压，这组不换行。 */
+.modal__head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+}
+
+.modal__title {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-md);
+  font-weight: 620;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modal__close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--c-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.modal__close:hover:not(:disabled) {
+  background: var(--c-hover);
+  color: var(--c-text);
+}
+
+.modal__close:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.modal__body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  padding: var(--sp-5);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.modal__foot {
+  padding: var(--sp-3) var(--sp-5);
+  border-top: 1px solid var(--c-border);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+/* 窄屏不再切贴底抽屉：表单、查看器、确认框一律保持居中。滚动着的下半屏里
+   填长表单很难受，而且"换个视口换一副形态"本身就是不一致。正文超高时在
+   .modal__body 里滚动。 */
+@media (max-width: 640px) {
+  .modal {
+    padding: var(--sp-3);
+  }
+
+  .modal__panel {
+    max-height: 94dvh;
+  }
+}
+
+/* 正文宿主：夹在头部与底栏之间、占据面板剩余高度。正文在里面滚，
+   自绘滑块的轨道贴着宿主（见"自绘滚动条"一节），只覆盖正文这一段。 */
+.modal__bodywrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+/* ---------------------------------------------------------------- 提示 */
+
+/* 全局通知：顶部居中，一次只显示一条。
+   锚层铺满整宽但不接收指针事件，提示短暂悬浮在顶栏上方也不会挡住底下的点击。 */
+.toast-anchor {
+  position: fixed;
+  top: var(--sp-3);
+  left: 0;
+  right: 0;
+  z-index: var(--z-toast);
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.toast-anchor .toast {
+  pointer-events: auto;
+  max-width: min(480px, calc(100vw - 32px));
+}
+
+/* 新到顶掉旧条：旧条上隐、新条落下，out-in 保证任意时刻最多一条。
+   进入比离开略长一档，离开要快得不构成等待。 */
+.toast-enter-active {
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+
+.toast-leave-active {
+  transition: opacity 0.09s ease, transform 0.09s ease;
+}
+
+.toast-enter-from,
+.toast-leave-to {
+  opacity: 0;
+  transform: translateY(-10px);
+}
+
+/* 通知本体：悬浮在内容上方的独立小卡。语义色由图标芯片承担，
+   不用左色条——顶部居中的浮条就在正文视线里，色条显得突兀。 */
+.toast {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-md);
+  font-size: var(--fs-sm);
+}
+
+.toast__icon {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--c-accent-weak);
+  color: var(--c-accent);
+}
+
+.toast--success .toast__icon {
+  background: var(--c-success-weak);
+  color: var(--c-success);
+}
+
+.toast--error .toast__icon {
+  background: var(--c-danger-weak);
+  color: var(--c-danger);
+}
+
+.toast__body {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+  padding: var(--sp-1) 0;
+}
+
+/* 副行：通用标题之下那条"具体原因"。
+   错误提示接上后端 detail 后，这里可能是一句较长的中文说明——
+   body 上的 min-width/word-break 保证它在 480px 宽度内换行而不是撑破。 */
+.toast__detail {
+  margin-top: 2px;
+  color: var(--c-text-faint);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+
+.toast__close {
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--c-text-faint);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.toast__close:hover {
+  background: var(--c-hover);
+  color: var(--c-text);
+}
+
+/* ---------------------------------------------------------------- 进度 */
+
+.progress {
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--c-surface-sunken);
+  overflow: hidden;
+}
+
+.progress__bar {
+  height: 100%;
+  background: var(--c-accent);
+  transition: width 0.2s ease;
+}
+
+.progress__bar--indeterminate {
+  width: 40%;
+  animation: slide 1.2s ease-in-out infinite;
+}
+
+@keyframes slide {
+  0% {
+    margin-left: -40%;
+  }
+  100% {
+    margin-left: 100%;
+  }
+}
+
+.spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--c-border-strong);
+  border-top-color: var(--c-accent);
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+  flex: none;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 品牌跳动：把 logo 交给 .logo-hop，就得到一个循环跳跃的加载指示。
+   用在整屏等待这类没有进度可言的场合——细圈转在品牌页面上显得空，
+   跳动的 logo 本身就在说明"是它还没好"。
+   舞台是必需的：图标要跳到 20px 高，而 transform 不参与布局，没有这段
+   固定高度，跳跃会溢出去压到上方内容；align-items 把地面定在舞台底边。 */
+.logo-hop {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  height: 96px;
+}
+
+.logo-hop__icon {
+  width: 56px;
+  height: 56px;
+  display: block;
+  transform-origin: 50% 50%;
+  will-change: transform;
+  backface-visibility: hidden;
+  animation: logo-hop 3s infinite;
+}
+
+/* 连续动效没有"减速播放"这回事：减动效下直接停成一张静态图标。 */
+@media (prefers-reduced-motion: reduce) {
+  .logo-hop__icon {
+    animation: none;
+  }
+}
+
+/* 持续动效：两次轻跳 → 两次边转边跳 → 短暂停顿，3s 一轮。
+   自然 + 跟得上手的三个要点：
+     ① 落地瞬间（触地那一帧）才开始压扁，紧接着快速回弹，压扁不再被摊到整个下落过程里；
+     ② 上升减速、下落加速，滞空时间短，整个人是"轻快"的；
+     ③ 压扁与拉伸成对出现，峰值处回到正常比例。 */
+@keyframes logo-hop {
+  /* —— 两次原地小跳：起跳压扁 → 最高点拉长 → 落地回弹，带一点倾斜的惯性 —— */
+  0% {
+    transform: translateY(0) rotate(0deg) scale(1, 1);
+    animation-timing-function: cubic-bezier(0.36, 0, 0.66, 1);
+  }
+  3% {
+    transform: translateY(2px) rotate(-3deg) scale(1.04, 0.93);
+    animation-timing-function: cubic-bezier(0.12, 0.84, 0.28, 1);
+  }
+  10% {
+    transform: translateY(-16px) rotate(3deg) scale(0.97, 1.04);
+    animation-timing-function: cubic-bezier(0.5, 0, 0.85, 0.55);
+  }
+  17% {
+    transform: translateY(0) rotate(0deg) scale(1, 1);
+    animation-timing-function: cubic-bezier(0.3, 0.6, 0.45, 1);
+  }
+  19.5% {
+    transform: translateY(0) rotate(0deg) scale(1.06, 0.93);
+    animation-timing-function: cubic-bezier(0.3, 1.1, 0.55, 1);
+  }
+  24% {
+    transform: translateY(0) rotate(0deg) scale(0.99, 1.01);
+    animation-timing-function: cubic-bezier(0.36, 0, 0.66, 1);
+  }
+  27% {
+    transform: translateY(0) rotate(0deg) scale(1, 1);
+    animation-timing-function: cubic-bezier(0.36, 0, 0.66, 1);
+  }
+
+  /* —— 第二跳略高 —— */
+  30% {
+    transform: translateY(2px) rotate(3deg) scale(1.04, 0.93);
+    animation-timing-function: cubic-bezier(0.12, 0.84, 0.28, 1);
+  }
+  37% {
+    transform: translateY(-18px) rotate(-3deg) scale(0.97, 1.04);
+    animation-timing-function: cubic-bezier(0.5, 0, 0.85, 0.55);
+  }
+  44% {
+    transform: translateY(0) rotate(0deg) scale(1, 1);
+    animation-timing-function: cubic-bezier(0.3, 0.6, 0.45, 1);
+  }
+  46.5% {
+    transform: translateY(0) rotate(0deg) scale(1.06, 0.93);
+    animation-timing-function: cubic-bezier(0.3, 1.1, 0.55, 1);
+  }
+  50% {
+    transform: translateY(0) rotate(0deg) scale(0.99, 1.01);
+    animation-timing-function: cubic-bezier(0.36, 0, 0.66, 1);
+  }
+  53% {
+    transform: translateY(0) rotate(0deg) scale(1, 1);
+    animation-timing-function: cubic-bezier(0.36, 0, 0.66, 1);
+  }
+
+  /* —— 两次空翻跳：翻转集中在滞空段完成，落地时正好回正——
+       绝不让图标以倒立姿态触地。旋转速度跟随抛物线：离地渐快、
+       最高点最快、下落减速，落地后的压扁恰好吸收最后几度。 —— */
+  56% {
+    transform: translateY(2px) rotate(0deg) scale(1.04, 0.93);
+    animation-timing-function: cubic-bezier(0.12, 0.84, 0.28, 1);
+  }
+  63% {
+    transform: translateY(-20px) rotate(190deg) scale(0.97, 1.04);
+    animation-timing-function: cubic-bezier(0.5, 0, 0.85, 0.55);
+  }
+  70% {
+    transform: translateY(0) rotate(345deg) scale(1, 1);
+    animation-timing-function: cubic-bezier(0.3, 0.6, 0.45, 1);
+  }
+  72.5% {
+    transform: translateY(0) rotate(360deg) scale(1.05, 0.94);
+    animation-timing-function: cubic-bezier(0.3, 1.1, 0.55, 1);
+  }
+  76% {
+    transform: translateY(0) rotate(360deg) scale(0.99, 1.01);
+    animation-timing-function: cubic-bezier(0.36, 0, 0.66, 1);
+  }
+  79% {
+    transform: translateY(0) rotate(360deg) scale(1, 1);
+    animation-timing-function: cubic-bezier(0.36, 0, 0.66, 1);
+  }
+  82% {
+    transform: translateY(2px) rotate(360deg) scale(1.04, 0.93);
+    animation-timing-function: cubic-bezier(0.12, 0.84, 0.28, 1);
+  }
+  89% {
+    transform: translateY(-20px) rotate(550deg) scale(0.97, 1.04);
+    animation-timing-function: cubic-bezier(0.5, 0, 0.85, 0.55);
+  }
+  95% {
+    transform: translateY(0) rotate(705deg) scale(1, 1);
+    animation-timing-function: cubic-bezier(0.3, 0.6, 0.45, 1);
+  }
+
+  /* —— 收势：压扁吸收最后 15°，720° 与 0° 同姿，循环无跳变 —— */
+  97.5%,
+  100% {
+    transform: translateY(0) rotate(720deg) scale(1, 1);
+  }
+}
+
+/* ---------------------------------------------------------------- 空态 */
+
+.empty {
+  padding: var(--sp-10) var(--sp-4);
+  text-align: center;
+  color: var(--c-text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  align-items: center;
+}
+
+.empty__title {
+  font-weight: 600;
+  color: var(--c-text);
+}
+
+/* ---------------------------------------------------------------- 进出场动画 */
+
+/* 路由页进入：轻量落定淡入。只做进入、不做离开——离开动画会让每次导航
+   都要等前一页退场，页面切换的爽快感比仪式感重要。
+   方向是自上方落定而非自下上浮：整屏页恰好一屏高，向下偏移会把文档
+   撑高 8px，动画期间闪出一条页面滚动条；向上偏移不产生滚动溢出。 */
+.route-anim-enter-active {
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.route-anim-enter-from {
+  opacity: 0;
+  transform: translateY(-8px);
+}
+
+/* 弹窗：整体淡入淡出，面板附加轻微上浮；离开比进入短，关闭要干脆。 */
+.modal-enter-active {
+  transition: opacity 0.18s ease;
+}
+
+.modal-leave-active {
+  transition: opacity 0.14s ease;
+}
+
+.modal-enter-from,
+.modal-leave-to {
+  opacity: 0;
+}
+
+.modal-enter-active .modal__panel {
+  transition: transform 0.18s ease;
+}
+
+.modal-leave-active .modal__panel {
+  transition: transform 0.14s ease;
+}
+
+.modal-enter-from .modal__panel {
+  transform: translateY(14px) scale(0.98);
+}
+
+.modal-leave-to .modal__panel {
+  transform: translateY(10px) scale(0.98);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .route-anim-enter-active,
+  .modal-enter-active,
+  .modal-leave-active,
+  .modal-enter-active .modal__panel,
+  .modal-leave-active .modal__panel {
+    transition: none;
+  }
+}
+
+/* ---------------------------------------------------------------- 导航项 */
+
+/* 侧栏导航项的全局定义：用户壳与管理壳共用。选中态用实色强调胶囊——
+   侧栏里唯一被填充的元素，不需要指示条视线就知道自己在哪；
+   悬停加深一档让填充胶囊仍有"可按"的手感。 */
+.nav__item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--c-text-muted);
+  font-size: var(--fs-sm);
+  font-weight: 550;
+  cursor: pointer;
+  text-align: left;
+  min-height: 36px;
+  position: relative;
+}
+
+.nav__item:hover {
+  background: var(--c-hover);
+  color: var(--c-text);
+}
+
+.nav__item--active,
+.nav__item--active:hover {
+  background: var(--c-accent);
+  color: var(--c-text-inverse);
+}
+
+@media (max-width: 760px) {
+  .nav__item {
+    min-height: var(--tap);
+  }
+}
+
+/* ---------------------------------------------------------------- 滚动公告 */
+
+.ticker {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-4);
+  background: var(--c-accent-weak);
+  color: var(--c-accent);
+  font-size: var(--fs-sm);
+  border-bottom: 1px solid var(--c-border);
+  overflow: hidden;
+}
+
+.ticker :focus-visible {
+  outline-offset: -2px;
+}
+
+.ticker__label {
+  font-weight: 650;
+  flex: none;
+}
+
+.ticker__viewport {
+  overflow: hidden;
+  flex: 1;
+  min-width: 0;
+}
+
+/* 无缝跑马灯：内容渲染 N 份（N 由组件按「铺满视口 + 1」算出），
+   轨道每次位移恰好一份的宽度（--ticker-step，含接缝间隔）就复位。
+   位移单位必须是内容自身宽度：用 -50% 这类比例在"内容比视口短"时会露出空白。 */
+.ticker__track {
+  display: inline-flex;
+  white-space: nowrap;
+  animation: ticker-scroll 22s linear infinite;
+  will-change: transform;
+}
+
+.ticker__item {
+  flex: none;
+  padding-right: 3em;
+}
+
+.ticker:hover .ticker__track {
+  animation-play-state: paused;
+}
+
+@keyframes ticker-scroll {
+  to {
+    transform: translateX(calc(-1 * var(--ticker-step, 100%)));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ticker__track {
+    animation: none;
+    display: block;
+  }
+
+  .ticker__item {
+    white-space: normal;
+    padding-right: 0;
+  }
+
+  /* 静止版式下第二份内容纯属噪音，直接隐藏。 */
+  .ticker__item + .ticker__item {
+    display: none;
+  }
+}
+
+/* ---------------------------------------------------------------- 入场动画 */
+
+/* 整屏页（登录 / 注册 / 取件码 / 初始化）共用的三个关键帧：
+   卡片浮入、标识轻微放大、表单元素依次跟上。
+   只动 opacity 与 transform，不参与布局计算，因此不会引起回流或位移抖动。
+   具体延迟由各页面自己定（字段数量不同），使用方需在
+   prefers-reduced-motion 下关掉动画。 */
+@keyframes enter-page {
+  from {
+    opacity: 0;
+    transform: translateY(22px) scale(0.97);
+  }
+}
+
+@keyframes enter-mark {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.68);
+  }
+}
+
+@keyframes enter-item {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+}
+
+/* ---------------------------------------------------------------- 其它 */
+
+.notice {
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-sm);
+  font-size: var(--fs-sm);
+  border: 1px solid transparent;
+  line-height: 1.6;
+}
+
+.notice--info {
+  background: var(--c-info-weak);
+  border-color: var(--c-border);
+}
+
+.notice--warn {
+  background: var(--c-warn-weak);
+  border-color: var(--c-warn);
+  color: var(--c-warn);
+}
+
+.kv {
+  display: grid;
+  grid-template-columns: minmax(96px, auto) 1fr;
+  gap: var(--sp-1) var(--sp-4);
+  font-size: var(--fs-sm);
+}
+
+.kv dt {
+  color: var(--c-text-muted);
+}
+
+.kv dd {
+  margin: 0;
+  word-break: break-all;
+}
+
+.meter {
+  height: 8px;
+  background: var(--c-surface-sunken);
+  border-radius: var(--r-pill);
+  overflow: hidden;
+}
+
+/* 侧栏配额条：纵向空间紧，比常规进度条细 3px。
+   此前它是 AppSideNav 里的 scoped `.meter { height: 5px }`，靠特异性压过上面
+   这条全局规则且没有任何注释——读代码的人只会以为写错了。 */
+.meter--slim {
+  height: 5px;
+}
+
+.meter__fill {
+  height: 100%;
+  background: var(--c-accent);
+}
+
+.meter__fill--warn {
+  background: var(--c-warn);
+}
+
+.meter__fill--danger {
+  background: var(--c-danger);
+}
+
+/* 浮动下拉菜单：AppSelect 与 SizeUnitInput 共用 Teleport 到 body 的菜单样式。 */
+.select-menu {
+  position: fixed;
+  z-index: var(--z-popover, 85);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-md);
+  max-height: min(260px, 45dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.select-menu__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--c-text);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.select-menu__item:hover,
+.select-menu__item--active {
+  background: var(--c-hover);
+}
+
+.select-menu__item--on {
+  background: var(--c-accent-weak);
+  color: var(--c-accent);
+  font-weight: 600;
+}
+
+.select-menu__check {
+  flex: none;
 }

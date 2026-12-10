@@ -131,16 +131,9 @@ func ObjectNamePrefix(nameKey []byte, checksum string) (string, error) {
 	return encoded, nil
 }
 
-// ChunkEncrypt 加密单块，返回 密文‖tag。aad 必须与解密侧完全一致。
-func ChunkEncrypt(dek, aad, nonce, plaintext []byte) ([]byte, error) {
-	aead, err := newAEAD(dek)
-	if err != nil {
-		return nil, err
-	}
-	if len(nonce) != aead.NonceSize() {
-		return nil, fmt.Errorf("xph: nonce 长度应为 %d", aead.NonceSize())
-	}
-	return aead.Seal(nil, nonce, plaintext, aad), nil
+// NewBlockAEAD 根据 256-bit DEK 构造 AES-256-GCM AEAD 实例（便于多块复用）。
+func NewBlockAEAD(dek []byte) (cipher.AEAD, error) {
+	return newAEAD(dek)
 }
 
 // ChunkDecrypt 解密单块，认证失败返回错误。

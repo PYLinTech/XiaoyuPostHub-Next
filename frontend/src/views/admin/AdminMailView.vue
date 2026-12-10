@@ -1,199 +1,920 @@
-<template>
-  <AdminLayout>
-    <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <header class="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-gray-200 px-4 dark:border-gray-800">
-        <div class="flex items-center gap-2.5">
-          <h1 class="text-sm font-semibold text-gray-900 dark:text-white">全局邮箱管理</h1>
-          <span class="text-xs text-gray-500">
-            {{ domains.length }} 域名 · {{ addresses.length }} 绑定地址 · {{ pendingUnbinds.length }} 待审解绑
-          </span>
-        </div>
-        <FwbButton size="xs" color="alternative" @click="loadAll">
-          <i class="ri-refresh-line mr-1"></i> 刷新
-        </FwbButton>
-      </header>
-
-      <!-- 两栏贴边分割线工作区（零外边距零嵌套卡片） -->
-      <div class="grid min-h-0 flex-1 grid-cols-1 divide-y divide-gray-200 overflow-hidden dark:divide-gray-800 lg:grid-cols-2 lg:divide-x lg:divide-y-0">
-        <!-- 左栏：收信域名与用户组授权 -->
-        <section class="thin-scroll flex min-h-0 flex-col overflow-y-auto divide-y divide-gray-200 dark:divide-gray-800">
-          <div class="space-y-3 p-4">
-            <div class="text-xs font-semibold tracking-wider text-gray-400 uppercase">收信域名配置</div>
-            <form class="flex items-center gap-2" @submit.prevent="addDomain">
-              <FwbInput v-model="newDomain" size="sm" placeholder="例如 pylin.cn" class="flex-1" required />
-              <FwbButton size="sm" color="blue" type="submit">添加域名</FwbButton>
-            </form>
-            <div v-if="domains.length === 0" class="py-3 text-xs text-gray-500">暂无收信域名</div>
-            <div v-else class="divide-y divide-gray-100 border-t border-gray-100 dark:divide-gray-800 dark:border-gray-800">
-              <div v-for="d in domains" :key="d.domain" class="flex items-center justify-between py-2">
-                <strong class="font-mono text-sm text-gray-900 dark:text-white">{{ d.domain }}</strong>
-                <FwbButton size="xs" color="red" @click="delDomain(d.domain)">删除</FwbButton>
-              </div>
-            </div>
-          </div>
-
-          <div class="space-y-3 p-4">
-            <div class="text-xs font-semibold tracking-wider text-gray-400 uppercase">用户组可用域名矩阵</div>
-            <form class="flex flex-wrap items-center gap-2" @submit.prevent="setGroupDomain">
-              <FwbSelect v-model="gdForm.groupName" size="sm" :options="groupOptions" class="flex-1" />
-              <FwbSelect v-model="gdForm.domain" size="sm" :options="domainOptions" class="flex-1" />
-              <FwbButton size="xs" color="blue" type="submit">授权</FwbButton>
-            </form>
-            <div class="divide-y divide-gray-100 border-t border-gray-100 dark:divide-gray-800 dark:border-gray-800">
-              <div v-for="gd in groupDomains" :key="gd.groupName + gd.domain" class="flex items-center justify-between py-2 text-xs">
-                <span>
-                  <strong>{{ gd.groupName }}</strong> → <code class="font-mono">{{ gd.domain }}</code>
-                </span>
-                <FwbButton size="xs" :color="gd.receiveEnabled ? 'green' : 'yellow'" @click="toggleGroupDomain(gd)">
-                  {{ gd.receiveEnabled ? '允许收信' : '已暂停' }}
-                </FwbButton>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- 右栏：解绑审核与全部地址管控 -->
-        <section class="thin-scroll flex min-h-0 flex-col overflow-y-auto divide-y divide-gray-200 dark:divide-gray-800">
-          <div class="space-y-2.5 p-4">
-            <div class="text-xs font-semibold tracking-wider text-gray-400 uppercase">
-              待审核解绑申请 ({{ pendingUnbinds.length }})
-            </div>
-            <div v-if="pendingUnbinds.length === 0" class="py-3 text-xs text-gray-500">暂无待审核申请</div>
-            <div v-else class="divide-y divide-gray-100 border-t border-gray-100 dark:divide-gray-800 dark:border-gray-800">
-              <div v-for="u in pendingUnbinds" :key="u.id" class="flex items-center justify-between gap-2 py-2.5">
-                <div>
-                  <div class="font-mono text-sm font-medium text-gray-900 dark:text-white">{{ u.address }}</div>
-                  <div class="text-xs text-gray-500">原因：{{ u.reason || '-' }}</div>
-                </div>
-                <div class="flex gap-1.5">
-                  <FwbButton size="xs" color="green" @click="reviewUnbind(u.id, true)">同意</FwbButton>
-                  <FwbButton size="xs" color="red" @click="reviewUnbind(u.id, false)">驳回</FwbButton>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="space-y-2.5 p-4">
-            <div class="text-xs font-semibold tracking-wider text-gray-400 uppercase">
-              全部绑定地址 ({{ addresses.length }})
-            </div>
-            <div v-if="addresses.length === 0" class="py-3 text-xs text-gray-500">暂无已绑定地址</div>
-            <div v-else class="divide-y divide-gray-100 border-t border-gray-100 dark:divide-gray-800 dark:border-gray-800">
-              <div v-for="a in addresses" :key="a.address" class="flex items-center justify-between py-2 text-xs">
-                <span class="font-mono text-gray-800 dark:text-gray-200">{{ a.address }} (#{{ a.userId }})</span>
-                <div class="flex items-center gap-1.5">
-                  <FwbButton size="xs" color="alternative" @click="addrAction(a.address, a.status === 'active' ? 'freeze' : 'active')">
-                    {{ a.status === 'active' ? '冻结' : '解冻' }}
-                  </FwbButton>
-                  <FwbButton size="xs" color="red" @click="confirmDeleteAddr(a.address)">解绑</FwbButton>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-      </div>
-    </div>
-  </AdminLayout>
-</template>
-
 <script setup lang="ts">
-import { FwbButton, FwbInput, FwbSelect } from 'flowbite-vue'
-import { computed, onMounted, reactive, ref } from 'vue'
-import { api } from '../../api/client'
-import type { GroupWithQuotas, MailAddress, MailUnbindRequest } from '../../api/types'
-import { confirmDialog } from '../../stores/dialog'
-import { toast } from '../../stores/toast'
-import AdminLayout from './AdminLayout.vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { api } from '@/api/client'
+import {
+  Perm,
+  type GroupMailDomain,
+  type GroupWithQuotas,
+  type MailAddress,
+  type MailDomain,
+  type MailUnbindRequest,
+} from '@/api/types'
+import AppButton from '@/components/ui/AppButton.vue'
+import AppIcon from '@/components/ui/AppIcon.vue'
+import AppModal from '@/components/ui/AppModal.vue'
+import AppSelect, { type SelectOption } from '@/components/ui/AppSelect.vue'
+import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
+import FormField from '@/components/ui/FormField.vue'
+import OverlayScrollTrack from '@/components/ui/OverlayScrollTrack.vue'
+import { createRequestGate, describeError, logError } from '@/lib/async'
+import { formatTime } from '@/lib/format'
+import { pickDefaultGroupName } from '@/lib/groups'
+import { useOverlayScroll } from '@/lib/overlayScroll'
+import { useSession } from '@/stores/session'
+import { toggleDrawer } from '@/stores/shell'
+import { useToasts } from '@/stores/toast'
 
-interface DomainRow { domain: string }
-interface GroupDomainRow { groupName: string; domain: string; receiveEnabled: boolean }
+type Tab = 'domains' | 'addresses' | 'unbinds'
+type AddrAction = 'freeze' | 'active' | 'delete'
 
-const domains = ref<DomainRow[]>([])
+const ADDR_ACTION_META: Record<
+  AddrAction,
+  { title: string; verb: string; confirm: string; detail: string; doneToast: string }
+> = {
+  delete: {
+    title: '删除邮箱地址',
+    verb: '删除',
+    confirm: '删除地址',
+    detail: '删除后该地址将无法继续收信，且无法撤销。',
+    doneToast: '已删除邮箱地址',
+  },
+  freeze: {
+    title: '冻结邮箱地址',
+    verb: '冻结',
+    confirm: '冻结地址',
+    detail: '冻结后该地址将暂停接收外部邮件。',
+    doneToast: '已冻结邮箱地址',
+  },
+  active: {
+    title: '恢复启用邮箱地址',
+    verb: '恢复启用',
+    confirm: '恢复启用',
+    detail: '',
+    doneToast: '已解冻邮箱地址',
+  },
+}
+
+const session = useSession()
+const toasts = useToasts()
+const loadGate = createRequestGate()
+const unbindGate = createRequestGate()
+
+const canMail = computed(() => session.can(Perm.AdminMail))
+const canUnbind = computed(() => session.can(Perm.AdminUnbind))
+const tab = ref<Tab>(canMail.value ? 'domains' : 'unbinds')
+
+const domains = ref<MailDomain[]>([])
+const groupRules = ref<GroupMailDomain[]>([])
 const groups = ref<GroupWithQuotas[]>([])
-const groupDomains = ref<GroupDomainRow[]>([])
 const addresses = ref<MailAddress[]>([])
 const unbinds = ref<MailUnbindRequest[]>([])
+const mailLoading = ref(false)
+const unbindLoading = ref(false)
+const loading = computed(() => (tab.value === 'unbinds' ? unbindLoading.value : mailLoading.value))
+
+const addrQuery = ref('')
+const unbindStatusFilter = ref('pending')
+
+// 弹层：添加收信域名
+const domainModalOpen = ref(false)
 const newDomain = ref('')
-const gdForm = reactive({ groupName: 'normal', domain: '' })
+const domainBusy = ref(false)
 
-const pendingUnbinds = computed(() => unbinds.value.filter((u) => u.status === 'pending'))
-const groupOptions = computed(() => groups.value.map((g) => ({ name: g.Name, value: g.Name })))
-const domainOptions = computed(() => domains.value.map((d) => ({ name: d.domain, value: d.domain })))
+// 弹层：配置用户组授权
+const ruleModalOpen = ref(false)
+const ruleForm = reactive({
+  groupName: 'normal',
+  domain: '',
+  receiveEnabled: true,
+})
+const ruleBusy = ref(false)
 
-async function loadAll() {
-  const [ds, gs, gds, addrs, ubs] = await Promise.all([
-    api.get<DomainRow[]>('/api/admin/mail/domains').catch(() => []),
-    api.get<GroupWithQuotas[]>('/api/admin/groups').catch(() => []),
-    api.get<GroupDomainRow[]>('/api/admin/mail/group-domains').catch(() => []),
-    api.get<MailAddress[]>('/api/admin/mail/addresses').catch(() => []),
-    api.get<MailUnbindRequest[]>('/api/admin/mail/unbind-requests').catch(() => []),
-  ])
-  domains.value = ds || []
-  groups.value = gs || []
-  groupDomains.value = gds || []
-  addresses.value = addrs || []
-  unbinds.value = ubs || []
-  if (!gdForm.domain && domains.value.length > 0) gdForm.domain = domains.value[0].domain
+const domainOptions = computed<SelectOption[]>(() =>
+  domains.value.map((d) => ({ value: d.domain, label: d.domain })),
+)
+
+const groupOptions = computed<SelectOption[]>(() =>
+  groups.value.map((g) => ({ value: g.Name, label: `${g.DisplayName || g.Name} (${g.Name})` })),
+)
+
+const unbindFilterOptions: SelectOption[] = [
+  { value: 'pending', label: '待审批' },
+  { value: '', label: '全部记录' },
+]
+
+const filteredAddresses = computed(() => {
+  const q = addrQuery.value.trim().toLowerCase()
+  if (!q) return addresses.value
+  return addresses.value.filter(
+    (a) => a.address.toLowerCase().includes(q) || String(a.userId).includes(q),
+  )
+})
+
+const pendingUnbindCount = computed(
+  () => unbinds.value.filter((u) => u.status === 'pending').length,
+)
+
+async function fetchUnbinds(): Promise<MailUnbindRequest[]> {
+  const qs = unbindStatusFilter.value ? `?status=${encodeURIComponent(unbindStatusFilter.value)}` : ''
+  const res = await api.get<MailUnbindRequest[] | null>(`/api/admin/mail/unbind-requests${qs}`)
+  return Array.isArray(res) ? res : []
 }
 
-async function addDomain() {
-  await api.post('/api/admin/mail/domains', { domain: newDomain.value })
-  newDomain.value = ''
-  toast.success('域名已添加')
-  await loadAll()
-}
-
-async function delDomain(d: string) {
-  const ok = await confirmDialog({
-    title: '删除收信域名',
-    message: `确定删除域名「${d}」吗？（已绑定地址需先清空）`,
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
+async function loadUnbinds(): Promise<void> {
+  if (!canUnbind.value) return
+  const token = unbindGate.next()
+  unbindLoading.value = true
   try {
-    await api.del(`/api/admin/mail/domains/${encodeURIComponent(d)}`)
-    await loadAll()
-  } catch (e) {
-    toast.error(e instanceof Error ? e.message : '删除失败')
+    const res = await fetchUnbinds()
+    if (!unbindGate.isLatest(token)) return
+    unbinds.value = res
+  } catch (err) {
+    if (!unbindGate.isLatest(token)) return
+    logError('admin.mail.unbinds', err)
+    toasts.error('加载解绑申请失败', describeError(err))
+  } finally {
+    if (unbindGate.isLatest(token)) {
+      unbindLoading.value = false
+    }
   }
 }
 
-async function setGroupDomain() {
-  await api.put('/api/admin/mail/group-domains', { ...gdForm, receiveEnabled: true })
-  toast.success('已授权')
-  await loadAll()
+async function loadMailSection(): Promise<void> {
+  if (!canMail.value) return
+  const token = loadGate.next()
+  mailLoading.value = true
+  try {
+    const [domRes, ruleRes, addrRes, grpRes] = await Promise.all([
+      api.get<MailDomain[] | null>('/api/admin/mail/domains'),
+      api.get<GroupMailDomain[] | null>('/api/admin/mail/group-domains'),
+      api.get<MailAddress[] | null>('/api/admin/mail/addresses'),
+      session.can(Perm.AdminGroups)
+        ? api.get<GroupWithQuotas[] | null>('/api/admin/groups')
+        : Promise.resolve(null),
+    ])
+    if (!loadGate.isLatest(token)) return
+    domains.value = Array.isArray(domRes) ? domRes : []
+    if (!ruleForm.domain && domains.value[0]) ruleForm.domain = domains.value[0].domain
+    groupRules.value = Array.isArray(ruleRes) ? ruleRes : []
+    addresses.value = Array.isArray(addrRes) ? addrRes : []
+    if (Array.isArray(grpRes)) {
+      groups.value = grpRes
+      if (!grpRes.some((g) => g.Name === ruleForm.groupName)) {
+        ruleForm.groupName = pickDefaultGroupName(grpRes)
+      }
+    }
+  } catch (err) {
+    if (!loadGate.isLatest(token)) return
+    logError('admin.mail.load', err)
+    toasts.error('加载全局邮箱数据失败', describeError(err))
+  } finally {
+    if (loadGate.isLatest(token)) {
+      mailLoading.value = false
+    }
+  }
 }
 
-async function toggleGroupDomain(gd: GroupDomainRow) {
-  await api.put('/api/admin/mail/group-domains', {
-    groupName: gd.groupName,
-    domain: gd.domain,
-    receiveEnabled: !gd.receiveEnabled,
-  })
-  await loadAll()
+async function loadAll(): Promise<void> {
+  await Promise.all([loadMailSection(), loadUnbinds()])
 }
 
-async function addrAction(address: string, action: string) {
-  await api.patch('/api/admin/mail/addresses', { address, action })
-  await loadAll()
+function openAddDomain(): void {
+  if (domainBusy.value) return
+  newDomain.value = ''
+  domainModalOpen.value = true
 }
 
-async function confirmDeleteAddr(address: string) {
-  const ok = await confirmDialog({
-    title: '强制解绑邮箱地址',
-    message: `确定解除「${address}」的绑定吗？外部发信人后续将收到拒信。`,
-    confirmText: '确认解绑',
-    danger: true,
-  })
-  if (ok) await addrAction(address, 'delete')
+async function addDomain(): Promise<void> {
+  const dom = newDomain.value.trim().toLowerCase()
+  if (!dom) {
+    toasts.error('请输入有效的收信域名')
+    return
+  }
+  if (domainBusy.value) return
+  domainBusy.value = true
+  try {
+    await api.post('/api/admin/mail/domains', { domain: dom })
+    domainModalOpen.value = false
+    newDomain.value = ''
+    toasts.success(`已添加域名 ${dom}`)
+    await loadAll()
+  } catch (err) {
+    logError('admin.mail.domain.add', err)
+    toasts.error('添加域名失败', describeError(err))
+  } finally {
+    domainBusy.value = false
+  }
 }
 
-async function reviewUnbind(id: number, approve: boolean) {
-  await api.post(`/api/admin/mail/unbind-requests/${id}/review`, { approve, note: '' })
-  toast.success(approve ? '已批准解绑' : '已驳回')
-  await loadAll()
+const delDomainOpen = ref(false)
+const delDomainTarget = ref('')
+const delDomainBusy = ref(false)
+
+function openDelDomain(dom: string): void {
+  if (delDomainBusy.value) return
+  delDomainTarget.value = dom
+  delDomainOpen.value = true
 }
 
-onMounted(loadAll)
+async function doDelDomain(): Promise<void> {
+  if (!delDomainTarget.value || delDomainBusy.value) return
+  delDomainBusy.value = true
+  try {
+    await api.del(`/api/admin/mail/domains/${encodeURIComponent(delDomainTarget.value)}`)
+    delDomainOpen.value = false
+    delDomainTarget.value = ''
+    toasts.success('域名已移除')
+    await loadAll()
+  } catch (err) {
+    logError('admin.mail.domain.del', err)
+    toasts.error('删除域名失败', describeError(err))
+  } finally {
+    delDomainBusy.value = false
+  }
+}
+
+function openRuleModal(existing?: GroupMailDomain): void {
+  if (ruleBusy.value) return
+  if (existing) {
+    ruleForm.groupName = existing.groupName
+    ruleForm.domain = existing.domain
+    ruleForm.receiveEnabled = existing.receiveEnabled
+  } else {
+    ruleForm.groupName = pickDefaultGroupName(groups.value)
+    ruleForm.domain = domains.value[0]?.domain || ''
+    ruleForm.receiveEnabled = true
+  }
+  ruleModalOpen.value = true
+}
+
+async function saveGroupRule(): Promise<void> {
+  if (!ruleForm.groupName.trim() || !ruleForm.domain) {
+    toasts.error('请选择用户组与域名')
+    return
+  }
+  if (ruleBusy.value) return
+  ruleBusy.value = true
+  try {
+    await api.put('/api/admin/mail/group-domains', {
+      groupName: ruleForm.groupName.trim(),
+      domain: ruleForm.domain,
+      receiveEnabled: ruleForm.receiveEnabled,
+    })
+    ruleModalOpen.value = false
+    toasts.success('用户组域名授权已保存')
+    await loadAll()
+  } catch (err) {
+    logError('admin.mail.rule.save', err)
+    toasts.error('保存授权失败', describeError(err))
+  } finally {
+    ruleBusy.value = false
+  }
+}
+
+const addrConfirmOpen = ref(false)
+const addrConfirmTarget = ref<MailAddress | null>(null)
+const addrConfirmAction = ref<AddrAction>('freeze')
+const addrConfirmBusy = ref(false)
+
+function openAddressConfirm(addr: MailAddress, action: AddrAction): void {
+  if (addrConfirmBusy.value) return
+  addrConfirmTarget.value = addr
+  addrConfirmAction.value = action
+  addrConfirmOpen.value = true
+}
+
+const addrActionMeta = computed(() => ADDR_ACTION_META[addrConfirmAction.value])
+const addrConfirmTitle = computed(() => addrActionMeta.value.title)
+const addrConfirmMessage = computed(
+  () => `确定${addrActionMeta.value.verb}邮箱地址「${addrConfirmTarget.value?.address || ''}」吗？`,
+)
+const addrConfirmDetail = computed(() => addrActionMeta.value.detail)
+const addrConfirmText = computed(() => addrActionMeta.value.confirm)
+
+async function doAddressAction(): Promise<void> {
+  const addr = addrConfirmTarget.value
+  if (!addr || addrConfirmBusy.value) return
+  const action = addrConfirmAction.value
+  addrConfirmBusy.value = true
+  try {
+    await api.patch('/api/admin/mail/addresses', { address: addr.address, action })
+    addrConfirmOpen.value = false
+    addrConfirmTarget.value = null
+    toasts.success(ADDR_ACTION_META[action].doneToast)
+    await loadAll()
+  } catch (err) {
+    logError('admin.mail.addr', err)
+    toasts.error('操作失败', describeError(err))
+  } finally {
+    addrConfirmBusy.value = false
+  }
+}
+
+// 解绑审批弹窗
+const reviewOpen = ref(false)
+const reviewTarget = ref<MailUnbindRequest | null>(null)
+const reviewApprove = ref(true)
+const reviewNote = ref('')
+const reviewBusy = ref(false)
+
+function openReview(req: MailUnbindRequest, approve: boolean): void {
+  if (reviewBusy.value) return
+  reviewTarget.value = req
+  reviewApprove.value = approve
+  reviewNote.value = ''
+  reviewOpen.value = true
+}
+
+async function submitReview(): Promise<void> {
+  const req = reviewTarget.value
+  if (!req || reviewBusy.value) return
+  reviewBusy.value = true
+  try {
+    await api.post(`/api/admin/mail/unbind-requests/${req.id}/review`, {
+      approve: reviewApprove.value,
+      note: reviewNote.value.trim(),
+    })
+    reviewOpen.value = false
+    reviewTarget.value = null
+    toasts.success(reviewApprove.value ? '已批准解绑' : '已驳回解绑')
+    await loadAll()
+  } catch (err) {
+    logError('admin.mail.review', err)
+    toasts.error('审批失败', describeError(err))
+  } finally {
+    reviewBusy.value = false
+  }
+}
+
+onMounted(() => {
+  void loadAll()
+})
+
+onBeforeUnmount(() => {
+  loadGate.next()
+  unbindGate.next()
+})
+
+const scrollEl = ref<HTMLElement | null>(null)
+const scrollHandlers = useOverlayScroll(scrollEl, 'y')
 </script>
+
+<template>
+  <div class="ac-page" :class="{ 'ac-page--canvas': tab === 'domains' }">
+    <header class="ac-topbar">
+      <div class="ac-topbar__left">
+        <button type="button" class="ac-burger" aria-label="打开导航" @click="toggleDrawer">
+          <AppIcon name="menu" :size="18" />
+        </button>
+
+        <h1 class="ac-topbar__title">全局邮箱管理</h1>
+
+        <div v-if="tab === 'addresses'" class="ac-search">
+          <AppIcon name="search" :size="15" class="ac-search__icon" />
+          <input
+            v-model="addrQuery"
+            type="text"
+            class="ac-search__input"
+            placeholder="搜索邮箱地址或用户 ID…"
+          />
+          <button
+            v-if="addrQuery"
+            type="button"
+            class="ac-search__clear"
+            aria-label="清空"
+            @click="addrQuery = ''"
+          >
+            <AppIcon name="close" :size="14" />
+          </button>
+        </div>
+      </div>
+
+      <div class="ac-topbar__right">
+        <div v-if="tab === 'unbinds'" class="am-filter-wrap">
+          <AppSelect
+            v-model="unbindStatusFilter"
+            size="sm"
+            :options="unbindFilterOptions"
+            @update:model-value="loadUnbinds"
+          />
+        </div>
+
+        <button type="button" class="ac-iconbtn" title="刷新" aria-label="刷新" @click="loadAll">
+          <AppIcon name="refresh" :size="16" :class="{ 'ac-spin': loading }" />
+        </button>
+      </div>
+    </header>
+
+    <div class="ac-subbar">
+      <div class="ac-tabs" role="tablist">
+        <button
+          v-if="canMail"
+          type="button"
+          role="tab"
+          class="ac-tab"
+          :class="{ 'ac-tab--active': tab === 'domains' }"
+          @click="tab = 'domains'"
+        >
+          <span>域名与组策略</span>
+          <span class="ac-tab__count">{{ domains.length }}</span>
+        </button>
+        <button
+          v-if="canMail"
+          type="button"
+          role="tab"
+          class="ac-tab"
+          :class="{ 'ac-tab--active': tab === 'addresses' }"
+          @click="tab = 'addresses'"
+        >
+          <span>全局邮箱地址</span>
+          <span class="ac-tab__count">{{ addresses.length }}</span>
+        </button>
+        <button
+          v-if="canUnbind"
+          type="button"
+          role="tab"
+          class="ac-tab"
+          :class="{ 'ac-tab--active': tab === 'unbinds' }"
+          @click="tab = 'unbinds'"
+        >
+          <span>解绑审批</span>
+          <span v-if="pendingUnbindCount > 0" class="ac-tab__count">{{ pendingUnbindCount }}</span>
+        </button>
+      </div>
+    </div>
+
+    <section class="ac-stage ovscroll-layer ovscroll-layer--y">
+      <div ref="scrollEl" class="ac-scroll ovscroll">
+        <!-- Tab 1: 域名与组策略 -->
+        <div v-if="tab === 'domains'" class="ac-container">
+          <section class="ac-section">
+            <div class="ac-section__head">
+              <div>
+                <h2 class="ac-section__title">系统收信域名</h2>
+                <p class="ac-section__desc">需先将域名 MX 解析指向本服务器</p>
+              </div>
+              <AppButton size="sm" icon="plus" @click="openAddDomain">添加域名</AppButton>
+            </div>
+
+            <div class="ac-panel">
+              <div v-if="domains.length === 0" class="am-empty-inline faint">
+                暂无收信域名
+              </div>
+              <div v-else class="ac-table">
+                <div class="ac-thead am-domgrid">
+                  <span>域名</span>
+                  <span class="am-col-time">登记时间</span>
+                  <span class="ac-cell ac-cell--right" aria-hidden="true" />
+                </div>
+                <div v-for="d in domains" :key="d.domain" class="ac-trow am-domgrid">
+                  <code class="mono truncate am-dom">{{ d.domain }}</code>
+                  <span class="faint am-time am-col-time">{{ formatTime(d.createdAt) }}</span>
+                  <div class="ac-cell ac-cell--right ac-row-actions">
+                    <button
+                      type="button"
+                      class="ac-row-btn ac-row-btn--danger"
+                      title="移除域名"
+                      @click="openDelDomain(d.domain)"
+                    >
+                      <AppIcon name="trash" :size="15" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="ac-section">
+            <div class="ac-section__head">
+              <h2 class="ac-section__title">用户组域名授权策略</h2>
+              <AppButton size="sm" icon="plus" @click="openRuleModal()">配置授权策略</AppButton>
+            </div>
+
+            <div class="ac-panel">
+              <div v-if="groupRules.length === 0" class="am-empty-inline faint">
+                暂无用户组域名授权记录
+              </div>
+              <div v-else class="ac-table">
+                <div class="ac-thead am-rgrid">
+                  <span>用户组</span>
+                  <span>授权域名</span>
+                  <span class="am-col-recv">入站收信</span>
+                  <span class="am-col-time">更新时间</span>
+                  <span class="ac-cell ac-cell--right" aria-hidden="true" />
+                </div>
+                <div
+                  v-for="r in groupRules"
+                  :key="`${r.groupName}-${r.domain}`"
+                  class="ac-trow ac-trow--click am-rgrid"
+                  @click="openRuleModal(r)"
+                >
+                  <div class="ac-cell">
+                    <span class="badge">{{ r.groupName }}</span>
+                  </div>
+                  <code class="mono truncate am-dom">{{ r.domain }}</code>
+                  <div class="ac-cell am-col-recv">
+                    <span class="ac-dot-wrap">
+                      <span
+                        class="ac-dot"
+                        :class="r.receiveEnabled ? 'ac-dot--success' : 'ac-dot--danger'"
+                      />
+                      <span>{{ r.receiveEnabled ? '允许收信' : '已关闭' }}</span>
+                    </span>
+                  </div>
+                  <span class="faint am-time am-col-time">{{ formatTime(r.updatedAt) }}</span>
+                  <div class="ac-cell ac-cell--right ac-row-actions" @click.stop>
+                    <button
+                      type="button"
+                      class="ac-row-btn"
+                      title="修改策略"
+                      @click="openRuleModal(r)"
+                    >
+                      <AppIcon name="edit" :size="15" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Tab 2: 全局邮箱地址 -->
+        <template v-else-if="tab === 'addresses'">
+          <div v-if="filteredAddresses.length === 0" class="ac-empty">
+            <div class="ac-empty__emblem">
+              <AppIcon name="mail" :size="26" />
+            </div>
+            <p class="ac-empty__title">暂无邮箱地址记录</p>
+          </div>
+          <div v-else class="ac-table">
+            <div class="ac-thead am-agrid">
+              <span>邮箱地址</span>
+              <span class="am-col-uid">所属用户</span>
+              <span>状态</span>
+              <span class="ac-cell ac-cell--right" aria-hidden="true" />
+            </div>
+            <div v-for="a in filteredAddresses" :key="a.address" class="ac-trow am-agrid">
+              <code class="mono truncate am-dom">{{ a.address }}</code>
+              <span class="mono faint am-time am-col-uid">#{{ a.userId }}</span>
+              <div class="ac-cell">
+                <span class="ac-dot-wrap">
+                  <span
+                    class="ac-dot"
+                    :class="a.status === 'active' ? 'ac-dot--success' : 'ac-dot--warn'"
+                  />
+                  <span>{{ a.status === 'active' ? '正常' : '已冻结' }}</span>
+                </span>
+              </div>
+              <div class="ac-cell ac-cell--right ac-row-actions">
+                <button
+                  type="button"
+                  class="ac-row-btn"
+                  :title="a.status === 'active' ? '冻结地址' : '恢复启用'"
+                  :aria-label="a.status === 'active' ? '冻结地址' : '恢复启用'"
+                  @click="openAddressConfirm(a, a.status === 'active' ? 'freeze' : 'active')"
+                >
+                  <AppIcon :name="a.status === 'active' ? 'pause' : 'play'" :size="15" />
+                </button>
+                <button
+                  type="button"
+                  class="ac-row-btn ac-row-btn--danger"
+                  title="删除地址"
+                  aria-label="删除地址"
+                  @click="openAddressConfirm(a, 'delete')"
+                >
+                  <AppIcon name="trash" :size="15" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <!-- Tab 3: 解绑审批 -->
+        <template v-else>
+          <div v-if="unbinds.length === 0" class="ac-empty">
+            <div class="ac-empty__emblem">
+              <AppIcon name="shield" :size="26" />
+            </div>
+            <p class="ac-empty__title">暂无解绑申请</p>
+          </div>
+          <div v-else class="ac-table">
+            <div class="ac-thead am-ugrid">
+              <span>申请邮箱 / 原因</span>
+              <span class="am-col-uid">用户 ID</span>
+              <span class="am-col-status">状态</span>
+              <span class="ac-cell ac-cell--right" aria-hidden="true" />
+            </div>
+            <div v-for="u in unbinds" :key="u.id" class="ac-trow am-ugrid">
+              <div class="ac-cell am-u-main">
+                <code class="mono truncate am-dom">{{ u.address }}</code>
+                <span class="faint truncate am-time am-reason">{{ u.reason || '未填写申请原因' }}</span>
+              </div>
+              <span class="mono faint am-time am-col-uid">#{{ u.userId }}</span>
+              <div class="ac-cell am-col-status">
+                <span class="ac-dot-wrap">
+                  <span
+                    class="ac-dot"
+                    :class="
+                      u.status === 'approved'
+                        ? 'ac-dot--success'
+                        : u.status === 'rejected'
+                          ? 'ac-dot--danger'
+                          : 'ac-dot--warn'
+                    "
+                  />
+                  <span>
+                    {{ u.status === 'approved' ? '已批准' : u.status === 'rejected' ? '已驳回' : '待审批' }}
+                  </span>
+                </span>
+              </div>
+              <div class="ac-cell ac-cell--right am-ops">
+                <template v-if="u.status === 'pending'">
+                  <AppButton size="sm" variant="primary" @click="openReview(u, true)">批准</AppButton>
+                  <AppButton size="sm" @click="openReview(u, false)">驳回</AppButton>
+                </template>
+                <span v-else class="faint am-time">{{ u.note || formatTime(u.reviewedAt) }}</span>
+              </div>
+            </div>
+          </div>
+        </template>
+      </div>
+
+      <OverlayScrollTrack :scroll="scrollHandlers" />
+    </section>
+
+    <footer v-if="tab !== 'domains'" class="ac-footer">
+      <span v-if="tab === 'addresses'">共 {{ filteredAddresses.length }} 个邮箱地址</span>
+      <span v-else>共 {{ unbinds.length }} 条解绑记录 · 待审批 {{ pendingUnbindCount }} 条</span>
+    </footer>
+
+    <!-- 添加域名弹层 -->
+    <AppModal
+      :open="domainModalOpen"
+      title="添加系统收信域名"
+      width="sm"
+      :busy="domainBusy"
+      @close="domainModalOpen = false"
+    >
+      <form id="admin-add-domain" class="stack" @submit.prevent="addDomain">
+        <FormField label="域名后缀" required>
+          <input
+            v-model="newDomain"
+            type="text"
+            class="input mono ac-input"
+            placeholder="输入域名后缀"
+            :disabled="domainBusy"
+            autofocus
+          />
+        </FormField>
+      </form>
+      <template #footer>
+        <AppButton :disabled="domainBusy" @click="domainModalOpen = false">取消</AppButton>
+        <AppButton type="submit" form="admin-add-domain" variant="primary" :loading="domainBusy">
+          添加域名
+        </AppButton>
+      </template>
+    </AppModal>
+
+    <!-- 用户组授权弹层 -->
+    <AppModal
+      :open="ruleModalOpen"
+      title="配置用户组域名授权"
+      width="sm"
+      :busy="ruleBusy"
+      @close="ruleModalOpen = false"
+    >
+      <form id="admin-mail-rule" class="stack" @submit.prevent="saveGroupRule">
+        <FormField label="用户组">
+          <AppSelect
+            v-if="groupOptions.length > 0"
+            v-model="ruleForm.groupName"
+            :options="groupOptions"
+            :disabled="ruleBusy"
+          />
+          <input
+            v-else
+            v-model="ruleForm.groupName"
+            type="text"
+            class="input mono ac-input"
+            placeholder="输入用户组标识"
+            :disabled="ruleBusy"
+          />
+        </FormField>
+        <FormField label="允许绑定域名">
+          <AppSelect v-model="ruleForm.domain" :options="domainOptions" :disabled="ruleBusy" />
+        </FormField>
+        <div class="am-switch-row">
+          <span>允许该组在此域名下接收外部邮件</span>
+          <button
+            type="button"
+            role="switch"
+            class="ac-switch"
+            :class="{ 'ac-switch--on': ruleForm.receiveEnabled }"
+            :aria-checked="ruleForm.receiveEnabled"
+            :disabled="ruleBusy"
+            @click="ruleForm.receiveEnabled = !ruleForm.receiveEnabled"
+          >
+            <span class="ac-switch__thumb" />
+          </button>
+        </div>
+      </form>
+      <template #footer>
+        <AppButton :disabled="ruleBusy" @click="ruleModalOpen = false">取消</AppButton>
+        <AppButton type="submit" form="admin-mail-rule" variant="primary" :loading="ruleBusy">
+          保存授权
+        </AppButton>
+      </template>
+    </AppModal>
+
+    <!-- 审批备注弹层 -->
+    <AppModal
+      :open="reviewOpen"
+      :title="reviewApprove ? '批准解绑申请' : '驳回解绑申请'"
+      width="sm"
+      :busy="reviewBusy"
+      @close="reviewOpen = false"
+    >
+      <form id="admin-unbind-review" class="stack" @submit.prevent="submitReview">
+        <p class="faint">目标邮箱：{{ reviewTarget?.address }}</p>
+        <FormField label="审批备注（可选）">
+          <input
+            v-model="reviewNote"
+            type="text"
+            class="input ac-input"
+            placeholder="输入审批备注"
+            :disabled="reviewBusy"
+          />
+        </FormField>
+      </form>
+      <template #footer>
+        <AppButton :disabled="reviewBusy" @click="reviewOpen = false">取消</AppButton>
+        <AppButton
+          type="submit"
+          form="admin-unbind-review"
+          :variant="reviewApprove ? 'primary' : 'danger'"
+          :loading="reviewBusy"
+        >
+          {{ reviewApprove ? '批准解绑' : '驳回申请' }}
+        </AppButton>
+      </template>
+    </AppModal>
+
+    <ConfirmDialog
+      :open="delDomainOpen"
+      title="移除收信域名"
+      :message="`确定移除域名「${delDomainTarget}」吗？`"
+      confirm-text="移除域名"
+      danger
+      :busy="delDomainBusy"
+      @close="delDomainOpen = false"
+      @confirm="doDelDomain"
+    />
+
+    <ConfirmDialog
+      :open="addrConfirmOpen"
+      :title="addrConfirmTitle"
+      :message="addrConfirmMessage"
+      :detail="addrConfirmDetail"
+      :confirm-text="addrConfirmText"
+      :danger="addrConfirmAction !== 'active'"
+      :busy="addrConfirmBusy"
+      @close="addrConfirmOpen = false"
+      @confirm="doAddressAction"
+    />
+  </div>
+</template>
+
+<style scoped>
+.am-filter-wrap {
+  width: 120px;
+}
+
+.am-empty-inline {
+  padding: var(--sp-6) var(--sp-4);
+  text-align: center;
+  font-size: var(--fs-sm);
+}
+
+.am-domgrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 156px 56px;
+  align-items: center;
+  gap: var(--sp-3);
+  padding-left: var(--sp-4);
+  padding-right: var(--sp-4);
+}
+
+.am-rgrid {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) 112px 150px 56px;
+  align-items: center;
+  gap: var(--sp-3);
+  padding-left: var(--sp-4);
+  padding-right: var(--sp-4);
+}
+
+.am-agrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) 90px 96px 78px;
+  align-items: center;
+  gap: var(--sp-3);
+  padding-left: var(--sp-4);
+  padding-right: var(--sp-4);
+}
+
+.am-ugrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) 90px 96px 144px;
+  align-items: center;
+  gap: var(--sp-3);
+  padding-left: var(--sp-4);
+  padding-right: var(--sp-4);
+}
+
+.am-dom {
+  max-width: 100%;
+  font-size: var(--fs-sm);
+  font-weight: 550;
+  color: var(--c-text);
+}
+
+.am-time {
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.am-reason {
+  max-width: 100%;
+}
+
+.am-u-main {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.am-ops {
+  gap: 4px;
+}
+
+.am-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-2) 0;
+  font-size: var(--fs-sm);
+  color: var(--c-text);
+}
+
+@media (max-width: 720px) {
+  .am-rgrid {
+    grid-template-columns: 84px minmax(0, 1fr) 96px 44px;
+  }
+
+  .am-rgrid .am-col-time {
+    display: none;
+  }
+
+  .am-agrid {
+    grid-template-columns: minmax(0, 1fr) 80px 72px;
+  }
+
+  .am-agrid .am-col-uid {
+    display: none;
+  }
+
+  .am-ugrid {
+    grid-template-columns: minmax(0, 1fr) 84px 124px;
+  }
+
+  .am-ugrid .am-col-uid {
+    display: none;
+  }
+}
+
+@media (max-width: 560px) {
+  .am-domgrid {
+    grid-template-columns: minmax(0, 1fr) 48px;
+  }
+
+  .am-domgrid .am-col-time {
+    display: none;
+  }
+
+  .am-rgrid {
+    grid-template-columns: 72px minmax(0, 1fr) 92px 36px;
+    gap: var(--sp-2);
+    padding-left: var(--sp-3);
+    padding-right: var(--sp-3);
+  }
+
+  .am-ugrid {
+    grid-template-columns: minmax(0, 1fr) 118px;
+  }
+
+  .am-ugrid .am-col-status {
+    display: none;
+  }
+}
+</style>

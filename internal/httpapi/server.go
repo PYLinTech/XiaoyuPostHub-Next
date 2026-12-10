@@ -3,7 +3,11 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,22 +15,25 @@ import (
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/clientip"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/perm"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/service"
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/settings"
 )
 
 const sessionCookieName = "xph_session"
 
 type Server struct {
-	svc *service.Service
-	mux *http.ServeMux
-	spa http.Handler
+	svc       *service.Service
+	mux       *http.ServeMux
+	spa       http.Handler
+	startedAt int64
 }
 
 // New 构建 HTTP API + 可选 SPA 静态页处理链。
 func New(svc *service.Service, spaHandler http.Handler) http.Handler {
 	s := &Server{
-		svc: svc,
-		mux: http.NewServeMux(),
-		spa: spaHandler,
+		svc:       svc,
+		mux:       http.NewServeMux(),
+		spa:       spaHandler,
+		startedAt: time.Now().Unix(),
 	}
 	s.registerRoutes()
 	return s.withMiddleware(s.mux)
@@ -35,56 +42,73 @@ func New(svc *service.Service, spaHandler http.Handler) http.Handler {
 func (s *Server) registerRoutes() {
 	// Setup / Auth / Announcements / API Keys
 	s.mux.HandleFunc("GET /api/setup/status", s.handleSetupStatus)
+	s.mux.HandleFunc("POST /api/setup/validate", s.handleSetupValidate)
 	s.mux.HandleFunc("POST /api/setup", s.handleSetupAdmin)
 	s.mux.HandleFunc("POST /api/auth/register", s.handleRegister)
 	s.mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
-	s.mux.HandleFunc("GET /api/auth/me", s.handleMe)
+	s.mux.HandleFunc("GET /api/auth/profile", s.handleProfile)
 	s.mux.HandleFunc("PATCH /api/auth/profile", s.handleUpdateProfile)
 	s.mux.HandleFunc("POST /api/auth/password", s.handleChangePassword)
 	s.mux.HandleFunc("GET /api/announcements", s.handleListAnnouncements)
 	s.mux.HandleFunc("POST /api/announcements/{id}/read", s.handleMarkAnnouncementRead)
-	s.mux.HandleFunc("GET /api/apikeys", s.handleListAPIKeys)
-	s.mux.HandleFunc("POST /api/apikeys", s.handleCreateAPIKey)
-	s.mux.HandleFunc("DELETE /api/apikeys/{id}", s.handleDeleteAPIKey)
+	s.mux.HandleFunc("GET /api/api-keys", s.handleListAPIKeys)
+	s.mux.HandleFunc("POST /api/api-keys", s.handleCreateAPIKey)
+	s.mux.HandleFunc("GET /api/api-keys/sdk", s.handleAPIKeySDK)
+	s.mux.HandleFunc("PATCH /api/api-keys/{id}", s.handleUpdateAPIKey)
+	s.mux.HandleFunc("DELETE /api/api-keys/{id}", s.handleDeleteAPIKey)
 	s.mux.HandleFunc("GET /api/sdk/version", s.handleSDKVersion)
+	s.mux.HandleFunc("GET /api/healthz", s.handleHealthz)
 
 	// File System / Upload / 3-Mode Delivery / Archive
 	s.mux.HandleFunc("GET /api/fs/list", s.handleFSList)
 	s.mux.HandleFunc("GET /api/fs/stat", s.handleFSStat)
+	s.mux.HandleFunc("GET /api/fs/stats", s.handleFSStats)
 	s.mux.HandleFunc("GET /api/fs/search", s.handleFSSearch)
 	s.mux.HandleFunc("POST /api/fs/mkdir", s.handleFSMkdir)
+	s.mux.HandleFunc("POST /api/fs/rename", s.handleFSRename)
 	s.mux.HandleFunc("POST /api/fs/move", s.handleFSMove)
-	s.mux.HandleFunc("DELETE /api/fs/node", s.handleFSDelete)
+	s.mux.HandleFunc("POST /api/fs/delete", s.handleFSDelete)
 	s.mux.HandleFunc("POST /api/fs/upload", s.handleFSDirectUpload)
-	s.mux.HandleFunc("POST /api/fs/upload/init", s.handleFSUploadInit)
-	s.mux.HandleFunc("PUT /api/fs/upload/{id}/chunk/{index}", s.handleFSUploadChunk)
-	s.mux.HandleFunc("POST /api/fs/upload/{id}/complete", s.handleFSUploadComplete)
-	s.mux.HandleFunc("DELETE /api/fs/upload/{id}", s.handleFSUploadAbort)
-	s.mux.HandleFunc("POST /api/fs/download-plan", s.handleFSDownloadPlan)
-	s.mux.HandleFunc("POST /api/fs/preview-plan", s.handleFSPreviewPlan)
+	s.mux.HandleFunc("GET /api/upload/tasks", s.handleUploadTasks)
+	s.mux.HandleFunc("POST /api/upload/init", s.handleUploadInit)
+	s.mux.HandleFunc("PUT /api/upload/{session}/chunk/{index}", s.handleUploadChunk)
+	s.mux.HandleFunc("POST /api/upload/{session}/complete", s.handleUploadComplete)
+	s.mux.HandleFunc("GET /api/upload/{session}", s.handleUploadStatus)
+	s.mux.HandleFunc("POST /api/upload/{session}/cancel", s.handleUploadCancel)
+	s.mux.HandleFunc("POST /api/upload/{session}/resolve", s.handleUploadResolve)
+	s.mux.HandleFunc("POST /api/fs/download", s.handleFSDownload)
+	s.mux.HandleFunc("POST /api/fs/preview", s.handleFSPreview)
 	s.mux.HandleFunc("GET /api/fs/stream", s.handleFSStream)
 	s.mux.HandleFunc("HEAD /api/fs/stream", s.handleFSStream)
 	s.mux.HandleFunc("POST /api/fs/settle", s.handleFSSettle)
 	s.mux.HandleFunc("GET /api/archive", s.handleListArchive)
+	s.mux.HandleFunc("POST /api/archive/clear-all", s.handleClearAllArchive)
+	s.mux.HandleFunc("POST /api/archive/{id}/clear", s.handleClearArchive)
 	s.mux.HandleFunc("POST /api/archive/{id}/restore", s.handleRestoreArchive)
 
 	// Shares / Pickup Codes / Direct Links
-	s.mux.HandleFunc("GET /api/shares", s.handleListShares)
-	s.mux.HandleFunc("POST /api/shares", s.handleCreateShare)
-	s.mux.HandleFunc("PATCH /api/shares/{id}", s.handleUpdateShare)
-	s.mux.HandleFunc("DELETE /api/shares/{id}", s.handleDeleteShare)
-	s.mux.HandleFunc("GET /api/shares/{id}/accesses", s.handleShareAccesses)
-	s.mux.HandleFunc("POST /api/shares/{id}/pickup", s.handleCreatePickup)
-	s.mux.HandleFunc("GET /api/shares/{id}/pickups", s.handleListPickups)
-	s.mux.HandleFunc("DELETE /api/pickups/{code}", s.handleDeletePickup)
-	s.mux.HandleFunc("POST /api/s/{id}/open", s.handleOpenShare)
-	s.mux.HandleFunc("POST /api/s/{id}/delivery", s.handleShareDelivery)
+	s.mux.HandleFunc("GET /api/share", s.handleListShares)
+	s.mux.HandleFunc("POST /api/share", s.handleCreateShare)
+	s.mux.HandleFunc("PATCH /api/share/{id}", s.handleUpdateShare)
+	s.mux.HandleFunc("DELETE /api/share/{id}", s.handleDeleteShare)
+	s.mux.HandleFunc("GET /api/share/{id}/accesses", s.handleShareAccesses)
+	s.mux.HandleFunc("POST /api/share/{id}/pickup", s.handleCreatePickup)
+	s.mux.HandleFunc("GET /api/share/{id}/pickup", s.handleListPickups)
+	s.mux.HandleFunc("DELETE /api/pickup/{code}", s.handleDeletePickup)
+	s.mux.HandleFunc("POST /api/s/{id}/resolve", s.handleShareResolve)
+	s.mux.HandleFunc("POST /api/s/{id}/list", s.handleShareList)
+	s.mux.HandleFunc("POST /api/s/{id}/download", s.handleShareDownload)
+	s.mux.HandleFunc("POST /api/s/{id}/preview", s.handleSharePreview)
 	s.mux.HandleFunc("POST /api/p/{code}/resolve", s.handleResolvePickup)
-	s.mux.HandleFunc("GET /api/direct-links", s.handleListDirectLinks)
-	s.mux.HandleFunc("POST /api/direct-links", s.handleCreateDirectLink)
-	s.mux.HandleFunc("PATCH /api/direct-links/{id}", s.handleUpdateDirectLink)
-	s.mux.HandleFunc("DELETE /api/direct-links/{id}", s.handleDeleteDirectLink)
+	s.mux.HandleFunc("POST /api/p/{code}/download", s.handlePickupDownload)
+	s.mux.HandleFunc("POST /api/p/{code}/preview", s.handlePickupPreview)
+	s.mux.HandleFunc("GET /api/direct-link", s.handleListDirectLinks)
+	s.mux.HandleFunc("POST /api/direct-link", s.handleCreateDirectLink)
+	s.mux.HandleFunc("GET /api/direct-link/nodes", s.handleNodeDirectLinks)
+	s.mux.HandleFunc("GET /api/direct-link/{id}/target", s.handleDirectLinkTarget)
+	s.mux.HandleFunc("PATCH /api/direct-link/{id}", s.handleUpdateDirectLink)
+	s.mux.HandleFunc("DELETE /api/direct-link/{id}", s.handleDeleteDirectLink)
 	s.mux.HandleFunc("GET /d/{token}", s.handleDirectLinkServe)
 	s.mux.HandleFunc("HEAD /d/{token}", s.handleDirectLinkServe)
 
@@ -101,6 +125,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/mail/messages/{id}/parts/{partId}/save", s.handleMailPartSave)
 
 	// Admin: Multi-Storage Pools
+	s.mux.HandleFunc("GET /api/admin/storages/providers", s.handleAdminListObjectProviders)
 	s.mux.HandleFunc("GET /api/admin/storages", s.handleAdminListStorages)
 	s.mux.HandleFunc("POST /api/admin/storages", s.handleAdminCreateStorage)
 	s.mux.HandleFunc("PATCH /api/admin/storages/{id}", s.handleAdminUpdateStorage)
@@ -145,6 +170,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/admin/settings", s.handleAdminGetSettings)
 	s.mux.HandleFunc("PUT /api/admin/settings", s.handleAdminSetSettings)
 	s.mux.HandleFunc("POST /api/admin/settings/reset", s.handleAdminResetSetting)
+	s.mux.HandleFunc("GET /api/admin/crypto/keys", s.handleAdminGetCryptoKeys)
+	s.mux.HandleFunc("POST /api/admin/crypto/keys", s.handleAdminAddCryptoKey)
+	s.mux.HandleFunc("PUT /api/admin/crypto/keys/{id}", s.handleAdminReplaceCryptoKey)
+	s.mux.HandleFunc("DELETE /api/admin/crypto/keys/{id}", s.handleAdminDeleteCryptoKey)
 	s.mux.HandleFunc("GET /api/admin/database/stats", s.handleAdminDBStats)
 	s.mux.HandleFunc("POST /api/admin/database/checkpoint", s.handleAdminDBCheckpoint)
 	s.mux.HandleFunc("POST /api/admin/database/integrity", s.handleAdminDBIntegrity)
@@ -163,20 +192,31 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 		origin := r.Header.Get("Origin")
 		if origin != "" {
 			rt := s.svc.Settings.Runtime(r.Context())
-			isSDK := strings.HasPrefix(r.URL.Path, "/api/sdk/") || auth.IsAPIKeyToken(extractToken(r))
-			allowed := false
-			var origins []string
-			if isSDK && rt.CORS.SDKEnabled {
-				origins = rt.CORS.SDKOrigins
-				allowed = matchOrigin(origin, origins)
-			} else if !isSDK && rt.CORS.MainEnabled {
-				origins = rt.CORS.MainOrigins
-				allowed = matchOrigin(origin, origins)
+			w.Header().Add("Vary", "Origin")
+			tok := extractToken(r)
+			isSDK := strings.HasPrefix(r.URL.Path, "/api/sdk/") || auth.IsAPIKeyToken(tok)
+			isSDKPreflight := !isSDK && r.Method == http.MethodOptions && headerContainsToken(r.Header.Values("Access-Control-Request-Headers"), "authorization")
+
+			matched, wildcard := false, false
+			if isSDK {
+				if rt.CORS.SDKEnabled {
+					matched, wildcard = matchOrigin(origin, rt.CORS.SDKOrigins)
+				}
+			} else {
+				if rt.CORS.MainEnabled {
+					matched, wildcard = matchOrigin(origin, rt.CORS.MainOrigins)
+				}
+				if !matched && isSDKPreflight && rt.CORS.SDKEnabled {
+					matched, wildcard = matchOrigin(origin, rt.CORS.SDKOrigins)
+				}
 			}
-			if allowed {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Vary", "Origin")
-				w.Header().Set("Access-Control-Allow-Credentials", "true")
+			if matched {
+				if wildcard {
+					w.Header().Set("Access-Control-Allow-Origin", "*")
+				} else {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Access-Control-Allow-Credentials", "true")
+				}
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD")
 				w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges, Content-Disposition")
@@ -186,27 +226,96 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if isMutatingMethod(r.Method) && origin != "" && !hasBearerAuth(r) && hasSessionCookie(r) {
+			if !isAllowedCookieOrigin(origin, r.Host, s.svc.Settings.Runtime(r.Context())) {
+				writeErr(w, service.ErrForbidden)
+				return
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func matchOrigin(origin string, allowList []string) bool {
-	for _, a := range allowList {
-		if a == "*" || strings.EqualFold(strings.TrimRight(a, "/"), strings.TrimRight(origin, "/")) {
-			return true
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func headerContainsToken(vals []string, target string) bool {
+	for _, v := range vals {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), target) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
+func hasBearerAuth(r *http.Request) bool {
+	return strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ")
+}
+
+func hasSessionCookie(r *http.Request) bool {
+	c, err := r.Cookie(sessionCookieName)
+	return err == nil && strings.TrimSpace(c.Value) != ""
+}
+
+func isAllowedCookieOrigin(origin, host string, rt settings.Runtime) bool {
+	if u, err := url.Parse(origin); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		if strings.EqualFold(u.Host, host) {
+			return true
+		}
+	}
+	if rt.CORS.MainEnabled {
+		for _, a := range rt.CORS.MainOrigins {
+			if a != "*" && strings.EqualFold(strings.TrimRight(a, "/"), strings.TrimRight(origin, "/")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchOrigin(origin string, allowList []string) (matched bool, wildcard bool) {
+	hasWildcard := false
+	for _, a := range allowList {
+		if a == "*" {
+			hasWildcard = true
+			continue
+		}
+		if strings.EqualFold(strings.TrimRight(a, "/"), strings.TrimRight(origin, "/")) {
+			return true, false
+		}
+	}
+	if hasWildcard {
+		return true, true
+	}
+	return false, false
+}
+
 func (s *Server) realIP(r *http.Request) string {
 	rt := s.svc.Settings.Runtime(r.Context())
-	trusted, _ := clientip.Parse(rt.Auth.TrustedProxies)
-	addr := clientip.Extract(r, trusted)
+	addr := clientip.Extract(r, rt.Auth.TrustedProxyPrefixes)
 	if !addr.IsValid() {
 		return ""
 	}
 	return addr.String()
+}
+
+func (s *Server) isRequestSecure(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		return false
+	}
+	rt := s.svc.Settings.Runtime(r.Context())
+	return clientip.IsTrustedPeer(r.RemoteAddr, rt.Auth.TrustedProxyPrefixes)
 }
 
 func extractToken(r *http.Request) string {
@@ -236,7 +345,7 @@ func (s *Server) requireUser(w http.ResponseWriter, r *http.Request) (service.Pr
 	return p, true
 }
 
-func (s *Server) requireAdminPerm(w http.ResponseWriter, r *http.Request, bit perm.Bit) (service.Principal, bool) {
+func (s *Server) requireSessionUser(w http.ResponseWriter, r *http.Request) (service.Principal, bool) {
 	p, ok := s.requireUser(w, r)
 	if !ok {
 		return p, false
@@ -245,11 +354,33 @@ func (s *Server) requireAdminPerm(w http.ResponseWriter, r *http.Request, bit pe
 		writeErr(w, service.ErrForbidden)
 		return service.Principal{}, false
 	}
+	return p, true
+}
+
+func (s *Server) requireAdminPerm(w http.ResponseWriter, r *http.Request, bit perm.Bit) (service.Principal, bool) {
+	p, ok := s.requireSessionUser(w, r)
+	if !ok {
+		return p, false
+	}
 	if !p.HasPerm(bit) {
 		writeErr(w, service.ErrForbidden)
 		return service.Principal{}, false
 	}
 	return p, true
+}
+
+func (s *Server) requireAnyAdminPerm(w http.ResponseWriter, r *http.Request, bits ...perm.Bit) (service.Principal, bool) {
+	p, ok := s.requireSessionUser(w, r)
+	if !ok {
+		return p, false
+	}
+	for _, b := range bits {
+		if p.HasPerm(b) {
+			return p, true
+		}
+	}
+	writeErr(w, service.ErrForbidden)
+	return service.Principal{}, false
 }
 
 type apiResp struct {
@@ -261,6 +392,7 @@ type apiResp struct {
 type apiError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	Detail  string `json:"detail,omitempty"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
@@ -271,16 +403,26 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 
 func writeErr(w http.ResponseWriter, err error) {
 	status, code := mapError(err)
+	msg := err.Error()
+	detail := msg
+	if status >= http.StatusInternalServerError {
+		log.Printf("httpapi internal error (%s): %v", code, err)
+		msg = "internal server error"
+		detail = ""
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(apiResp{
 		OK:    false,
-		Error: &apiError{Code: code, Message: err.Error()},
+		Error: &apiError{Code: code, Message: msg, Detail: detail},
 	})
 }
 
 func mapError(err error) (int, string) {
+	var maxBytesErr *http.MaxBytesError
 	switch {
+	case errors.As(err, &maxBytesErr):
+		return http.StatusRequestEntityTooLarge, "payload_too_large"
 	case errors.Is(err, service.ErrUnauthorized):
 		return http.StatusUnauthorized, "unauthorized"
 	case errors.Is(err, service.ErrForbidden):
@@ -289,7 +431,9 @@ func mapError(err error) (int, string) {
 		return http.StatusNotFound, "not_found"
 	case errors.Is(err, service.ErrConflict):
 		return http.StatusConflict, "conflict"
-	case errors.Is(err, service.ErrBadRequest):
+	case errors.Is(err, service.ErrBadRequest),
+		errors.Is(err, settings.ErrUnknownKey),
+		errors.Is(err, settings.ErrInvalidValue):
 		return http.StatusBadRequest, "bad_request"
 	case errors.Is(err, service.ErrQuotaExceeded):
 		return http.StatusInsufficientStorage, "quota_exceeded"
@@ -304,15 +448,89 @@ func mapError(err error) (int, string) {
 	}
 }
 
-func decodeJSON(r *http.Request, dst any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<20))
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
 	if err := dec.Decode(dst); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return err
+		}
+		return service.ErrBadRequest
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return service.ErrBadRequest
 	}
 	return nil
 }
 
-func setSessionCookie(w http.ResponseWriter, r *http.Request, token string, expUnix int64) {
+func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
+	err := dec.Decode(dst)
+	if err == nil {
+		var trailing any
+		if tErr := dec.Decode(&trailing); tErr != io.EOF {
+			return service.ErrBadRequest
+		}
+		return nil
+	}
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		return err
+	}
+	return service.ErrBadRequest
+}
+
+func clampLimit(raw string, def, max int) int {
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return def
+	}
+	if v > max {
+		return max
+	}
+	return v
+}
+
+func clampOffset(raw string) int {
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
+}
+
+func nonNilSlice[T any](in []T) []T {
+	if in == nil {
+		return []T{}
+	}
+	return in
+}
+
+func paginateSlice[T any](items []T, limit, offset int) []T {
+	if offset >= len(items) {
+		return []T{}
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	return nonNilSlice(items[offset:end])
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token string, expUnix int64) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    token,
@@ -320,11 +538,11 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, token string, expU
 		Expires:  time.Unix(expUnix, 0),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		Secure:   s.isRequestSecure(r),
 	})
 }
 
-func clearSessionCookie(w http.ResponseWriter) {
+func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
@@ -332,5 +550,6 @@ func clearSessionCookie(w http.ResponseWriter) {
 		MaxAge:   -1,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
+		Secure:   s.isRequestSecure(r),
 	})
 }

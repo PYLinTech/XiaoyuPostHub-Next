@@ -13,6 +13,8 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -672,4 +674,58 @@ func TestConnTimeoutBoundsSlowClient(t *testing.T) {
 		}
 	}
 	t.Fatal("超过单连接总时长上限后服务端应断开连接")
+}
+
+func TestSMTPSmugglingBareLFRejected(t *testing.T) {
+	rcv := &fakeReceiver{}
+	srv, addr := startServer(t, Config{Receiver: rcv})
+	defer srv.Shutdown(context.Background())
+
+	c := dialSmtp(t, addr)
+	defer c.close()
+	c.send(t, "EHLO smuggle.example")
+	c.readEhlo(t)
+	c.send(t, "MAIL FROM:<a@example.org>")
+	c.expect(t, "250")
+	c.send(t, "RCPT TO:<b@example.org>")
+	c.expect(t, "250")
+	c.send(t, "DATA")
+	c.expect(t, "354")
+
+	// Send bare-LF smuggling payload followed by genuine <CRLF>.<CRLF> and QUIT.
+	payload := "Subject: one\r\n\r\nhello\n.\nMAIL FROM:<smuggled@evil>\r\n.\r\nQUIT\r\n"
+	if _, err := c.conn.Write([]byte(payload)); err != nil {
+		t.Fatal(err)
+	}
+	c.expect(t, "250")
+	c.expect(t, "221")
+	envs, bodies, _ := rcv.snapshot()
+	if len(envs) != 1 || len(bodies) != 1 {
+		t.Fatalf("bare-LF smuggling 不应拆分出第 2 封邮件: envs=%d", len(envs))
+	}
+	if !strings.Contains(string(bodies[0]), "MAIL FROM:<smuggled@evil>") {
+		t.Fatalf("smuggled 内容应作为第一封正文的一部分保留: %q", bodies[0])
+	}
+}
+
+func TestSMTPTempSpoolErrorBefore354(t *testing.T) {
+	rcv := &fakeReceiver{}
+	// TempDir pointing to a regular file forces MkdirAll/CreateTemp failure before 354.
+	badTemp := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(badTemp, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, addr := startServer(t, Config{Receiver: rcv, TempDir: badTemp})
+	defer srv.Shutdown(context.Background())
+
+	c := dialSmtp(t, addr)
+	defer c.close()
+	c.send(t, "EHLO spool.example")
+	c.readEhlo(t)
+	c.send(t, "MAIL FROM:<a@example.org>")
+	c.expect(t, "250")
+	c.send(t, "RCPT TO:<b@example.org>")
+	c.expect(t, "250")
+	c.send(t, "DATA")
+	c.expect(t, "451")
 }

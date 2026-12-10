@@ -29,7 +29,9 @@ const (
 	// defaultConnTimeout 是单条连接的总时长上限。只读超时会逐次重置，
 	// 对端只要持续慢速发字节就永远不触发——协程、socket 与 DATA 临时文件
 	// 因此可以被无限期占住。总时长从 accept 起算，独立于每次读。
-	defaultConnTimeout = 10 * time.Minute
+	defaultConnTimeout   = 10 * time.Minute
+	defaultWriteTimeout  = 30 * time.Second
+	maxOversizedDiscard  = int64(4 << 20)
 	// defaultTempDir 留空时退回 os.TempDir。
 	defaultTempDir = ""
 
@@ -84,7 +86,6 @@ func (c Config) withDefaults() Config {
 type Server struct {
 	cfg Config
 	lim *limiter
-	now func() time.Time
 
 	wg      sync.WaitGroup
 	mu      sync.Mutex
@@ -99,7 +100,6 @@ func New(cfg Config) *Server {
 	return &Server{
 		cfg:     cfg,
 		lim:     newLimiter(cfg.MaxConnsPerIP, cfg.MessagesPerMinute, time.Now),
-		now:     time.Now,
 		closeCh: make(chan struct{}),
 	}
 }
@@ -107,6 +107,11 @@ func New(cfg Config) *Server {
 // Serve 在给定 listener 上接受连接直到 Shutdown 或 listener 失效。
 func (s *Server) Serve(ln net.Listener) error {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	}
 	s.ln = ln
 	s.mu.Unlock()
 	for {
@@ -121,7 +126,15 @@ func (s *Server) Serve(ln net.Listener) error {
 			}
 			return err
 		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			s.wg.Wait()
+			return nil
+		}
 		s.wg.Add(1)
+		s.mu.Unlock()
 		go s.handle(conn)
 	}
 }
@@ -177,10 +190,16 @@ type connState struct {
 //     会被当成下一条命令解析）。
 //
 // 超长时返回 truncated=true，调用方据此回 500/置 oversized。
-func readLine(r *bufio.Reader, max int) (line []byte, truncated bool, err error) {
+func readLine(r *bufio.Reader, max int) (line []byte, truncated bool, endsCRLF bool, err error) {
 	buf := make([]byte, 0, 256)
+	var prev2, prev1 byte
 	for {
 		frag, rerr := r.ReadSlice('\n')
+		if len(frag) >= 2 {
+			prev2, prev1 = frag[len(frag)-2], frag[len(frag)-1]
+		} else if len(frag) == 1 {
+			prev2, prev1 = prev1, frag[0]
+		}
 		if len(frag) > 0 && !truncated {
 			if room := max - len(buf); room > 0 {
 				if len(frag) > room {
@@ -194,12 +213,12 @@ func readLine(r *bufio.Reader, max int) (line []byte, truncated bool, err error)
 			}
 		}
 		if rerr == nil {
-			return buf, truncated, nil
+			return buf, truncated, prev2 == '\r' && prev1 == '\n', nil
 		}
 		if errors.Is(rerr, bufio.ErrBufferFull) {
 			continue // 分片已丢弃或已记账，继续读到换行
 		}
-		return buf, truncated, rerr
+		return buf, truncated, false, rerr
 	}
 }
 
@@ -218,45 +237,62 @@ func (st *connState) resetSession() {
 	st.resetTransaction()
 }
 
-func (s *Server) handle(conn net.Conn) {
+func (s *Server) writef(conn net.Conn, connDeadline time.Time, format string, args ...any) {
+	dl := time.Now().Add(defaultWriteTimeout)
+	if !connDeadline.IsZero() && dl.After(connDeadline) {
+		dl = connDeadline
+	}
+	_ = conn.SetWriteDeadline(dl)
+	_, _ = fmt.Fprintf(conn, format, args...)
+}
+
+func (s *Server) handle(rawConn net.Conn) {
 	defer s.wg.Done()
 	remoteIP := ""
-	if host, _, err := net.SplitHostPort(conn.RemoteAddr().String()); err == nil {
-		remoteIP = host
+	if rawConn.RemoteAddr() != nil {
+		if host, _, err := net.SplitHostPort(rawConn.RemoteAddr().String()); err == nil {
+			remoteIP = host
+		}
 	}
 
 	if !s.lim.acquire(remoteIP) {
-		fmt.Fprintf(conn, "421 %s too many connections from your address\r\n", s.cfg.Hostname)
-		conn.Close()
+		s.writef(rawConn, time.Time{}, "421 %s too many connections from your address\r\n", s.cfg.Hostname)
+		_ = rawConn.Close()
 		return
 	}
+
+	conn := rawConn
 	defer func() {
 		s.lim.release(remoteIP)
-		conn.Close()
+		_ = conn.Close()
+		if conn != rawConn {
+			_ = rawConn.Close()
+		}
 	}()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	fmt.Fprintf(conn, "220 %s ESMTP XiaoyuPostHub-Next\r\n", s.cfg.Hostname)
+	// 连接总时长上限。readDeadline 只在"每次读"上重置，慢速持续发送的
+	// 对端永远不触发；总时长从 accept 起算，独立于每一次读。
+	connDeadline := time.Now().Add(s.cfg.ConnTimeout)
+	s.writef(conn, connDeadline, "220 %s ESMTP XiaoyuPostHub-Next\r\n", s.cfg.Hostname)
 
 	reader := bufio.NewReader(conn)
 	st := &connState{remoteIP: remoteIP, seen: map[string]struct{}{}}
 
-	// 连接总时长上限。readDeadline 只在"每次读"上重置，慢速持续发送的
-	// 对端永远不触发；总时长从 accept 起算，独立于每一次读。
-	connDeadline := time.Now().Add(s.cfg.ConnTimeout)
 	// 关闭时中断在途连接：只关 listener 的话，已建立的连接会一直跑到
 	// 自己的超时，设置热生效因此无法真正踢掉它们。
 	watchDone := make(chan struct{})
 	defer close(watchDone)
-	go func() {
+	go func(c net.Conn) {
 		select {
 		case <-s.closeCh:
-			_ = conn.Close()
+			cancel()
+			_ = c.Close()
 		case <-watchDone:
 		}
-	}()
+	}(rawConn)
 
 	for {
 		if time.Now().After(connDeadline) {
@@ -267,12 +303,12 @@ func (s *Server) handle(conn net.Conn) {
 			deadline = connDeadline
 		}
 		_ = conn.SetReadDeadline(deadline)
-		line, truncated, err := readLine(reader, maxCommandLine)
+		line, truncated, _, err := readLine(reader, maxCommandLine)
 		if err != nil {
 			return // IO 错误 / 超时 / 对端关闭：静默结束
 		}
 		if truncated {
-			fmt.Fprint(conn, "500 command line too long\r\n")
+			s.writef(conn, connDeadline, "500 command line too long\r\n")
 			continue
 		}
 		// 命令总数封顶：MAIL FROM 每次都会触发 SPF 求值（最多 10 次 DNS 查询），
@@ -280,10 +316,10 @@ func (s *Server) handle(conn net.Conn) {
 		// 换来对任意域的持续 DNS 放大。
 		st.commands++
 		if st.commands > maxCommandsPerConn {
-			fmt.Fprint(conn, "421 4.5.2 Too many commands\r\n")
+			s.writef(conn, connDeadline, "421 4.5.2 Too many commands\r\n")
 			return
 		}
-		keepGoing, upConn, upReader := s.serveCommand(ctx, conn, reader, line, st)
+		keepGoing, upConn, upReader := s.serveCommand(ctx, conn, reader, line, st, connDeadline)
 		if upConn != nil {
 			conn = upConn
 		}
@@ -299,10 +335,10 @@ func (s *Server) handle(conn net.Conn) {
 // serveCommand 处理一条命令。返回 keepGoing=false 表示应关闭连接；
 // STARTTLS 成功时返回升级后的 conn/reader。
 func (s *Server) serveCommand(ctx context.Context, conn net.Conn, reader *bufio.Reader,
-	raw []byte, st *connState) (bool, net.Conn, *bufio.Reader) {
+	raw []byte, st *connState, connDeadline time.Time) (bool, net.Conn, *bufio.Reader) {
 	line := strings.TrimRight(string(raw), "\r\n")
 	if line == "" {
-		fmt.Fprint(conn, "500 empty command\r\n")
+		s.writef(conn, connDeadline, "500 empty command\r\n")
 		return true, nil, nil
 	}
 	verb, arg, _ := strings.Cut(line, " ")
@@ -311,81 +347,91 @@ func (s *Server) serveCommand(ctx context.Context, conn net.Conn, reader *bufio.
 
 	switch verb {
 	case "EHLO", "HELO":
-		s.cmdGreet(conn, verb, arg, st)
+		s.cmdGreet(conn, connDeadline, verb, arg, st)
 	case "STARTTLS":
-		if up, upr, ok := s.cmdStartTLS(conn, st); ok {
+		if up, upr, ok := s.cmdStartTLS(conn, reader, arg, st, connDeadline); ok {
 			if up == nil {
-				return false, nil, nil // 握手失败：关连接
+				return false, nil, nil // 握手失败或违规流水线：关连接
 			}
 			return true, up, upr
 		}
 	case "MAIL":
-		s.cmdMail(ctx, conn, arg, st)
+		s.cmdMail(ctx, conn, connDeadline, arg, st)
 	case "RCPT":
-		s.cmdRcpt(ctx, conn, arg, st)
+		s.cmdRcpt(ctx, conn, connDeadline, arg, st)
 	case "DATA":
-		s.cmdData(ctx, conn, reader, st)
+		if !s.cmdData(ctx, conn, connDeadline, reader, st) {
+			return false, nil, nil
+		}
 	case "RSET":
 		st.resetTransaction()
-		fmt.Fprint(conn, "250 2.0.0 Ok\r\n")
+		s.writef(conn, connDeadline, "250 2.0.0 Ok\r\n")
 	case "NOOP":
-		fmt.Fprint(conn, "250 2.0.0 Ok\r\n")
+		s.writef(conn, connDeadline, "250 2.0.0 Ok\r\n")
 	case "VRFY":
-		fmt.Fprint(conn, "252 Cannot VRFY\r\n")
+		s.writef(conn, connDeadline, "252 Cannot VRFY\r\n")
 	case "QUIT":
-		fmt.Fprint(conn, "221 2.0.0 Bye\r\n")
+		s.writef(conn, connDeadline, "221 2.0.0 Bye\r\n")
 		return false, nil, nil
 	default:
-		fmt.Fprint(conn, "502 5.5.1 Command not implemented\r\n")
+		s.writef(conn, connDeadline, "502 5.5.1 Command not implemented\r\n")
 	}
 	return true, nil, nil
 }
 
-func (s *Server) cmdGreet(conn net.Conn, verb, arg string, st *connState) {
-	if arg == "" {
-		fmt.Fprint(conn, "501 5.5.2 Missing domain/address argument\r\n")
+func (s *Server) cmdGreet(conn net.Conn, connDeadline time.Time, verb, arg string, st *connState) {
+	if arg == "" || strings.ContainsAny(arg, " \t\r\n") {
+		s.writef(conn, connDeadline, "501 5.5.2 Invalid domain/address argument\r\n")
 		return
 	}
+	safeArg := sanitizeText(arg)
 	// 重新 EHLO/HELO 开始一个新事务（RFC 5321）。
-	st.helo = arg
-	st.mailSet = false
-	st.rcpts = nil
-	st.seen = map[string]struct{}{}
-	st.mailFrom = ""
-	st.declaredSize = 0
-	st.spfResult = ""
+	st.resetTransaction()
+	st.helo = safeArg
 
 	if verb == "EHLO" {
-		fmt.Fprintf(conn, "250-%s Hello %s\r\n", s.cfg.Hostname, arg)
-		fmt.Fprintf(conn, "250-SIZE %d\r\n", s.cfg.MaxMessageBytes)
-		fmt.Fprint(conn, "250-8BITMIME\r\n")
+		s.writef(conn, connDeadline, "250-%s Hello %s\r\n", s.cfg.Hostname, safeArg)
+		s.writef(conn, connDeadline, "250-SIZE %d\r\n", s.cfg.MaxMessageBytes)
+		s.writef(conn, connDeadline, "250-8BITMIME\r\n")
 		if s.cfg.TLSConfig != nil && !st.tls {
-			fmt.Fprint(conn, "250-STARTTLS\r\n")
+			s.writef(conn, connDeadline, "250-STARTTLS\r\n")
 		}
-		fmt.Fprint(conn, "250 HELP\r\n")
+		s.writef(conn, connDeadline, "250 HELP\r\n")
 	} else {
-		fmt.Fprintf(conn, "250 %s Hello %s\r\n", s.cfg.Hostname, arg)
+		s.writef(conn, connDeadline, "250 %s Hello %s\r\n", s.cfg.Hostname, safeArg)
 	}
 }
 
 // cmdStartTLS 返回 (tlsConn, reader, 是否进入了 TLS 流程)。
-// ok=true 且 tlsConn=nil 表示握手失败应关连接。
-func (s *Server) cmdStartTLS(conn net.Conn, st *connState) (net.Conn, *bufio.Reader, bool) {
+// ok=true 且 tlsConn=nil 表示握手失败或存在流水线注入应关连接。
+func (s *Server) cmdStartTLS(conn net.Conn, reader *bufio.Reader, arg string, st *connState, connDeadline time.Time) (net.Conn, *bufio.Reader, bool) {
 	if s.cfg.TLSConfig == nil {
-		fmt.Fprint(conn, "502 5.5.1 STARTTLS not offered\r\n")
+		s.writef(conn, connDeadline, "502 5.5.1 STARTTLS not offered\r\n")
+		return nil, nil, false
+	}
+	if arg != "" {
+		s.writef(conn, connDeadline, "501 5.5.4 Syntax error (no parameters allowed)\r\n")
 		return nil, nil, false
 	}
 	if st.helo == "" {
-		fmt.Fprint(conn, "503 5.5.1 Send EHLO first\r\n")
+		s.writef(conn, connDeadline, "503 5.5.1 Send EHLO first\r\n")
 		return nil, nil, false
 	}
 	if st.tls {
-		fmt.Fprint(conn, "503 5.5.1 TLS already active\r\n")
+		s.writef(conn, connDeadline, "503 5.5.1 TLS already active\r\n")
 		return nil, nil, false
 	}
-	fmt.Fprint(conn, "220 2.0.0 Ready to start TLS\r\n")
+	if reader.Buffered() > 0 {
+		s.writef(conn, connDeadline, "501 5.5.4 Pipelining after STARTTLS not allowed\r\n")
+		return nil, nil, true
+	}
+	s.writef(conn, connDeadline, "220 2.0.0 Ready to start TLS\r\n")
 	tlsConn := tls.Server(conn, s.cfg.TLSConfig.Clone())
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	dl := time.Now().Add(30 * time.Second)
+	if dl.After(connDeadline) {
+		dl = connDeadline
+	}
+	_ = conn.SetDeadline(dl)
 	if err := tlsConn.Handshake(); err != nil {
 		return nil, nil, true
 	}
@@ -423,154 +469,195 @@ func parsePath(arg, keyword string) (addr string, params map[string]string, ok b
 	return addr, params, true
 }
 
-func (s *Server) cmdMail(ctx context.Context, conn net.Conn, arg string, st *connState) {
+func (s *Server) cmdMail(ctx context.Context, conn net.Conn, connDeadline time.Time, arg string, st *connState) {
 	if st.helo == "" {
-		fmt.Fprint(conn, "503 5.5.1 Send EHLO first\r\n")
+		s.writef(conn, connDeadline, "503 5.5.1 Send EHLO first\r\n")
 		return
 	}
 	if st.mailSet {
-		fmt.Fprint(conn, "503 5.5.1 Nested MAIL command\r\n")
+		s.writef(conn, connDeadline, "503 5.5.1 Nested MAIL command\r\n")
 		return
 	}
 	from, params, ok := parsePath(arg, "FROM")
 	if !ok {
-		fmt.Fprint(conn, "501 5.5.4 Syntax: MAIL FROM:<address>\r\n")
+		s.writef(conn, connDeadline, "501 5.5.4 Syntax: MAIL FROM:<address>\r\n")
 		return
 	}
 	var size int64
 	if v := params["SIZE"]; v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < 0 {
-			fmt.Fprint(conn, "501 5.5.4 Invalid SIZE parameter\r\n")
+			s.writef(conn, connDeadline, "501 5.5.4 Invalid SIZE parameter\r\n")
 			return
 		}
 		size = n
 		if size > s.cfg.MaxMessageBytes {
-			fmt.Fprintf(conn, "552 5.3.4 Message exceeds fixed size limit %d\r\n", s.cfg.MaxMessageBytes)
+			s.writef(conn, connDeadline, "552 5.3.4 Message exceeds fixed size limit %d\r\n", s.cfg.MaxMessageBytes)
 			return
 		}
 	}
 	result, err := s.cfg.Receiver.CheckSender(ctx, st.remoteIP, st.helo, from)
 	if err != nil {
-		replyReceiverError(conn, err)
+		s.replyReceiverError(conn, connDeadline, err)
 		return
 	}
 	st.mailSet = true
 	st.mailFrom = from
 	st.declaredSize = size
 	st.spfResult = result
-	fmt.Fprint(conn, "250 2.1.0 Sender ok\r\n")
+	s.writef(conn, connDeadline, "250 2.1.0 Sender ok\r\n")
 }
 
-func (s *Server) cmdRcpt(ctx context.Context, conn net.Conn, arg string, st *connState) {
+func (s *Server) cmdRcpt(ctx context.Context, conn net.Conn, connDeadline time.Time, arg string, st *connState) {
 	if !st.mailSet {
-		fmt.Fprint(conn, "503 5.5.1 Send MAIL first\r\n")
+		s.writef(conn, connDeadline, "503 5.5.1 Send MAIL first\r\n")
 		return
 	}
 	if len(st.rcpts) >= maxRecipients {
-		fmt.Fprint(conn, "452 4.5.3 Too many recipients\r\n")
+		s.writef(conn, connDeadline, "452 4.5.3 Too many recipients\r\n")
 		return
 	}
 	addr, _, ok := parsePath(arg, "TO")
 	if !ok {
-		fmt.Fprint(conn, "501 5.5.4 Syntax: RCPT TO:<address>\r\n")
+		s.writef(conn, connDeadline, "501 5.5.4 Syntax: RCPT TO:<address>\r\n")
 		return
 	}
 	key := strings.ToLower(strings.TrimSpace(addr))
 	if _, dup := st.seen[key]; dup {
 		// 重复收件人幂等回应，不重复记账。
-		fmt.Fprint(conn, "250 2.1.5 Recipient ok (duplicate)\r\n")
+		s.writef(conn, connDeadline, "250 2.1.5 Recipient ok (duplicate)\r\n")
 		return
 	}
 	if err := s.cfg.Receiver.VerifyRecipient(ctx, addr, st.declaredSize); err != nil {
-		replyReceiverError(conn, err)
+		s.replyReceiverError(conn, connDeadline, err)
 		return
 	}
 	st.seen[key] = struct{}{}
 	st.rcpts = append(st.rcpts, addr)
-	fmt.Fprint(conn, "250 2.1.5 Recipient ok\r\n")
+	s.writef(conn, connDeadline, "250 2.1.5 Recipient ok\r\n")
 }
 
-func (s *Server) cmdData(ctx context.Context, conn net.Conn, reader *bufio.Reader, st *connState) {
+func (s *Server) cmdData(ctx context.Context, conn net.Conn, connDeadline time.Time, reader *bufio.Reader, st *connState) bool {
 	if !st.mailSet {
-		fmt.Fprint(conn, "503 5.5.1 Send MAIL first\r\n")
-		return
+		s.writef(conn, connDeadline, "503 5.5.1 Send MAIL first\r\n")
+		return true
 	}
 	if len(st.rcpts) == 0 {
-		fmt.Fprint(conn, "503 5.5.1 No valid recipients\r\n")
-		return
+		s.writef(conn, connDeadline, "503 5.5.1 No valid recipients\r\n")
+		return true
 	}
 	if !s.lim.allowMessage(st.remoteIP) {
-		fmt.Fprint(conn, "451 4.7.1 Rate limit exceeded, try again later\r\n")
-		return
+		s.writef(conn, connDeadline, "451 4.7.1 Rate limit exceeded, try again later\r\n")
+		return true
 	}
-	fmt.Fprint(conn, "354 Start mail input; end with <CRLF>.<CRLF>\r\n")
 
+	if s.cfg.TempDir != "" {
+		if err := os.MkdirAll(s.cfg.TempDir, 0o700); err != nil {
+			s.writef(conn, connDeadline, "451 4.3.0 Local spool unavailable\r\n")
+			st.resetTransaction()
+			return true
+		}
+	}
 	f, err := os.CreateTemp(s.cfg.TempDir, "smtpd-*")
 	if err != nil {
-		fmt.Fprint(conn, "451 4.3.0 Local spool unavailable\r\n")
+		s.writef(conn, connDeadline, "451 4.3.0 Local spool unavailable\r\n")
 		st.resetTransaction()
-		return
+		return true
 	}
 	tempName := f.Name()
 	defer os.Remove(tempName)
 
+	s.writef(conn, connDeadline, "354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+
 	var written int64
+	var discarded int64
 	oversized := false
+	spoolErr := false
+	prevCRLF := true
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(s.cfg.ReadTimeout))
+		if time.Now().After(connDeadline) {
+			f.Close()
+			return false
+		}
+		dl := time.Now().Add(s.cfg.ReadTimeout)
+		if dl.After(connDeadline) {
+			dl = connDeadline
+		}
+		_ = conn.SetReadDeadline(dl)
 		// DATA 正文同样要在缓冲前封顶：这里原本完全没有行长上限，一条超长
 		// 行会让 bufio 按已收到的字节数持续分配。超限即置 oversized 并把
 		// 该行丢弃到换行，保持与点行协议的同步。
-		raw, truncated, rerr := readLine(reader, maxDataLine)
+		raw, truncated, endsWithCRLF, rerr := readLine(reader, maxDataLine)
 		if rerr != nil {
 			// 对端在点行之前断开：丢弃半成品，连接随之关闭。
 			f.Close()
-			return
+			return false
+		}
+		if prevCRLF && !truncated && string(raw) == ".\r\n" {
+			break
 		}
 		if truncated {
 			oversized = true
+		}
+		if oversized || spoolErr {
+			discarded += int64(len(raw))
+			prevCRLF = endsWithCRLF
+			if discarded > maxOversizedDiscard {
+				f.Close()
+				if spoolErr {
+					s.writef(conn, connDeadline, "451 4.3.0 Local spool error\r\n")
+				} else {
+					s.writef(conn, connDeadline, "552 5.3.4 Message exceeds size limit %d\r\n", s.cfg.MaxMessageBytes)
+				}
+				return false
+			}
 			continue
 		}
+
 		body := raw
 		crlf := ""
 		switch {
-		case strings.HasSuffix(string(body), "\r\n"):
+		case len(body) >= 2 && body[len(body)-2] == '\r' && body[len(body)-1] == '\n':
 			body = body[:len(body)-2]
 			crlf = "\r\n"
-		case strings.HasSuffix(string(body), "\n"):
+		case len(body) >= 1 && body[len(body)-1] == '\n':
 			body = body[:len(body)-1]
 			crlf = "\n"
 		}
-		if string(body) == "." {
-			break
-		}
-		if len(body) > 0 && body[0] == '.' {
+		if prevCRLF && len(body) > 0 && body[0] == '.' {
 			body = body[1:] // 点消除
 		}
-		if !oversized {
-			n, werr := f.Write(body)
-			written += int64(n)
-			if crlf != "" {
-				nn, _ := f.WriteString(crlf)
-				written += int64(nn)
-			}
-			if werr != nil || written > s.cfg.MaxMessageBytes {
-				oversized = true
-			}
+		n, werr := f.Write(body)
+		written += int64(n)
+		if werr == nil && crlf != "" {
+			nn, cwerr := f.WriteString(crlf)
+			written += int64(nn)
+			werr = cwerr
 		}
+		if werr != nil {
+			spoolErr = true
+		} else if written > s.cfg.MaxMessageBytes {
+			oversized = true
+		}
+		prevCRLF = endsWithCRLF
+	}
+	if spoolErr {
+		f.Close()
+		s.writef(conn, connDeadline, "451 4.3.0 Local spool error\r\n")
+		st.resetTransaction()
+		return true
 	}
 	if oversized {
 		f.Close()
-		fmt.Fprintf(conn, "552 5.3.4 Message exceeds size limit %d\r\n", s.cfg.MaxMessageBytes)
+		s.writef(conn, connDeadline, "552 5.3.4 Message exceeds size limit %d\r\n", s.cfg.MaxMessageBytes)
 		st.resetTransaction()
-		return
+		return true
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		f.Close()
-		fmt.Fprint(conn, "451 4.3.0 Local spool error\r\n")
+		s.writef(conn, connDeadline, "451 4.3.0 Local spool error\r\n")
 		st.resetTransaction()
-		return
+		return true
 	}
 	rerr := s.cfg.Receiver.Receive(ctx, mailin.Envelope{
 		RemoteIP:   st.remoteIP,
@@ -581,22 +668,22 @@ func (s *Server) cmdData(ctx context.Context, conn net.Conn, reader *bufio.Reade
 	}, f)
 	f.Close()
 	if rerr != nil {
-		replyReceiverError(conn, rerr)
+		s.replyReceiverError(conn, connDeadline, rerr)
 	} else {
-		fmt.Fprint(conn, "250 2.0.0 Ok queued\r\n")
+		s.writef(conn, connDeadline, "250 2.0.0 Ok queued\r\n")
 	}
 	st.resetTransaction()
+	return true
 }
 
 // replyReceiverError 把 Receiver 的错误映射成 SMTP 应答：
 // *StatusError 用其自带码，其它一律 451（让对方安全重试）。
-func replyReceiverError(conn net.Conn, err error) {
-	var se *mailin.StatusError
-	if errors.As(err, &se) {
-		fmt.Fprintf(conn, "%d %s\r\n", se.Code, sanitizeText(se.Message))
+func (s *Server) replyReceiverError(conn net.Conn, connDeadline time.Time, err error) {
+	if se := mailin.AsStatusError(err); se != nil {
+		s.writef(conn, connDeadline, "%d %s\r\n", se.Code, sanitizeText(se.Message))
 		return
 	}
-	fmt.Fprint(conn, "451 4.3.0 Local processing error\r\n")
+	s.writef(conn, connDeadline, "451 4.3.0 Local processing error\r\n")
 }
 
 // sanitizeText 防止业务错误文本里混入 CR/LF 做应答注入。

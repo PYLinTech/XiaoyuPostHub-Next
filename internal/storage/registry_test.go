@@ -3,6 +3,8 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -25,7 +27,7 @@ func TestRegistrySelectForWriteAndHotReload(t *testing.T) {
 		Status:              StatusActive,
 		IsDefault:           true,
 		Priority:            10,
-		QuotaBytes:          1000,
+		QuotaBytes:          new(int64(1000)),
 		UploadChunkBytes:    2 << 20,
 		UploadConcurrency:   2,
 		DownloadConcurrency: 4,
@@ -39,7 +41,7 @@ func TestRegistrySelectForWriteAndHotReload(t *testing.T) {
 		Status:              StatusActive,
 		IsDefault:           false,
 		Priority:            20,
-		QuotaBytes:          5000,
+		QuotaBytes:          new(int64(5000)),
 		UploadChunkBytes:    4 << 20,
 		UploadConcurrency:   4,
 		DownloadConcurrency: 8,
@@ -53,7 +55,7 @@ func TestRegistrySelectForWriteAndHotReload(t *testing.T) {
 		Status:         StatusReadOnly,
 		IsDefault:      false,
 		Priority:       5,
-		QuotaBytes:     5000,
+		QuotaBytes:     new(int64(5000)),
 		DeliveryPolicy: DeliveryProxyPreferred,
 		Local:          &LocalConfig{RootDir: dir3, AtomicWrite: true},
 	}
@@ -90,7 +92,7 @@ func TestRegistrySelectForWriteAndHotReload(t *testing.T) {
 		t.Fatalf("readonly storage should still be readable: %v", err)
 	}
 	cfg3.Status = StatusDisabled
-	if err := reg.Upsert(cfg3); err != nil {
+	if err := reg.ReplaceAll([]BackendConfig{cfg1, cfg2, cfg3}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reg.Get("stg_3"); !errors.Is(err, ErrStorageDisabled) {
@@ -103,4 +105,65 @@ func TestRegistrySelectForWriteAndHotReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	rel()
+
+	// Explicit unlimited semantic: nil is unlimited; 0 is rejected.
+	zeroCfg := cfg1
+	zeroCfg.ID = "stg_zero"
+	zeroCfg.Name = "零限制非法"
+	zeroCfg.QuotaBytes = new(int64(0))
+	if err := zeroCfg.Validate(); err == nil {
+		t.Fatalf("expected quotaBytes=0 to be rejected")
+	}
+	unlimitedCfg := cfg1
+	unlimitedCfg.ID = "stg_unlim"
+	unlimitedCfg.Name = "不限制池"
+	unlimitedCfg.QuotaBytes = nil
+	unlimitedCfg.MaxFileBytes = nil
+	unlimitedCfg.Priority = 1
+	unlimitedCfg.IsDefault = true
+	if err := reg.ReplaceAll([]BackendConfig{cfg1, cfg2, cfg3, unlimitedCfg}); err != nil {
+		t.Fatal(err)
+	}
+	m, err = reg.SelectForWrite("", 999999999, nil)
+	if err != nil || m.Config.ID != "stg_unlim" {
+		t.Fatalf("expected unlimited pool to accept large write, got %v err=%v", m, err)
+	}
+}
+
+func TestRegistryConcurrentReplaceAllAndSelect(t *testing.T) {
+	reg := NewRegistry()
+	base := BackendConfig{
+		ID: "stg_race", Name: "并发池", Driver: DriverLocal, Status: StatusActive,
+		IsDefault: true, Priority: 10, DeliveryPolicy: DeliveryProxyPreferred,
+		Local: &LocalConfig{RootDir: t.TempDir(), AtomicWrite: true},
+	}
+	if err := reg.ReplaceAll([]BackendConfig{base}); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				cfg := base
+				cfg.Name = fmt.Sprintf("并发池-%d-%d", id, i)
+				cfg.Priority = 10 + (i % 5)
+				if err := reg.ReplaceAll([]BackendConfig{cfg}); err != nil {
+					t.Errorf("ReplaceAll failed: %v", err)
+					return
+				}
+				if _, err := reg.SelectForWrite("", 128, nil); err != nil {
+					t.Errorf("SelectForWrite failed: %v", err)
+					return
+				}
+				if _, err := reg.Get("stg_race"); err != nil {
+					t.Errorf("Get failed: %v", err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

@@ -4,12 +4,12 @@
 CREATE TABLE IF NOT EXISTS storage_backends (
     id                   TEXT PRIMARY KEY,
     name                 TEXT NOT NULL UNIQUE,
-    driver               TEXT NOT NULL CHECK (driver IN ('local', 'cos')),
+    driver               TEXT NOT NULL CHECK (driver IN ('local', 'object')),
     status               TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'readonly', 'disabled')),
     is_default           INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
     priority             INTEGER NOT NULL DEFAULT 100,
-    quota_bytes          INTEGER NOT NULL DEFAULT 0 CHECK (quota_bytes >= 0),
-    max_file_bytes       INTEGER NOT NULL DEFAULT 0 CHECK (max_file_bytes >= 0),
+    quota_bytes          INTEGER DEFAULT NULL CHECK (quota_bytes IS NULL OR quota_bytes > 0),
+    max_file_bytes       INTEGER DEFAULT NULL CHECK (max_file_bytes IS NULL OR max_file_bytes > 0),
     upload_chunk_bytes   INTEGER NOT NULL DEFAULT 8388608 CHECK (upload_chunk_bytes > 0),
     upload_concurrency   INTEGER NOT NULL DEFAULT 4 CHECK (upload_concurrency > 0),
     download_concurrency INTEGER NOT NULL DEFAULT 16 CHECK (download_concurrency > 0),
@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS user_groups (
 CREATE TABLE IF NOT EXISTS group_quotas (
     group_name  TEXT NOT NULL REFERENCES user_groups(name) ON DELETE CASCADE,
     metric      TEXT NOT NULL CHECK (metric IN ('storage', 'traffic_daily', 'traffic_monthly', 'mail_storage')),
-    limit_bytes INTEGER NOT NULL DEFAULT -1,
+    limit_bytes INTEGER DEFAULT NULL CHECK (limit_bytes IS NULL OR limit_bytes >= 0),
     PRIMARY KEY (group_name, metric)
 ) STRICT, WITHOUT ROWID;
 
@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at    INTEGER NOT NULL,
     last_login_at INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_account_lower ON users(LOWER(account));
 
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash   TEXT PRIMARY KEY,
@@ -70,12 +72,12 @@ CREATE TABLE IF NOT EXISTS invite_codes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     code        TEXT NOT NULL UNIQUE,
     group_name  TEXT NOT NULL REFERENCES user_groups(name),
-    max_uses    INTEGER NOT NULL DEFAULT 1,
+    max_uses    INTEGER DEFAULT 1 CHECK (max_uses IS NULL OR max_uses > 0),
     used_count  INTEGER NOT NULL DEFAULT 0,
     status      INTEGER NOT NULL DEFAULT 1 CHECK (status IN (0, 1)),
     note        TEXT NOT NULL DEFAULT '',
     created_by  INTEGER NOT NULL DEFAULT 0,
-    expires_at  INTEGER NOT NULL DEFAULT 0,
+    expires_at  INTEGER DEFAULT NULL CHECK (expires_at IS NULL OR expires_at > 0),
     created_at  INTEGER NOT NULL
 ) STRICT;
 
@@ -96,7 +98,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
     scopes       TEXT NOT NULL DEFAULT '',
     workspace    TEXT NOT NULL DEFAULT '/',
     last_used_at INTEGER NOT NULL DEFAULT 0,
-    expires_at   INTEGER NOT NULL DEFAULT 0,
+    expires_at   INTEGER DEFAULT NULL CHECK (expires_at IS NULL OR expires_at > 0),
     created_at   INTEGER NOT NULL
 ) STRICT;
 
@@ -113,7 +115,7 @@ CREATE TABLE IF NOT EXISTS files (
     enc_nonce_prefix INTEGER NOT NULL,
     enc_salt         BLOB NOT NULL,
     dek_envelope     BLOB NOT NULL,
-    kek_key_id       TEXT NOT NULL,
+    kek_key_id       INTEGER NOT NULL CHECK (kek_key_id > 0),
     status           INTEGER NOT NULL DEFAULT 0 CHECK (status IN (0, 1, 2, 3, 4)),
     disable_reason   TEXT NOT NULL DEFAULT '',
     disabled_by      INTEGER NOT NULL DEFAULT 0,
@@ -128,6 +130,7 @@ CREATE TABLE IF NOT EXISTS files (
 
 CREATE INDEX IF NOT EXISTS idx_files_storage_status ON files(storage_id, status);
 CREATE INDEX IF NOT EXISTS idx_files_status_purge   ON files(status, archive_purge_at);
+CREATE INDEX IF NOT EXISTS idx_files_created_at     ON files(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS user_nodes (
     user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -156,7 +159,7 @@ CREATE TABLE IF NOT EXISTS archive_batches (
     node_type    INTEGER NOT NULL CHECK (node_type IN (0, 1)),
     size_total   INTEGER NOT NULL DEFAULT 0,
     deleted_at   INTEGER NOT NULL,
-    state        INTEGER NOT NULL DEFAULT 1 CHECK (state IN (1, 2, 3)),
+    state        INTEGER NOT NULL DEFAULT 1 CHECK (state IN (1, 2)),
     purge_at     INTEGER NOT NULL DEFAULT 0,
     purged_at    INTEGER NOT NULL DEFAULT 0
 ) STRICT;
@@ -191,7 +194,7 @@ CREATE TABLE IF NOT EXISTS upload_tasks (
     enc_nonce_prefix   INTEGER NOT NULL,
     enc_salt           BLOB NOT NULL,
     dek_envelope       BLOB NOT NULL,
-    kek_key_id         TEXT NOT NULL,
+    kek_key_id         INTEGER NOT NULL CHECK (kek_key_id > 0),
     target_parent_path TEXT NOT NULL,
     target_name        TEXT NOT NULL,
     conflict_action    TEXT NOT NULL DEFAULT 'rename' CHECK (conflict_action IN ('rename', 'overwrite', 'skip')),
@@ -204,6 +207,7 @@ CREATE TABLE IF NOT EXISTS upload_tasks (
 
 CREATE INDEX IF NOT EXISTS idx_upload_tasks_user_state ON upload_tasks(user_id, state);
 CREATE INDEX IF NOT EXISTS idx_upload_tasks_exp        ON upload_tasks(expires_at);
+CREATE INDEX IF NOT EXISTS idx_upload_tasks_storage    ON upload_tasks(storage_id);
 
 CREATE TABLE IF NOT EXISTS shares (
     id             TEXT PRIMARY KEY,
@@ -215,12 +219,12 @@ CREATE TABLE IF NOT EXISTS shares (
     access_mode    TEXT NOT NULL CHECK (access_mode IN ('public', 'password', 'login', 'restricted')),
     password_hash  TEXT NOT NULL DEFAULT '',
     markdown_body  TEXT NOT NULL DEFAULT '',
-    max_views      INTEGER NOT NULL DEFAULT 0,
+    max_views      INTEGER DEFAULT NULL CHECK (max_views IS NULL OR max_views > 0),
     views          INTEGER NOT NULL DEFAULT 0,
-    max_downloads  INTEGER NOT NULL DEFAULT 0,
+    max_downloads  INTEGER DEFAULT NULL CHECK (max_downloads IS NULL OR max_downloads > 0),
     downloads      INTEGER NOT NULL DEFAULT 0,
     status         INTEGER NOT NULL DEFAULT 1 CHECK (status IN (0, 1)),
-    expires_at     INTEGER NOT NULL DEFAULT 0,
+    expires_at     INTEGER DEFAULT NULL CHECK (expires_at IS NULL OR expires_at > 0),
     created_at     INTEGER NOT NULL,
     updated_at     INTEGER NOT NULL
 ) STRICT;
@@ -246,13 +250,14 @@ CREATE TABLE IF NOT EXISTS pickup_codes (
     code       TEXT PRIMARY KEY,
     share_id   TEXT NOT NULL REFERENCES shares(id) ON DELETE CASCADE,
     user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    max_uses   INTEGER NOT NULL DEFAULT 0,
+    max_uses   INTEGER DEFAULT NULL CHECK (max_uses IS NULL OR max_uses > 0),
     uses       INTEGER NOT NULL DEFAULT 0,
-    expires_at INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER DEFAULT NULL CHECK (expires_at IS NULL OR expires_at > 0),
     created_at INTEGER NOT NULL
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_pickup_codes_share ON pickup_codes(share_id);
+CREATE INDEX IF NOT EXISTS idx_pickup_codes_user  ON pickup_codes(user_id);
 
 CREATE TABLE IF NOT EXISTS direct_links (
     id            TEXT PRIMARY KEY,
@@ -262,17 +267,18 @@ CREATE TABLE IF NOT EXISTS direct_links (
     file_checksum TEXT NOT NULL REFERENCES files(checksum),
     file_name     TEXT NOT NULL,
     mime_type     TEXT NOT NULL DEFAULT 'application/octet-stream',
-    max_downloads INTEGER NOT NULL DEFAULT 0,
+    max_downloads INTEGER DEFAULT NULL CHECK (max_downloads IS NULL OR max_downloads > 0),
     downloads     INTEGER NOT NULL DEFAULT 0,
     bytes_served  INTEGER NOT NULL DEFAULT 0,
     enabled       INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-    expires_at    INTEGER NOT NULL DEFAULT 0,
+    expires_at    INTEGER DEFAULT NULL CHECK (expires_at IS NULL OR expires_at > 0),
     created_at    INTEGER NOT NULL,
     updated_at    INTEGER NOT NULL
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS idx_direct_links_user ON direct_links(user_id);
-CREATE INDEX IF NOT EXISTS idx_direct_links_path ON direct_links(user_id, logical_path);
+CREATE INDEX IF NOT EXISTS idx_direct_links_user     ON direct_links(user_id);
+CREATE INDEX IF NOT EXISTS idx_direct_links_path     ON direct_links(user_id, logical_path);
+CREATE INDEX IF NOT EXISTS idx_direct_links_checksum ON direct_links(file_checksum);
 
 CREATE TABLE IF NOT EXISTS download_tickets (
     id             TEXT PRIMARY KEY,
@@ -298,7 +304,9 @@ CREATE TABLE IF NOT EXISTS download_tickets (
     created_at     INTEGER NOT NULL
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS idx_tickets_exp ON download_tickets(expires_at);
+CREATE INDEX IF NOT EXISTS idx_tickets_exp      ON download_tickets(expires_at);
+CREATE INDEX IF NOT EXISTS idx_tickets_checksum ON download_tickets(file_checksum);
+CREATE INDEX IF NOT EXISTS idx_tickets_storage  ON download_tickets(storage_id);
 
 CREATE TABLE IF NOT EXISTS mail_domains (
     domain     TEXT PRIMARY KEY,
@@ -325,7 +333,8 @@ CREATE TABLE IF NOT EXISTS mail_addresses (
     UNIQUE (local_part, domain)
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS idx_mail_addresses_user ON mail_addresses(user_id);
+CREATE INDEX IF NOT EXISTS idx_mail_addresses_user   ON mail_addresses(user_id);
+CREATE INDEX IF NOT EXISTS idx_mail_addresses_domain ON mail_addresses(domain);
 
 CREATE TABLE IF NOT EXISTS mail_unbind_requests (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -338,6 +347,9 @@ CREATE TABLE IF NOT EXISTS mail_unbind_requests (
     created_at  INTEGER NOT NULL,
     reviewed_at INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_mail_unbind_status ON mail_unbind_requests(status);
+CREATE INDEX IF NOT EXISTS idx_mail_unbind_user   ON mail_unbind_requests(user_id);
 
 CREATE TABLE IF NOT EXISTS mail_messages (
     id               TEXT PRIMARY KEY,
@@ -355,6 +367,8 @@ CREATE TABLE IF NOT EXISTS mail_messages (
     spf_result       TEXT NOT NULL DEFAULT ''
         CHECK (spf_result IN ('', 'none', 'neutral', 'pass', 'fail', 'softfail', 'temperror', 'permerror'))
 ) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_mail_messages_rfc_id ON mail_messages(message_id);
 
 CREATE TABLE IF NOT EXISTS mail_message_recipients (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -397,7 +411,8 @@ CREATE TABLE IF NOT EXISTS mailboxes (
     UNIQUE (message_id, user_id, role)
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS idx_mailboxes_user_status ON mailboxes(user_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mailboxes_user_status  ON mailboxes(user_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mailboxes_status_purge ON mailboxes(status, purge_at);
 
 CREATE TABLE IF NOT EXISTS announcements (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -408,7 +423,7 @@ CREATE TABLE IF NOT EXISTS announcements (
     pinned     INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
     status     INTEGER NOT NULL DEFAULT 1 CHECK (status IN (0, 1)),
     created_by INTEGER NOT NULL DEFAULT 0,
-    expires_at INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER DEFAULT NULL CHECK (expires_at IS NULL OR expires_at > 0),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 ) STRICT;
@@ -470,7 +485,8 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     created_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created   ON audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_action_id ON audit_logs(action, id DESC);
 
 CREATE TABLE IF NOT EXISTS system_config (
     key        TEXT PRIMARY KEY,

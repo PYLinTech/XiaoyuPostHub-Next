@@ -66,13 +66,13 @@ func NewChecker(r Resolver) *Checker {
 
 // Check 对 (domain, 客户端 IP) 求值。domain 取信封发件人域，
 // 空反向路径时取 EHLO 域。
-func (c *Checker) Check(ctx context.Context, domain string, ip net.IP) (Result, error) {
+func (c *Checker) Check(ctx context.Context, domain string, ip net.IP) Result {
 	domain = normalizeDomain(domain)
 	if domain == "" || ip == nil {
-		return PermError, nil
+		return PermError
 	}
 	cnt := &counters{}
-	return c.eval(ctx, domain, ip, 0, cnt), nil
+	return c.eval(ctx, domain, ip, 0, cnt)
 }
 
 type counters struct {
@@ -112,19 +112,24 @@ func (c *Checker) eval(ctx context.Context, domain string, ip net.IP, depth int,
 	}
 
 	redirect := ""
+	redirectSeen := false
 	for _, tok := range strings.Fields(records[0]) {
-		if tok == "v=spf1" {
+		if strings.EqualFold(tok, "v=spf1") {
 			continue
 		}
 		qual, body := splitQualifier(tok)
 		// 修饰符（name=value）：redirect 留到所有机制未命中后使用，exp 忽略。
 		if name, value, ok := strings.Cut(body, "="); ok && !strings.Contains(name, ":") {
-			if name == "redirect" {
+			if strings.EqualFold(name, "redirect") {
+				if redirectSeen || normalizeDomain(value) == "" {
+					return PermError
+				}
 				redirect = value
+				redirectSeen = true
 			}
 			continue
 		}
-		name, arg, _ := strings.Cut(body, ":")
+		name, arg := splitMechanism(body)
 		switch strings.ToLower(name) {
 		case "all":
 			return qual
@@ -161,18 +166,22 @@ func (c *Checker) eval(ctx context.Context, domain string, ip net.IP, depth int,
 				return r
 			}
 		case "include":
+			target := normalizeDomain(arg)
+			if target == "" {
+				return PermError
+			}
 			if !cnt.useDNS() {
 				return PermError
 			}
-			switch c.eval(ctx, normalizeDomain(arg), ip, depth+1, cnt) {
+			switch c.eval(ctx, target, ip, depth+1, cnt) {
 			case Pass:
 				return qual
 			case TempError:
 				return TempError
-			case PermError:
+			case PermError, None:
 				return PermError
 			}
-			// fail / softfail / neutral / none 都不命中，继续。
+			// fail / softfail / neutral 都不命中，继续。
 		default:
 			// ptr / exists / 未知机制：忽略。
 		}
@@ -290,7 +299,7 @@ func (c *Checker) checkMX(ctx context.Context, arg, curDomain string, client net
 		return Neutral
 	}
 	if len(hosts) > maxMXHosts {
-		hosts = hosts[:maxMXHosts]
+		return PermError
 	}
 	for _, h := range hosts {
 		h = normalizeDomain(h)
@@ -323,6 +332,19 @@ func (c *Checker) checkMX(ctx context.Context, arg, curDomain string, client net
 	return Neutral
 }
 
+func splitMechanism(body string) (name, arg string) {
+	colonIdx := strings.IndexByte(body, ':')
+	slashIdx := strings.IndexByte(body, '/')
+	switch {
+	case colonIdx >= 0 && (slashIdx < 0 || colonIdx < slashIdx):
+		return body[:colonIdx], body[colonIdx+1:]
+	case slashIdx >= 0:
+		return body[:slashIdx], body[slashIdx:]
+	default:
+		return body, ""
+	}
+}
+
 // parseDomainDual 解析 "domain/v4bits/v6bits" 形态的机制参数。
 // arg 为空时使用当前 SPF 域；位长缺省 32/128。
 func parseDomainDual(arg, curDomain string) (host string, v4Bits, v6Bits int, ok bool) {
@@ -339,14 +361,26 @@ func parseDomainDual(arg, curDomain string) (host string, v4Bits, v6Bits int, ok
 		return "", 0, 0, false
 	}
 	host = normalizeDomain(parts[0])
+	if host == "" {
+		return "", 0, 0, false
+	}
 	if len(parts) >= 2 {
-		n, err := strconv.Atoi(parts[1])
-		if err != nil || n < 0 || n > 32 {
-			return "", 0, 0, false
+		if parts[1] == "" {
+			if len(parts) == 2 {
+				return "", 0, 0, false
+			}
+		} else {
+			n, err := strconv.Atoi(parts[1])
+			if err != nil || n < 0 || n > 32 {
+				return "", 0, 0, false
+			}
+			v4Bits = n
 		}
-		v4Bits = n
 	}
 	if len(parts) == 3 {
+		if parts[2] == "" {
+			return "", 0, 0, false
+		}
 		n, err := strconv.Atoi(parts[2])
 		if err != nil || n < 0 || n > 128 {
 			return "", 0, 0, false
@@ -359,16 +393,16 @@ func parseDomainDual(arg, curDomain string) (host string, v4Bits, v6Bits int, ok
 func ipInRecords(ips []net.IP, client net.IP, v4Bits, v6Bits int) bool {
 	clientV4 := client.To4()
 	for _, rec := range ips {
-		if recV4 := rec.To4(); recV4 != nil && clientV4 != nil {
-			if cidrmatch(recV4, clientV4, v4Bits) {
+		if recV4 := rec.To4(); recV4 != nil {
+			if clientV4 != nil && cidrmatch(recV4, clientV4, v4Bits) {
 				return true
 			}
 			continue
 		}
-		recV6 := rec.To16()
-		clientV6 := client.To16()
-		if recV6 != nil && clientV6 != nil && clientV4 == nil {
-			if cidrmatch(recV6, clientV6, v6Bits) {
+		if clientV4 == nil {
+			recV6 := rec.To16()
+			clientV6 := client.To16()
+			if recV6 != nil && clientV6 != nil && cidrmatch(recV6, clientV6, v6Bits) {
 				return true
 			}
 		}

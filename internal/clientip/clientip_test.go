@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -18,9 +19,17 @@ func req(remote string, xff string) *http.Request {
 
 func mustParse(t *testing.T, s string) []netip.Prefix {
 	t.Helper()
-	prefixes, err := Parse(s)
-	if err != nil {
-		t.Fatalf("Parse(%q): %v", s, err)
+	var prefixes []netip.Prefix
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(part)
+		if err != nil {
+			t.Fatalf("ParsePrefix(%q): %v", part, err)
+		}
+		prefixes = append(prefixes, p)
 	}
 	return prefixes
 }
@@ -91,5 +100,17 @@ func TestRightmostUntrustedStillWins(t *testing.T) {
 	// 全链可信：取最左端。
 	if got := Extract(req("10.0.0.2", "10.0.0.5, 10.0.0.1"), trusted).String(); got != "10.0.0.5" {
 		t.Fatalf("全链可信时应取最左端 10.0.0.5，实际 %s", got)
+	}
+}
+
+func TestMultiHeaderXFFReverseOrder(t *testing.T) {
+	trusted := mustParse(t, "10.0.0.0/8")
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "10.0.0.1:443"
+	r.Header.Add("X-Forwarded-For", "9.9.9.9")
+	r.Header.Add("X-Forwarded-For", "198.51.100.2, 10.0.0.2")
+	got := Extract(r, trusted)
+	if got.String() != "198.51.100.2" {
+		t.Fatalf("多条 XFF 头应按从右向左提取最右端不可信 IP 198.51.100.2，实际 %s", got)
 	}
 }

@@ -1,0 +1,851 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { api } from '@/api/client'
+import type {
+  AdminConfigureCryptoKeyRequest,
+  AdminConfigureCryptoKeyResult,
+  CryptoKeySummary,
+  CryptoKeyringView,
+} from '@/api/types'
+import AppButton from '@/components/ui/AppButton.vue'
+import AppIcon from '@/components/ui/AppIcon.vue'
+import AppModal from '@/components/ui/AppModal.vue'
+import AppSelect, { type SelectOption } from '@/components/ui/AppSelect.vue'
+import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
+import FormField from '@/components/ui/FormField.vue'
+import OverlayScrollTrack from '@/components/ui/OverlayScrollTrack.vue'
+import { copyWithToast, createRequestGate, describeError, logError } from '@/lib/async'
+import { useOverlayScroll } from '@/lib/overlayScroll'
+import { useSession } from '@/stores/session'
+import { toggleDrawer } from '@/stores/shell'
+import { useToasts } from '@/stores/toast'
+
+interface SettingFieldDef {
+  key: string
+  label: string
+  desc: string
+  kind: 'text' | 'bool' | 'select'
+  options?: SelectOption[]
+}
+
+const SETTING_GROUPS: Array<{ title: string; items: SettingFieldDef[] }> = [
+  {
+    title: '站点与功能模块',
+    items: [
+      {
+        key: 'site.name',
+        label: '站点名称',
+        desc: '',
+        kind: 'text',
+      },
+      {
+        key: 'site.system_mode',
+        label: '系统运行模式',
+        desc: '',
+        kind: 'select',
+        options: [
+          { value: 'both', label: '网盘 + 邮箱' },
+          { value: 'files_only', label: '仅网盘模式' },
+        ],
+      },
+      {
+        key: 'site.guest_download',
+        label: '允许访客下载公开分享',
+        desc: '',
+        kind: 'bool',
+      },
+      {
+        key: 'site.guest_preview',
+        label: '允许访客在线预览分享',
+        desc: '',
+        kind: 'bool',
+      },
+      {
+        key: 'site.direct_link_enabled',
+        label: '启用直链外链功能',
+        desc: '允许生成 /d/token 原文件直链',
+        kind: 'bool',
+      },
+      {
+        key: 'site.api_enabled',
+        label: '启用开放 API 与密钥授权',
+        desc: '',
+        kind: 'bool',
+      },
+    ],
+  },
+  {
+    title: '注册与安全认证',
+    items: [
+      {
+        key: 'auth.register_mode',
+        label: '新用户注册模式',
+        desc: '',
+        kind: 'select',
+        options: [
+          { value: 'invite', label: '仅邀请码注册' },
+          { value: 'open', label: '自由开放注册' },
+          { value: 'closed', label: '关闭公开注册' },
+        ],
+      },
+      {
+        key: 'auth.session_ttl',
+        label: '登录会话有效期',
+        desc: '时长格式，如 24h、720h',
+        kind: 'text',
+      },
+      {
+        key: 'auth.max_fail_delay',
+        label: '登录失败退避上限',
+        desc: '连续失败最长退避时长',
+        kind: 'text',
+      },
+      {
+        key: 'auth.trusted_proxies',
+        label: '可信反向代理网段',
+        desc: 'CIDR 网段，逗号分隔',
+        kind: 'text',
+      },
+    ],
+  },
+  {
+    title: '上传与交付调度',
+    items: [
+      {
+        key: 'delivery.ticket_ttl',
+        label: '交付票据有效期',
+        desc: '时长格式，如 15m、1h',
+        kind: 'text',
+      },
+      {
+        key: 'delivery.ticket_max_uses',
+        label: '单张票据最大请求数',
+        desc: '单票据允许的断点分片请求次数',
+        kind: 'text',
+      },
+      {
+        key: 'upload.max_file_bytes',
+        label: '单文件体积上限',
+        desc: '单位为字节，填 unlimited 表示不限制',
+        kind: 'text',
+      },
+      {
+        key: 'upload.session_ttl',
+        label: '分片上传任务有效期',
+        desc: '未完成任务保留时长',
+        kind: 'text',
+      },
+    ],
+  },
+  {
+    title: '分享、归档与邮箱',
+    items: [
+      {
+        key: 'share.markdown_max_chars',
+        label: '分享说明最大字数',
+        desc: '',
+        kind: 'text',
+      },
+      {
+        key: 'share.pickup_ttl',
+        label: '取件码默认有效期',
+        desc: '时长格式，填 unlimited 表示永久有效',
+        kind: 'text',
+      },
+      {
+        key: 'archive.retention_days',
+        label: '回收站保留天数',
+        desc: '0 表示删除后立即物理清理',
+        kind: 'text',
+      },
+      {
+        key: 'mail.receive_enabled',
+        label: '开启 SMTP 入站收信',
+        desc: '关闭后拒收外部入站邮件',
+        kind: 'bool',
+      },
+      {
+        key: 'mail.max_message_bytes',
+        label: '单封邮件体积上限',
+        desc: '含附件原始 MIME 字节上限',
+        kind: 'text',
+      },
+      {
+        key: 'mail.archive_purge_days',
+        label: '已归档邮件自动清理天数',
+        desc: '超过天数后彻底清理',
+        kind: 'text',
+      },
+    ],
+  },
+  {
+    title: 'CORS 跨域策略',
+    items: [
+      {
+        key: 'cors.main_enabled',
+        label: '启用主站前端 CORS',
+        desc: '独立域部署前端时开启',
+        kind: 'bool',
+      },
+      {
+        key: 'cors.main_origins',
+        label: '主站允许访问来源',
+        desc: '多个来源以逗号分隔，不建议填 *',
+        kind: 'text',
+      },
+      {
+        key: 'cors.sdk_enabled',
+        label: '启用 SDK / API 跨域',
+        desc: '允许开放 API 与直链跨域调用',
+        kind: 'bool',
+      },
+      {
+        key: 'cors.sdk_origins',
+        label: 'SDK 允许访问来源',
+        desc: '支持 * 或逗号分隔 Origin 列表',
+        kind: 'text',
+      },
+    ],
+  },
+]
+
+const session = useSession()
+const toasts = useToasts()
+const gate = createRequestGate()
+
+const loading = ref(false)
+const saveBusy = ref(false)
+const resetBusy = ref(false)
+const formLocked = computed(() => loading.value || saveBusy.value || resetBusy.value)
+const keyword = ref('')
+const activeGroup = ref<string>('all')
+const originalSettings = ref<Record<string, string>>({})
+const settingsMap = ref<Record<string, string>>({})
+const keyring = ref<CryptoKeyringView | null>(null)
+const keyringBusy = ref(false)
+
+const CRYPTO_TAB_ID = '__crypto__'
+const showCryptoSection = computed(() => {
+  const q = keyword.value.trim().toLowerCase()
+  if (q) {
+    return (
+      '文件加密密钥'.includes(q) ||
+      '密钥组'.includes(q) ||
+      '密钥'.includes(q) ||
+      '加密'.includes(q) ||
+      '随机'.includes(q) ||
+      'kek'.includes(q) ||
+      'crypto'.includes(q)
+    )
+  }
+  return activeGroup.value === 'all' || activeGroup.value === CRYPTO_TAB_ID
+})
+
+const filteredGroups = computed(() => {
+  const q = keyword.value.trim().toLowerCase()
+  if (!q && activeGroup.value === CRYPTO_TAB_ID) {
+    return []
+  }
+  const base =
+    !q && activeGroup.value !== 'all'
+      ? SETTING_GROUPS.filter((g) => g.title === activeGroup.value)
+      : SETTING_GROUPS
+  if (!q) return base
+  return base
+    .map((grp) => ({
+      ...grp,
+      items: grp.items.filter(
+        (item) =>
+          item.label.toLowerCase().includes(q) ||
+          item.desc.toLowerCase().includes(q) ||
+          item.key.toLowerCase().includes(q),
+      ),
+    }))
+    .filter((grp) => grp.items.length > 0)
+})
+
+const dirtyKeys = computed(() => {
+  const orig = originalSettings.value
+  const curr = settingsMap.value
+  const keys = new Set([...Object.keys(orig), ...Object.keys(curr)])
+  const out: string[] = []
+  for (const k of keys) {
+    if ((curr[k] ?? '') !== (orig[k] ?? '')) {
+      out.push(k)
+    }
+  }
+  return out
+})
+
+function toggleSettingBool(key: string): void {
+  if (formLocked.value) return
+  settingsMap.value[key] = settingsMap.value[key] === 'true' ? 'false' : 'true'
+}
+
+function discardSettings(): void {
+  if (formLocked.value) return
+  settingsMap.value = { ...originalSettings.value }
+}
+
+async function loadSettings(): Promise<void> {
+  if (saveBusy.value || resetBusy.value) return
+  const token = gate.next()
+  loading.value = true
+  try {
+    const [res, keysRes] = await Promise.all([
+      api.get<Record<string, string>>('/api/admin/settings'),
+      api.get<CryptoKeyringView>('/api/admin/crypto/keys'),
+    ])
+    if (!gate.isLatest(token)) return
+    originalSettings.value = { ...res }
+    settingsMap.value = { ...res }
+    keyring.value = keysRes
+  } catch (err) {
+    if (!gate.isLatest(token)) return
+    logError('admin.settings.get', err)
+    toasts.error('读取系统设置失败', describeError(err))
+  } finally {
+    if (gate.isLatest(token)) {
+      loading.value = false
+    }
+  }
+}
+
+async function saveSettings(): Promise<void> {
+  if (formLocked.value || dirtyKeys.value.length === 0) return
+  saveBusy.value = true
+  try {
+    const patch: Record<string, string> = {}
+    for (const k of dirtyKeys.value) {
+      patch[k] = settingsMap.value[k] ?? ''
+    }
+    const updated = await api.put<Record<string, string>>('/api/admin/settings', patch)
+    originalSettings.value = { ...updated }
+    settingsMap.value = { ...updated }
+    toasts.success('系统设置已保存')
+    void session.reloadSiteInfo()
+  } catch (err) {
+    logError('admin.settings.save', err)
+    toasts.error('保存系统设置失败', describeError(err))
+  } finally {
+    saveBusy.value = false
+  }
+}
+
+const resetConfirmOpen = ref(false)
+const resetTarget = ref<{ key: string; label: string } | null>(null)
+
+function openResetConfirm(item: { key: string; label: string }): void {
+  if (formLocked.value) return
+  resetTarget.value = item
+  resetConfirmOpen.value = true
+}
+
+async function doResetSetting(): Promise<void> {
+  const target = resetTarget.value
+  if (!target || resetBusy.value) return
+  resetBusy.value = true
+  try {
+    await api.post('/api/admin/settings/reset', { key: target.key })
+    resetConfirmOpen.value = false
+    const latest = await api.get<Record<string, string>>('/api/admin/settings')
+    const nextVal = latest[target.key] ?? ''
+    originalSettings.value = { ...originalSettings.value, [target.key]: nextVal }
+    settingsMap.value = { ...settingsMap.value, [target.key]: nextVal }
+    toasts.success(`已将「${target.key}」恢复默认`)
+    void session.reloadSiteInfo()
+  } catch (err) {
+    logError('admin.settings.reset', err)
+    toasts.error('恢复默认失败', describeError(err))
+  } finally {
+    resetBusy.value = false
+  }
+}
+
+// ---------------------------------------------------------------- 文件加密密钥管理
+
+const keyModalOpen = ref(false)
+const keyModalSubmitting = ref(false)
+const replaceTargetId = ref<number | null>(null)
+const keyGeneratedResult = ref<AdminConfigureCryptoKeyResult | null>(null)
+const keyForm = reactive({
+  mode: 'generate' as 'generate' | 'custom',
+  encryptionKey: '',
+})
+
+function shortFingerprint(fp: string): string {
+  return fp.startsWith('sha256:') ? fp.slice(7) : fp
+}
+
+function openCryptoKeyModal(targetId: number | null = null): void {
+  if (formLocked.value || keyringBusy.value) return
+  keyGeneratedResult.value = null
+  replaceTargetId.value = targetId
+  keyForm.mode = 'generate'
+  keyForm.encryptionKey = ''
+  keyModalOpen.value = true
+}
+
+function closeCryptoKeyModal(): void {
+  if (keyModalSubmitting.value) return
+  keyModalOpen.value = false
+  keyGeneratedResult.value = null
+}
+
+async function submitCryptoKeyConfig(): Promise<void> {
+  if (keyModalSubmitting.value) return
+  if (keyForm.mode === 'custom') {
+    const raw = keyForm.encryptionKey.trim()
+    if (!raw) {
+      toasts.error('请输入加密密钥，或选择「自动生成」')
+      return
+    }
+    if (/\s/.test(raw)) {
+      toasts.error('加密密钥不能包含空格或换行')
+      return
+    }
+  }
+  const targetId = replaceTargetId.value
+  keyModalSubmitting.value = true
+  try {
+    const payload: AdminConfigureCryptoKeyRequest = {
+      mode: keyForm.mode,
+      encryptionKey: keyForm.mode === 'custom' ? keyForm.encryptionKey.trim() : undefined,
+    }
+    const res =
+      targetId !== null
+        ? await api.put<AdminConfigureCryptoKeyResult>(`/api/admin/crypto/keys/${targetId}`, payload)
+        : await api.post<AdminConfigureCryptoKeyResult>('/api/admin/crypto/keys', payload)
+    keyring.value = res.keyring
+    if (res.generated && res.encryptionKey) {
+      keyGeneratedResult.value = res
+      toasts.success(`密钥 #${res.keyId} 已生成，请立即保存`)
+    } else {
+      keyModalOpen.value = false
+      toasts.success(targetId !== null ? `已更换密钥 #${res.keyId}` : `已新增密钥 #${res.keyId}`)
+    }
+  } catch (err) {
+    logError('admin.crypto.configure', err)
+    toasts.error('操作失败', describeError(err))
+  } finally {
+    keyModalSubmitting.value = false
+  }
+}
+
+async function copyCryptoKeyBackup(): Promise<void> {
+  const key = keyGeneratedResult.value?.encryptionKey
+  if (!key) return
+  await copyWithToast(key, '密钥已复制到剪贴板', toasts, '复制失败，请手动全选复制')
+}
+
+const deleteKeyTarget = ref<CryptoKeySummary | null>(null)
+const deleteKeyConfirmOpen = ref(false)
+
+function openDeleteKeyConfirm(item: CryptoKeySummary): void {
+  if (keyringBusy.value || (keyring.value?.keys.length ?? 0) <= 1 || item.fileCount > 0 || item.uploadTaskCount > 0) return
+  deleteKeyTarget.value = item
+  deleteKeyConfirmOpen.value = true
+}
+
+async function doDeleteCryptoKey(): Promise<void> {
+  const target = deleteKeyTarget.value
+  if (!target || keyringBusy.value) return
+  keyringBusy.value = true
+  try {
+    const view = await api.del<CryptoKeyringView>(`/api/admin/crypto/keys/${target.id}`)
+    keyring.value = view
+    deleteKeyConfirmOpen.value = false
+    toasts.success(`已删除密钥 #${target.id}`)
+  } catch (err) {
+    logError('admin.crypto.delete', err)
+    toasts.error('删除失败', describeError(err))
+  } finally {
+    keyringBusy.value = false
+  }
+}
+
+onMounted(() => {
+  void loadSettings()
+})
+
+onBeforeUnmount(() => {
+  gate.next()
+})
+
+const scrollEl = ref<HTMLElement | null>(null)
+const scrollHandlers = useOverlayScroll(scrollEl, 'y')
+</script>
+
+<template>
+  <div class="ac-page ac-page--canvas">
+    <header class="ac-topbar">
+      <div class="ac-topbar__left">
+        <button type="button" class="ac-burger" aria-label="打开导航" @click="toggleDrawer">
+          <AppIcon name="menu" :size="18" />
+        </button>
+
+        <h1 class="ac-topbar__title">系统设置</h1>
+
+        <div class="ac-search">
+          <AppIcon name="search" :size="15" class="ac-search__icon" />
+          <input
+            v-model="keyword"
+            type="text"
+            class="ac-search__input"
+            placeholder="筛选设置项…"
+            aria-label="筛选系统设置"
+          />
+          <button
+            v-if="keyword"
+            type="button"
+            class="ac-search__clear"
+            aria-label="清空"
+            @click="keyword = ''"
+          >
+            <AppIcon name="close" :size="14" />
+          </button>
+        </div>
+      </div>
+
+      <div class="ac-topbar__right">
+        <AppButton
+          size="sm"
+          variant="primary"
+          icon="check"
+          class="ac-topbar-cta"
+          title="保存设置"
+          aria-label="保存设置"
+          :disabled="dirtyKeys.length === 0 || formLocked"
+          :loading="saveBusy"
+          @click="saveSettings"
+        >
+          <span class="ac-btn-label">保存设置</span>
+        </AppButton>
+
+        <button
+          type="button"
+          class="ac-iconbtn"
+          title="刷新"
+          aria-label="刷新"
+          :disabled="saveBusy || resetBusy"
+          @click="loadSettings"
+        >
+          <AppIcon name="refresh" :size="16" :class="{ 'ac-spin': loading }" />
+        </button>
+      </div>
+    </header>
+
+    <div class="ac-subbar">
+      <div class="ac-tabs" role="tablist" aria-label="设置分组">
+        <button
+          type="button"
+          role="tab"
+          class="ac-tab"
+          :class="{ 'ac-tab--active': activeGroup === 'all' }"
+          :aria-selected="activeGroup === 'all'"
+          @click="activeGroup = 'all'"
+        >
+          <span>全部分组</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="ac-tab"
+          :class="{ 'ac-tab--active': activeGroup === CRYPTO_TAB_ID }"
+          :aria-selected="activeGroup === CRYPTO_TAB_ID"
+          @click="activeGroup = CRYPTO_TAB_ID"
+        >
+          <span>文件加密密钥</span>
+        </button>
+        <button
+          v-for="grp in SETTING_GROUPS"
+          :key="grp.title"
+          type="button"
+          role="tab"
+          class="ac-tab"
+          :class="{ 'ac-tab--active': activeGroup === grp.title }"
+          :aria-selected="activeGroup === grp.title"
+          @click="activeGroup = grp.title"
+        >
+          <span>{{ grp.title }}</span>
+        </button>
+      </div>
+    </div>
+
+    <section class="ac-stage ovscroll-layer ovscroll-layer--y">
+      <div ref="scrollEl" class="ac-scroll ovscroll">
+        <div v-if="!showCryptoSection && filteredGroups.length === 0" class="ac-empty">
+          <div class="ac-empty__emblem">
+            <AppIcon name="search" :size="26" />
+          </div>
+          <p class="ac-empty__title">没有匹配的设置项</p>
+          <AppButton size="sm" @click="keyword = ''">清空筛选</AppButton>
+        </div>
+
+        <div v-else class="ac-container">
+          <section v-if="showCryptoSection" class="ac-section">
+            <div class="ac-section__head">
+              <h2 class="ac-section__title">文件加密密钥</h2>
+              <AppButton
+                size="sm"
+                variant="primary"
+                icon="key"
+                :disabled="formLocked || keyringBusy"
+                @click="openCryptoKeyModal(null)"
+              >
+                {{ keyring?.ready ? '新增密钥' : '配置密钥' }}
+              </AppButton>
+            </div>
+
+            <div class="ac-panel">
+              <div class="ac-setting-row">
+                <div class="ac-setting-row__info">
+                  <span class="ac-setting-row__desc">
+                    上传文件时将从以下密钥中随机加密
+                  </span>
+                </div>
+                <span v-if="keyring && !keyring.ready" class="ac-status-pill ac-status-pill--warn">
+                  未配置
+                </span>
+                <span v-else-if="keyring?.ready" class="ac-tag">
+                  共 {{ keyring.keyCount }} 个密钥
+                </span>
+              </div>
+
+              <div v-for="k in keyring?.keys ?? []" :key="k.id" class="ac-setting-row">
+                <div class="ac-setting-row__info">
+                  <div class="ac-setting-row__top">
+                    <span class="ac-setting-row__label">密钥 <span class="mono">#{{ k.id }}</span></span>
+                  </div>
+                  <span class="ac-setting-row__desc">
+                    {{ k.fileCount }} 个文件<template v-if="k.uploadTaskCount > 0"> · {{ k.uploadTaskCount }} 个上传中</template> · 指纹 <span class="mono">{{ shortFingerprint(k.fingerprint) }}</span>
+                  </span>
+                </div>
+
+                <div v-if="k.fileCount === 0 && k.uploadTaskCount === 0" class="ac-crypto-actions">
+                  <AppButton
+                    size="sm"
+                    :disabled="keyringBusy || formLocked"
+                    @click="openCryptoKeyModal(k.id)"
+                  >
+                    更换
+                  </AppButton>
+                  <AppButton
+                    v-if="(keyring?.keys.length ?? 0) > 1"
+                    size="sm"
+                    variant="danger"
+                    icon="trash"
+                    :disabled="keyringBusy || formLocked"
+                    @click="openDeleteKeyConfirm(k)"
+                  >
+                    删除
+                  </AppButton>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section v-for="grp in filteredGroups" :key="grp.title" class="ac-section">
+            <div class="ac-section__head">
+              <h2 class="ac-section__title">{{ grp.title }}</h2>
+            </div>
+
+            <div class="ac-panel">
+              <div v-for="item in grp.items" :key="item.key" class="ac-setting-row">
+                <div class="ac-setting-row__info">
+                  <div class="ac-setting-row__top">
+                    <span class="ac-setting-row__label" :title="item.key">{{ item.label }}</span>
+                    <span
+                      v-if="(settingsMap[item.key] ?? '') !== (originalSettings[item.key] ?? '')"
+                      class="ac-setting-row__dirty"
+                      title="已修改尚未保存"
+                    />
+                    <button
+                      type="button"
+                      class="ac-setting-row__reset"
+                      :disabled="formLocked"
+                      :title="`将 ${item.key} 恢复默认值`"
+                      @click="openResetConfirm(item)"
+                    >
+                      恢复默认
+                    </button>
+                  </div>
+                  <span v-if="item.desc" class="ac-setting-row__desc">{{ item.desc }}</span>
+                </div>
+
+                <div class="ac-setting-row__ctrl">
+                  <button
+                    v-if="item.kind === 'bool'"
+                    type="button"
+                    role="switch"
+                    class="ac-switch"
+                    :class="{ 'ac-switch--on': settingsMap[item.key] === 'true' }"
+                    :aria-checked="settingsMap[item.key] === 'true'"
+                    :aria-label="item.label"
+                    :disabled="formLocked"
+                    @click="toggleSettingBool(item.key)"
+                  >
+                    <span class="ac-switch__thumb" />
+                  </button>
+                  <AppSelect
+                    v-else-if="item.kind === 'select' && item.options"
+                    :model-value="settingsMap[item.key] ?? ''"
+                    :options="item.options"
+                    :disabled="formLocked"
+                    @update:model-value="settingsMap[item.key] = $event"
+                  />
+                  <input
+                    v-else
+                    v-model="settingsMap[item.key]"
+                    type="text"
+                    class="input"
+                    :disabled="formLocked"
+                  />
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <div v-if="dirtyKeys.length > 0" class="ac-savebar">
+            <span class="ac-savebar__text">
+              <span class="ac-dot ac-dot--accent" />
+              <span>有 {{ dirtyKeys.length }} 项设置尚未保存</span>
+            </span>
+            <div class="ac-savebar__actions">
+              <AppButton size="sm" :disabled="saveBusy" @click="discardSettings">
+                放弃修改
+              </AppButton>
+              <AppButton size="sm" variant="primary" :loading="saveBusy" @click="saveSettings">
+                保存设置
+              </AppButton>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <OverlayScrollTrack :scroll="scrollHandlers" />
+    </section>
+
+    <ConfirmDialog
+      :open="resetConfirmOpen"
+      title="恢复默认设置"
+      :message="`确定将「${resetTarget?.label || ''}」恢复为默认值吗？`"
+      :detail="resetTarget ? `将立即重置服务端配置项 ${resetTarget.key} 并生效。` : ''"
+      confirm-text="恢复默认"
+      danger
+      :busy="resetBusy"
+      @close="resetConfirmOpen = false"
+      @confirm="doResetSetting"
+    />
+
+    <ConfirmDialog
+      :open="deleteKeyConfirmOpen"
+      title="删除密钥"
+      :message="`确定删除密钥 #${deleteKeyTarget?.id ?? ''} 吗？`"
+      detail="删除后无法恢复。"
+      confirm-text="删除"
+      danger
+      :busy="keyringBusy"
+      @close="deleteKeyConfirmOpen = false"
+      @confirm="doDeleteCryptoKey"
+    />
+
+    <AppModal
+      :open="keyModalOpen"
+      :title="keyGeneratedResult ? '保存新密钥' : replaceTargetId !== null ? `更换密钥 #${replaceTargetId}` : '新增加密密钥'"
+      :busy="keyModalSubmitting"
+      @close="closeCryptoKeyModal"
+    >
+      <div v-if="keyGeneratedResult" class="stack">
+        <p class="notice notice--warn">
+          密钥 <strong>#{{ keyGeneratedResult.keyId }}</strong> 仅显示一次，请立即备份。
+        </p>
+        <FormField label="密钥内容">
+          <div class="ac-keybackup">
+            <input
+              type="text"
+              readonly
+              class="input mono ac-keybackup__input"
+              :value="keyGeneratedResult.encryptionKey"
+              aria-label="新生成的加密密钥"
+            />
+            <AppButton size="sm" icon="copy" @click="copyCryptoKeyBackup">复制</AppButton>
+          </div>
+        </FormField>
+      </div>
+
+      <form v-else id="crypto-key-form" class="stack" @submit.prevent="submitCryptoKeyConfig">
+        <FormField label="生成方式">
+          <div class="ac-seg">
+            <button
+              type="button"
+              class="ac-seg__btn"
+              :class="{ 'ac-seg__btn--active': keyForm.mode === 'generate' }"
+              @click="keyForm.mode = 'generate'"
+            >
+              自动生成（推荐）
+            </button>
+            <button
+              type="button"
+              class="ac-seg__btn"
+              :class="{ 'ac-seg__btn--active': keyForm.mode === 'custom' }"
+              @click="keyForm.mode = 'custom'"
+            >
+              手动输入
+            </button>
+          </div>
+        </FormField>
+
+        <FormField
+          v-if="keyForm.mode === 'custom'"
+          label="密钥内容"
+          required
+          hint="32 字节 Base64 字符串"
+        >
+          <input
+            v-model="keyForm.encryptionKey"
+            type="text"
+            class="input mono"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="粘贴 32 字节 Base64 密钥"
+          />
+        </FormField>
+      </form>
+
+      <template #footer>
+        <template v-if="keyGeneratedResult">
+          <span class="spacer" />
+          <AppButton variant="primary" @click="closeCryptoKeyModal">已保存，关闭</AppButton>
+        </template>
+        <template v-else>
+          <AppButton :disabled="keyModalSubmitting" @click="closeCryptoKeyModal">取消</AppButton>
+          <AppButton type="submit" form="crypto-key-form" variant="primary" :loading="keyModalSubmitting">
+            {{ replaceTargetId !== null ? '确认更换' : keyForm.mode === 'generate' ? '生成并添加' : '添加密钥' }}
+          </AppButton>
+        </template>
+      </template>
+    </AppModal>
+  </div>
+</template>
+
+<style scoped>
+.ac-crypto-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+}
+
+.ac-keybackup {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.ac-keybackup__input {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-xs);
+}
+</style>

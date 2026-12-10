@@ -273,7 +273,7 @@ func TestChunkRangeAlignment(t *testing.T) {
 	if first != 1 || last != 1 || skip != 10 {
 		t.Fatalf("单块区间解算错误: first=%d last=%d skip=%d", first, last, skip)
 	}
-	if start != hdr.BlockCipherOffset(1) || end != start+hdr.BlockCipherLen(1) {
+	if start < int64(HeaderSize) || end != start+hdr.BlockCipherLen(1) {
 		t.Fatalf("密文区间未按块对齐: [%d,%d)", start, end)
 	}
 

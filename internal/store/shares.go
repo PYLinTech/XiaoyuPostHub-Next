@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -17,12 +19,12 @@ type Share struct {
 	AccessMode   string `json:"accessMode"`
 	PasswordHash string `json:"-"`
 	MarkdownBody string `json:"markdownBody"`
-	MaxViews     int64  `json:"maxViews"`
+	MaxViews     *int64 `json:"maxViews"`
 	Views        int64  `json:"views"`
-	MaxDownloads int64  `json:"maxDownloads"`
+	MaxDownloads *int64 `json:"maxDownloads"`
 	Downloads    int64  `json:"downloads"`
 	Status       int    `json:"status"`
-	ExpiresAt    int64  `json:"expiresAt"`
+	ExpiresAt    *int64 `json:"expiresAt"`
 	CreatedAt    int64  `json:"createdAt"`
 	UpdatedAt    int64  `json:"updatedAt"`
 }
@@ -44,27 +46,29 @@ type PickupCode struct {
 	Code      string `json:"code"`
 	ShareID   string `json:"shareId"`
 	UserID    int64  `json:"userId"`
-	MaxUses   int64  `json:"maxUses"`
+	MaxUses   *int64 `json:"maxUses"`
 	Uses      int64  `json:"uses"`
-	ExpiresAt int64  `json:"expiresAt"`
+	ExpiresAt *int64 `json:"expiresAt"`
 	CreatedAt int64  `json:"createdAt"`
 }
 
 type DirectLink struct {
-	ID           string `json:"id"`
-	Token        string `json:"token"`
-	UserID       int64  `json:"userId"`
-	LogicalPath  string `json:"logicalPath"`
-	FileChecksum string `json:"fileChecksum"`
-	FileName     string `json:"fileName"`
-	MimeType     string `json:"mimeType"`
-	MaxDownloads int64  `json:"maxDownloads"`
-	Downloads    int64  `json:"downloads"`
-	BytesServed  int64  `json:"bytesServed"`
-	Enabled      bool   `json:"enabled"`
-	ExpiresAt    int64  `json:"expiresAt"`
-	CreatedAt    int64  `json:"createdAt"`
-	UpdatedAt    int64  `json:"updatedAt"`
+	ID              string `json:"id"`
+	Token           string `json:"token"`
+	UserID          int64  `json:"userId"`
+	LogicalPath     string `json:"logicalPath"`
+	FileChecksum    string `json:"fileChecksum"`
+	FileName        string `json:"fileName"`
+	MimeType        string `json:"mimeType"`
+	MaxDownloads    *int64 `json:"maxDownloads"`
+	Downloads       int64  `json:"downloads"`
+	BytesServed     int64  `json:"bytesServed"`
+	Enabled         bool   `json:"enabled"`
+	ExpiresAt       *int64 `json:"expiresAt"`
+	CreatedAt       int64  `json:"createdAt"`
+	UpdatedAt       int64  `json:"updatedAt"`
+	SizePlain       int64  `json:"-"`
+	TargetAvailable bool   `json:"-"`
 }
 
 type DownloadTicket struct {
@@ -82,7 +86,6 @@ type DownloadTicket struct {
 	IPPrefix      string       `json:"ipPrefix"`
 	ShareID       string       `json:"shareId,omitempty"`
 	PickupCode    string       `json:"pickupCode,omitempty"`
-	DirectLinkID  string       `json:"directLinkId,omitempty"`
 	ReservedBytes int64        `json:"reservedBytes"`
 	Settled       bool         `json:"settled"`
 	Uses          int          `json:"uses"`
@@ -93,11 +96,12 @@ type DownloadTicket struct {
 
 func scanShare(sc rowScanner) (Share, error) {
 	var s Share
+	var maxV, maxD, exp sql.NullInt64
 	err := sc.Scan(
 		&s.ID, &s.UserID, &s.SharerName, &s.Kind, &s.RootPath, &s.Name,
 		&s.AccessMode, &s.PasswordHash, &s.MarkdownBody,
-		&s.MaxViews, &s.Views, &s.MaxDownloads, &s.Downloads,
-		&s.Status, &s.ExpiresAt, &s.CreatedAt, &s.UpdatedAt,
+		&maxV, &s.Views, &maxD, &s.Downloads,
+		&s.Status, &exp, &s.CreatedAt, &s.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -105,6 +109,9 @@ func scanShare(sc rowScanner) (Share, error) {
 		}
 		return Share{}, err
 	}
+	s.MaxViews = fromNullInt64(maxV)
+	s.MaxDownloads = fromNullInt64(maxD)
+	s.ExpiresAt = fromNullInt64(exp)
 	return s, nil
 }
 
@@ -128,7 +135,7 @@ func (db *DB) CreateShare(ctx context.Context, s Share) (Share, error) {
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`,
 		s.ID, s.UserID, s.SharerName, s.Kind, s.RootPath, s.Name,
 		s.AccessMode, s.PasswordHash, s.MarkdownBody,
-		s.MaxViews, s.MaxDownloads, s.Status, s.ExpiresAt, s.CreatedAt, s.UpdatedAt,
+		nullInt64Arg(s.MaxViews), nullInt64Arg(s.MaxDownloads), s.Status, nullInt64Arg(s.ExpiresAt), s.CreatedAt, s.UpdatedAt,
 	)
 	if err != nil {
 		return Share{}, err
@@ -160,11 +167,11 @@ func (db *DB) ListSharesByUser(ctx context.Context, userID int64) ([]Share, erro
 func (db *DB) UpdateShare(ctx context.Context, s Share) error {
 	s.UpdatedAt = time.Now().Unix()
 	res, err := db.write.ExecContext(ctx, `
-		UPDATE shares SET sharer_name = ?, access_mode = ?, password_hash = ?, markdown_body = ?,
+		UPDATE shares SET kind = ?, root_path = ?, name = ?, sharer_name = ?, access_mode = ?, password_hash = ?, markdown_body = ?,
 			max_views = ?, max_downloads = ?, status = ?, expires_at = ?, updated_at = ?
 		WHERE id = ? AND user_id = ?`,
-		s.SharerName, s.AccessMode, s.PasswordHash, s.MarkdownBody,
-		s.MaxViews, s.MaxDownloads, s.Status, s.ExpiresAt, s.UpdatedAt, s.ID, s.UserID,
+		s.Kind, s.RootPath, s.Name, s.SharerName, s.AccessMode, s.PasswordHash, s.MarkdownBody,
+		nullInt64Arg(s.MaxViews), nullInt64Arg(s.MaxDownloads), s.Status, nullInt64Arg(s.ExpiresAt), s.UpdatedAt, s.ID, s.UserID,
 	)
 	if err != nil {
 		return err
@@ -186,13 +193,35 @@ func (db *DB) DeleteShare(ctx context.Context, userID int64, id string) error {
 	return nil
 }
 
-func (db *DB) IncrementShareViews(ctx context.Context, id string) error {
-	_, err := db.write.ExecContext(ctx, `UPDATE shares SET views = views + 1 WHERE id = ?`, id)
-	return err
+func (db *DB) TryIncrementShareViews(ctx context.Context, id string) error {
+	res, err := db.write.ExecContext(ctx, `
+		UPDATE shares SET views = views + 1
+		WHERE id = ? AND (max_views IS NULL OR views < max_views)`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrConflict
+	}
+	return nil
 }
 
-func (db *DB) IncrementShareDownloads(ctx context.Context, id string) error {
-	_, err := db.write.ExecContext(ctx, `UPDATE shares SET downloads = downloads + 1 WHERE id = ?`, id)
+func (db *DB) TryIncrementShareDownloads(ctx context.Context, id string) error {
+	res, err := db.write.ExecContext(ctx, `
+		UPDATE shares SET downloads = downloads + 1
+		WHERE id = ? AND (max_downloads IS NULL OR downloads < max_downloads)`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (db *DB) DecrementShareDownloads(ctx context.Context, id string) error {
+	_, err := db.write.ExecContext(ctx, `
+		UPDATE shares SET downloads = CASE WHEN downloads > 0 THEN downloads - 1 ELSE 0 END WHERE id = ?`, id)
 	return err
 }
 
@@ -237,7 +266,7 @@ func (db *DB) CreatePickupCode(ctx context.Context, p PickupCode) error {
 	_, err := db.write.ExecContext(ctx, `
 		INSERT INTO pickup_codes (code, share_id, user_id, max_uses, uses, expires_at, created_at)
 		VALUES (?, ?, ?, ?, 0, ?, ?)`,
-		p.Code, p.ShareID, p.UserID, p.MaxUses, p.ExpiresAt, p.CreatedAt,
+		p.Code, p.ShareID, p.UserID, nullInt64Arg(p.MaxUses), nullInt64Arg(p.ExpiresAt), p.CreatedAt,
 	)
 	if err != nil && isUniqueConstraint(err) {
 		return ErrConflict
@@ -245,13 +274,21 @@ func (db *DB) CreatePickupCode(ctx context.Context, p PickupCode) error {
 	return err
 }
 
-func (db *DB) GetPickupCode(ctx context.Context, code string) (PickupCode, error) {
+func scanPickupCode(sc rowScanner) (PickupCode, error) {
 	var p PickupCode
-	err := db.read.QueryRowContext(ctx, `
+	var maxU, exp sql.NullInt64
+	if err := sc.Scan(&p.Code, &p.ShareID, &p.UserID, &maxU, &p.Uses, &exp, &p.CreatedAt); err != nil {
+		return PickupCode{}, err
+	}
+	p.MaxUses = fromNullInt64(maxU)
+	p.ExpiresAt = fromNullInt64(exp)
+	return p, nil
+}
+
+func (db *DB) GetPickupCode(ctx context.Context, code string) (PickupCode, error) {
+	p, err := scanPickupCode(db.read.QueryRowContext(ctx, `
 		SELECT code, share_id, user_id, max_uses, uses, expires_at, created_at
-		FROM pickup_codes WHERE code = ?`, code).Scan(
-		&p.Code, &p.ShareID, &p.UserID, &p.MaxUses, &p.Uses, &p.ExpiresAt, &p.CreatedAt,
-	)
+		FROM pickup_codes WHERE code = ?`, code))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return PickupCode{}, ErrNotFound
@@ -271,8 +308,8 @@ func (db *DB) ListPickupCodesByShare(ctx context.Context, shareID string) ([]Pic
 	defer rows.Close()
 	var out []PickupCode
 	for rows.Next() {
-		var p PickupCode
-		if err := rows.Scan(&p.Code, &p.ShareID, &p.UserID, &p.MaxUses, &p.Uses, &p.ExpiresAt, &p.CreatedAt); err != nil {
+		p, err := scanPickupCode(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -289,21 +326,25 @@ func (db *DB) ConsumePickupCode(ctx context.Context, code string, now int64) (Pi
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE pickup_codes SET uses = uses + 1
-		WHERE code = ? AND (expires_at = 0 OR expires_at > ?) AND (max_uses <= 0 OR uses < max_uses)`, code, now)
+		WHERE code = ? AND (expires_at IS NULL OR expires_at > ?) AND (max_uses IS NULL OR uses < max_uses)`, code, now)
 	if err != nil {
 		return PickupCode{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return PickupCode{}, ErrNotFound
 	}
-	var p PickupCode
-	err = tx.QueryRowContext(ctx, `
+	p, err := scanPickupCode(tx.QueryRowContext(ctx, `
 		SELECT code, share_id, user_id, max_uses, uses, expires_at, created_at FROM pickup_codes WHERE code = ?`, code,
-	).Scan(&p.Code, &p.ShareID, &p.UserID, &p.MaxUses, &p.Uses, &p.ExpiresAt, &p.CreatedAt)
+	))
 	if err != nil {
 		return PickupCode{}, err
 	}
 	return p, tx.Commit()
+}
+
+func (db *DB) DecrementPickupCodeUses(ctx context.Context, code string) error {
+	_, err := db.write.ExecContext(ctx, `UPDATE pickup_codes SET uses = MAX(0, uses - 1) WHERE code = ?`, code)
+	return err
 }
 
 func (db *DB) DeletePickupCode(ctx context.Context, userID int64, code string) error {
@@ -320,9 +361,10 @@ func (db *DB) DeletePickupCode(ctx context.Context, userID int64, code string) e
 func scanDirectLink(sc rowScanner) (DirectLink, error) {
 	var d DirectLink
 	var enabled int
+	var maxD, exp sql.NullInt64
 	err := sc.Scan(
 		&d.ID, &d.Token, &d.UserID, &d.LogicalPath, &d.FileChecksum, &d.FileName,
-		&d.MimeType, &d.MaxDownloads, &d.Downloads, &d.BytesServed, &enabled, &d.ExpiresAt, &d.CreatedAt, &d.UpdatedAt,
+		&d.MimeType, &maxD, &d.Downloads, &d.BytesServed, &enabled, &exp, &d.CreatedAt, &d.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -330,13 +372,43 @@ func scanDirectLink(sc rowScanner) (DirectLink, error) {
 		}
 		return DirectLink{}, err
 	}
+	d.MaxDownloads = fromNullInt64(maxD)
+	d.ExpiresAt = fromNullInt64(exp)
 	d.Enabled = enabled == 1
+	return d, nil
+}
+
+func scanDirectLinkWithTarget(sc rowScanner) (DirectLink, error) {
+	var d DirectLink
+	var enabled, avail int
+	var maxD, exp sql.NullInt64
+	err := sc.Scan(
+		&d.ID, &d.Token, &d.UserID, &d.LogicalPath, &d.FileChecksum, &d.FileName,
+		&d.MimeType, &maxD, &d.Downloads, &d.BytesServed, &enabled, &exp, &d.CreatedAt, &d.UpdatedAt,
+		&d.SizePlain, &avail,
+	)
+	if err != nil {
+		return DirectLink{}, err
+	}
+	d.MaxDownloads = fromNullInt64(maxD)
+	d.ExpiresAt = fromNullInt64(exp)
+	d.Enabled = enabled == 1
+	d.TargetAvailable = avail == 1
 	return d, nil
 }
 
 const directLinkCols = `
 	id, token, user_id, logical_path, file_checksum, file_name,
 	mime_type, max_downloads, downloads, bytes_served, enabled, expires_at, created_at, updated_at`
+
+const directLinkJoinSelect = `
+	SELECT dl.id, dl.token, dl.user_id, dl.logical_path, dl.file_checksum, dl.file_name,
+		dl.mime_type, dl.max_downloads, dl.downloads, dl.bytes_served, dl.enabled, dl.expires_at, dl.created_at, dl.updated_at,
+		COALESCE(f.size_plain, 0),
+		CASE WHEN f.status = ? AND un.node_type = ? AND un.file_checksum = dl.file_checksum THEN 1 ELSE 0 END
+	FROM direct_links dl
+	LEFT JOIN files f ON f.checksum = dl.file_checksum
+	LEFT JOIN user_nodes un ON un.user_id = dl.user_id AND un.logical_path = dl.logical_path `
 
 func (db *DB) CreateDirectLink(ctx context.Context, d DirectLink) (DirectLink, error) {
 	now := time.Now().Unix()
@@ -354,7 +426,7 @@ func (db *DB) CreateDirectLink(ctx context.Context, d DirectLink) (DirectLink, e
 		INSERT INTO direct_links (`+directLinkCols+`)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
 		d.ID, d.Token, d.UserID, d.LogicalPath, d.FileChecksum, d.FileName,
-		d.MimeType, d.MaxDownloads, boolToInt(d.Enabled), d.ExpiresAt, d.CreatedAt, d.UpdatedAt,
+		d.MimeType, nullInt64Arg(d.MaxDownloads), boolToInt(d.Enabled), nullInt64Arg(d.ExpiresAt), d.CreatedAt, d.UpdatedAt,
 	)
 	if err != nil {
 		if isUniqueConstraint(err) {
@@ -369,15 +441,31 @@ func (db *DB) GetDirectLinkByToken(ctx context.Context, token string) (DirectLin
 	return scanDirectLink(db.read.QueryRowContext(ctx, `SELECT `+directLinkCols+` FROM direct_links WHERE token = ?`, token))
 }
 
-func (db *DB) ListDirectLinksByUser(ctx context.Context, userID int64) ([]DirectLink, error) {
-	rows, err := db.read.QueryContext(ctx, `SELECT `+directLinkCols+` FROM direct_links WHERE user_id = ? ORDER BY created_at DESC`, userID)
+func (db *DB) GetDirectLinkByIDOrToken(ctx context.Context, userID int64, idOrToken string) (DirectLink, error) {
+	return scanDirectLink(db.read.QueryRowContext(ctx, `SELECT `+directLinkCols+` FROM direct_links WHERE user_id = ? AND (id = ? OR token = ?)`, userID, idOrToken, idOrToken))
+}
+
+func (db *DB) ListDirectLinksByChecksums(ctx context.Context, userID int64, checksums []string) ([]DirectLink, error) {
+	if len(checksums) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, len(checksums))
+	args := make([]any, 0, len(checksums)+3)
+	args = append(args, FileNormal, NodeFile, userID)
+	for i, cs := range checksums {
+		placeholders[i] = "?"
+		args = append(args, cs)
+	}
+	rows, err := db.read.QueryContext(ctx,
+		directLinkJoinSelect+`WHERE dl.user_id = ? AND dl.file_checksum IN (`+strings.Join(placeholders, ",")+`) ORDER BY dl.created_at DESC`,
+		args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []DirectLink
 	for rows.Next() {
-		d, err := scanDirectLink(rows)
+		d, err := scanDirectLinkWithTarget(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -386,25 +474,69 @@ func (db *DB) ListDirectLinksByUser(ctx context.Context, userID int64) ([]Direct
 	return out, rows.Err()
 }
 
-func (db *DB) UpdateDirectLink(ctx context.Context, userID int64, id string, enabled bool, maxDownloads, expiresAt int64) error {
+func (db *DB) ListDirectLinksByUser(ctx context.Context, userID int64) ([]DirectLink, error) {
+	rows, err := db.read.QueryContext(ctx,
+		directLinkJoinSelect+`WHERE dl.user_id = ? ORDER BY dl.created_at DESC`,
+		FileNormal, NodeFile, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DirectLink
+	for rows.Next() {
+		d, err := scanDirectLinkWithTarget(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (db *DB) UpdateDirectLink(ctx context.Context, d DirectLink) (DirectLink, error) {
+	d.UpdatedAt = time.Now().Unix()
+	if d.MimeType == "" {
+		d.MimeType = "application/octet-stream"
+	}
 	res, err := db.write.ExecContext(ctx, `
-		UPDATE direct_links SET enabled = ?, max_downloads = ?, expires_at = ?, updated_at = ?
+		UPDATE direct_links SET logical_path = ?, file_checksum = ?, file_name = ?, mime_type = ?,
+			enabled = ?, max_downloads = ?, expires_at = ?, updated_at = ?
 		WHERE id = ? AND user_id = ?`,
-		boolToInt(enabled), maxDownloads, expiresAt, time.Now().Unix(), id, userID,
+		d.LogicalPath, d.FileChecksum, d.FileName, d.MimeType,
+		boolToInt(d.Enabled), nullInt64Arg(d.MaxDownloads), nullInt64Arg(d.ExpiresAt), d.UpdatedAt, d.ID, d.UserID,
 	)
+	if err != nil {
+		return DirectLink{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return DirectLink{}, ErrNotFound
+	}
+	return d, nil
+}
+
+func (db *DB) TryIncrementDirectLinkDownloads(ctx context.Context, id string) error {
+	res, err := db.write.ExecContext(ctx, `
+		UPDATE direct_links SET downloads = downloads + 1, updated_at = ?
+		WHERE id = ? AND (max_downloads IS NULL OR downloads < max_downloads)`, time.Now().Unix(), id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+		return ErrConflict
 	}
 	return nil
 }
 
-func (db *DB) RecordDirectLinkServe(ctx context.Context, id string, deltaDownloads, deltaBytes int64) error {
+func (db *DB) DecrementDirectLinkDownloads(ctx context.Context, id string) error {
 	_, err := db.write.ExecContext(ctx, `
-		UPDATE direct_links SET downloads = downloads + ?, bytes_served = bytes_served + ?, updated_at = ?
-		WHERE id = ?`, deltaDownloads, deltaBytes, time.Now().Unix(), id)
+		UPDATE direct_links SET downloads = CASE WHEN downloads > 0 THEN downloads - 1 ELSE 0 END WHERE id = ?`, id)
+	return err
+}
+
+func (db *DB) AddDirectLinkBytesServed(ctx context.Context, id string, deltaBytes int64) error {
+	_, err := db.write.ExecContext(ctx, `
+		UPDATE direct_links SET bytes_served = bytes_served + ?, updated_at = ?
+		WHERE id = ?`, deltaBytes, time.Now().Unix(), id)
 	return err
 }
 
@@ -436,22 +568,23 @@ func (db *DB) CreateDownloadTicket(ctx context.Context, t DownloadTicket) (Downl
 			reserved_bytes, settled, uses, max_uses, expires_at, created_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
 		t.ID, t.FileChecksum, t.StorageID, string(t.ActorType), t.ActorID, t.OwnerUserID, t.BillingUserID,
-		string(t.Purpose), string(t.Mode), t.FileName, t.MimeType, t.IPPrefix, t.ShareID, t.PickupCode, t.DirectLinkID,
+		string(t.Purpose), string(t.Mode), t.FileName, t.MimeType, t.IPPrefix, t.ShareID, t.PickupCode, "",
 		t.ReservedBytes, t.MaxUses, t.ExpiresAt, t.CreatedAt,
 	)
 	return t, err
 }
 
-func (db *DB) GetDownloadTicket(ctx context.Context, id string) (DownloadTicket, error) {
+const downloadTicketCols = `
+	id, file_checksum, storage_id, actor_type, actor_id, owner_user_id, billing_user_id,
+	purpose, mode, file_name, mime_type, ip_prefix, share_id, pickup_code,
+	reserved_bytes, settled, uses, max_uses, expires_at, created_at`
+
+func scanDownloadTicket(sc rowScanner) (DownloadTicket, error) {
 	var t DownloadTicket
 	var settled int
-	err := db.read.QueryRowContext(ctx, `
-		SELECT id, file_checksum, storage_id, actor_type, actor_id, owner_user_id, billing_user_id,
-			purpose, mode, file_name, mime_type, ip_prefix, share_id, pickup_code, direct_link_id,
-			reserved_bytes, settled, uses, max_uses, expires_at, created_at
-		FROM download_tickets WHERE id = ?`, id).Scan(
+	err := sc.Scan(
 		&t.ID, &t.FileChecksum, &t.StorageID, &t.ActorType, &t.ActorID, &t.OwnerUserID, &t.BillingUserID,
-		&t.Purpose, &t.Mode, &t.FileName, &t.MimeType, &t.IPPrefix, &t.ShareID, &t.PickupCode, &t.DirectLinkID,
+		&t.Purpose, &t.Mode, &t.FileName, &t.MimeType, &t.IPPrefix, &t.ShareID, &t.PickupCode,
 		&t.ReservedBytes, &settled, &t.Uses, &t.MaxUses, &t.ExpiresAt, &t.CreatedAt,
 	)
 	if err != nil {
@@ -464,79 +597,130 @@ func (db *DB) GetDownloadTicket(ctx context.Context, id string) (DownloadTicket,
 	return t, nil
 }
 
-func (db *DB) ConsumeDownloadTicketUse(ctx context.Context, id string, now int64) (DownloadTicket, error) {
+func (db *DB) GetDownloadTicket(ctx context.Context, id string) (DownloadTicket, error) {
+	return scanDownloadTicket(db.read.QueryRowContext(ctx, `SELECT `+downloadTicketCols+` FROM download_tickets WHERE id = ?`, id))
+}
+
+func (db *DB) consumeDownloadTicket(ctx context.Context, query, id string, now int64) (DownloadTicket, error) {
 	tx, err := db.write.BeginTx(ctx, nil)
 	if err != nil {
 		return DownloadTicket{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.ExecContext(ctx, `
-		UPDATE download_tickets SET uses = uses + 1
-		WHERE id = ? AND expires_at > ? AND uses < max_uses`, id, now)
+	res, err := tx.ExecContext(ctx, query, id, now)
 	if err != nil {
 		return DownloadTicket{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return DownloadTicket{}, ErrNotFound
 	}
-	var t DownloadTicket
-	var settled int
-	err = tx.QueryRowContext(ctx, `
-		SELECT id, file_checksum, storage_id, actor_type, actor_id, owner_user_id, billing_user_id,
-			purpose, mode, file_name, mime_type, ip_prefix, share_id, pickup_code, direct_link_id,
-			reserved_bytes, settled, uses, max_uses, expires_at, created_at
-		FROM download_tickets WHERE id = ?`, id).Scan(
-		&t.ID, &t.FileChecksum, &t.StorageID, &t.ActorType, &t.ActorID, &t.OwnerUserID, &t.BillingUserID,
-		&t.Purpose, &t.Mode, &t.FileName, &t.MimeType, &t.IPPrefix, &t.ShareID, &t.PickupCode, &t.DirectLinkID,
-		&t.ReservedBytes, &settled, &t.Uses, &t.MaxUses, &t.ExpiresAt, &t.CreatedAt,
-	)
+	t, err := scanDownloadTicket(tx.QueryRowContext(ctx, `SELECT `+downloadTicketCols+` FROM download_tickets WHERE id = ?`, id))
 	if err != nil {
 		return DownloadTicket{}, err
 	}
-	t.Settled = settled == 1
 	return t, tx.Commit()
 }
 
-func (db *DB) MarkTicketSettled(ctx context.Context, id string) (DownloadTicket, error) {
-	tx, err := db.write.BeginTx(ctx, nil)
-	if err != nil {
-		return DownloadTicket{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
+func (db *DB) ConsumeDownloadTicketUse(ctx context.Context, id string, now int64) (DownloadTicket, error) {
+	return db.consumeDownloadTicket(ctx, `
+		UPDATE download_tickets SET uses = uses + 1
+		WHERE id = ? AND expires_at > ? AND uses < max_uses`, id, now)
+}
 
-	var t DownloadTicket
-	var settled int
-	err = tx.QueryRowContext(ctx, `
-		SELECT id, file_checksum, storage_id, actor_type, actor_id, owner_user_id, billing_user_id,
-			purpose, mode, file_name, mime_type, ip_prefix, share_id, pickup_code, direct_link_id,
-			reserved_bytes, settled, uses, max_uses, expires_at, created_at
-		FROM download_tickets WHERE id = ?`, id).Scan(
-		&t.ID, &t.FileChecksum, &t.StorageID, &t.ActorType, &t.ActorID, &t.OwnerUserID, &t.BillingUserID,
-		&t.Purpose, &t.Mode, &t.FileName, &t.MimeType, &t.IPPrefix, &t.ShareID, &t.PickupCode, &t.DirectLinkID,
-		&t.ReservedBytes, &settled, &t.Uses, &t.MaxUses, &t.ExpiresAt, &t.CreatedAt,
-	)
+func (db *DB) ConsumeDownloadTicketRangeUse(ctx context.Context, id string, now int64) (DownloadTicket, error) {
+	return db.consumeDownloadTicket(ctx, `
+		UPDATE download_tickets SET uses = uses + 1
+		WHERE id = ? AND expires_at > ? AND uses > 0 AND uses < max_uses + 256`, id, now)
+}
+
+func (db *DB) MarkTicketSettled(ctx context.Context, id string) (bool, error) {
+	res, err := db.write.ExecContext(ctx, `UPDATE download_tickets SET settled = 1 WHERE id = ? AND settled = 0`, id)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return DownloadTicket{}, ErrNotFound
+		return false, err
+	}
+	affected, _ := res.RowsAffected()
+	return affected > 0, nil
+}
+
+func refundExpiredTicketsTx(ctx context.Context, tx *sql.Tx, now int64, storageID string) (int64, error) {
+	type refundRow struct {
+		actorType     string
+		actorID       string
+		billingUserID int64
+		reservedBytes int64
+		createdAt     int64
+	}
+	whereClause := "expires_at <= ?"
+	args := []any{now}
+	if storageID != "" {
+		whereClause = "storage_id = ? AND expires_at <= ?"
+		args = []any{storageID, now}
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT actor_type, actor_id, billing_user_id, reserved_bytes, created_at
+		FROM download_tickets
+		WHERE settled = 0 AND uses = 0 AND reserved_bytes > 0 AND `+whereClause, args...)
+	if err != nil {
+		return 0, err
+	}
+	var refunds []refundRow
+	for rows.Next() {
+		var r refundRow
+		if err := rows.Scan(&r.actorType, &r.actorID, &r.billingUserID, &r.reservedBytes, &r.createdAt); err != nil {
+			_ = rows.Close()
+			return 0, err
 		}
-		return DownloadTicket{}, err
+		refunds = append(refunds, r)
 	}
-	t.Settled = settled == 1
-	if t.Settled {
-		return t, nil
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE download_tickets SET settled = 1 WHERE id = ?`, id); err != nil {
-		return DownloadTicket{}, err
-	}
-	t.Settled = true
-	return t, tx.Commit()
-}
+	_ = rows.Close()
 
-func (db *DB) PurgeExpiredTickets(ctx context.Context, now int64) (int64, error) {
-	res, err := db.write.ExecContext(ctx, `DELETE FROM download_tickets WHERE expires_at <= ?`, now)
+	for _, r := range refunds {
+		tType := r.actorType
+		tID := r.actorID
+		if r.billingUserID > 0 {
+			tType = string(ActorUser)
+			tID = strconv.FormatInt(r.billingUserID, 10)
+		}
+		ts := time.Unix(r.createdAt, 0).UTC()
+		dayPeriod := ts.Format("2006-01-02")
+		monPeriod := ts.Format("2006-01")
+		for _, pair := range [2][2]string{{"traffic_daily", dayPeriod}, {"traffic_monthly", monPeriod}} {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE quota_counters
+				SET used_bytes = MAX(0, used_bytes - ?), updated_at = ?
+				WHERE actor_type = ? AND actor_id = ? AND metric = ? AND period = ?`,
+				r.reservedBytes, now, tType, tID, pair[0], pair[1],
+			); err != nil {
+				return 0, err
+			}
+		}
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM download_tickets WHERE `+whereClause, args...)
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+func (db *DB) PurgeExpiredTickets(ctx context.Context, now int64) (int64, error) {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	deleted, err := refundExpiredTicketsTx(ctx, tx, now, "")
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return deleted, nil
 }

@@ -74,16 +74,6 @@ func Has(mask int64, bit Bit) bool {
 	return mask&int64(bit) != 0
 }
 
-// HasAll 判断掩码是否同时包含全部指定权限。
-func HasAll(mask int64, bits ...Bit) bool {
-	for _, b := range bits {
-		if !Has(mask, b) {
-			return false
-		}
-	}
-	return true
-}
-
 // Of 把若干权限位合成掩码。
 func Of(bits ...Bit) int64 {
 	var mask int64
@@ -102,6 +92,16 @@ const (
 	// GroupAdmin 是管理员组。
 	GroupAdmin = "admin"
 )
+
+// IsBuiltinGroup 判断给定组名是否为不可删除、不可改名的系统预设用户组。
+func IsBuiltinGroup(name string) bool {
+	switch name {
+	case GroupGuest, GroupNormal, GroupAdmin:
+		return true
+	default:
+		return false
+	}
+}
 
 // BuiltinGroup 描述一个预设组的初始配置。
 type BuiltinGroup struct {

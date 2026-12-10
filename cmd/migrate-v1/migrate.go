@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/auth"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/secretbox"
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/service"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/settings"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/storage"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/store"
@@ -26,10 +28,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const (
-	storageSecretAAD        = "storage_backend_config_v2"
-	multipartThresholdBytes = int64(32 << 20)
-)
+const multipartThresholdBytes = int64(32 << 20)
 
 type CopyMode string
 
@@ -93,23 +92,22 @@ type migratedFileJob struct {
 	EncNoncePrefix int64
 	EncChunkLog2   int
 	DEKEnvelope    []byte
-	KEKKeyID       string
+	KEKKeyID       int64
 }
 
 func RunMigration(ctx context.Context, cfg Config) (Report, error) {
 	started := time.Now()
-	report := Report{
-		StartedAt:     started.Unix(),
-		StorageID:     cfg.Storage.ID,
-		StorageDriver: string(cfg.Storage.Driver),
-		CopyMode:      string(cfg.CopyMode),
-	}
-
 	if cfg.Workers <= 0 {
 		cfg.Workers = 4
 	}
 	if cfg.CopyMode == "" {
 		cfg.CopyMode = CopyUpload
+	}
+	report := Report{
+		StartedAt:     started.Unix(),
+		StorageID:     cfg.Storage.ID,
+		StorageDriver: string(cfg.Storage.Driver),
+		CopyMode:      string(cfg.CopyMode),
 	}
 	cfg.Storage.NormalizeDefaults()
 	cfg.Storage.IsDefault = true
@@ -163,7 +161,7 @@ func RunMigration(ctx context.Context, cfg Config) (Report, error) {
 	}
 
 	stStore := settings.NewStore(dstDB, box)
-	keks, err := migrateSystemConfig(ctx, srcDB, stStore, box)
+	keks, kekIDMap, err := migrateSystemConfig(ctx, srcDB, stStore, box)
 	if err != nil {
 		return report, err
 	}
@@ -172,7 +170,7 @@ func RunMigration(ctx context.Context, cfg Config) (Report, error) {
 		return report, err
 	}
 
-	fileJobs, err := migrateTablesTx(ctx, srcDB, dstDB, cfg.Storage.ID, &report)
+	fileJobs, err := migrateTablesTx(ctx, srcDB, dstDB, cfg.Storage.ID, kekIDMap, &report)
 	if err != nil {
 		return report, err
 	}
@@ -190,11 +188,17 @@ func RunMigration(ctx context.Context, cfg Config) (Report, error) {
 		return report, err
 	} else {
 		report.DBIntegrity = strings.Join(lines, "; ")
+		if len(lines) != 1 || !strings.EqualFold(strings.TrimSpace(lines[0]), "ok") {
+			return report, fmt.Errorf("目标库 integrity_check 未通过: %s", report.DBIntegrity)
+		}
 	}
 	if fkRows, err := countForeignKeyErrors(ctx, dstDB); err != nil {
 		return report, err
 	} else {
 		report.ForeignKeyErrors = fkRows
+		if fkRows > 0 {
+			return report, fmt.Errorf("目标库外键校验发现 %d 条错误", fkRows)
+		}
 	}
 	usageMap, err := store.StorageUsageMap(ctx, dstDB)
 	if err != nil {
@@ -211,19 +215,21 @@ func RunMigration(ctx context.Context, cfg Config) (Report, error) {
 	return report, nil
 }
 
-func migrateSystemConfig(ctx context.Context, srcDB *sql.DB, st *settings.Store, box *secretbox.Box) (map[string][]byte, error) {
+func migrateSystemConfig(ctx context.Context, srcDB *sql.DB, st *settings.Store, box *secretbox.Box) (map[int64][]byte, map[string]int64, error) {
 	rows, err := srcDB.QueryContext(ctx, `SELECT key, value FROM system_config`)
 	if err != nil {
-		return nil, fmt.Errorf("读取 v1 system_config 失败: %w", err)
+		return nil, nil, fmt.Errorf("读取 v1 system_config 失败: %w", err)
 	}
 	defer rows.Close()
 
-	keks := make(map[string][]byte)
+	keks := make(map[int64][]byte)
+	kekIDMap := make(map[string]int64)
+	knownKeys := st.Runtime(ctx).Raw
 	updates := make(map[settings.Key]string)
 	for rows.Next() {
 		var k, v string
 		if err := rows.Scan(&k, &v); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if strings.HasPrefix(k, "pan123.") {
 			continue
@@ -233,19 +239,20 @@ func migrateSystemConfig(ctx context.Context, srcDB *sql.DB, st *settings.Store,
 			if strings.HasPrefix(v, "enc:") {
 				plain, err = box.Open(v, "crypto.keys")
 				if err != nil {
-					return nil, fmt.Errorf("解密 v1 crypto.keys 失败（master.key 是否匹配?）: %w", err)
+					return nil, nil, fmt.Errorf("解密 v1 crypto.keys 失败（master.key 是否匹配?）: %w", err)
 				}
 			}
-			parsedKEKs, jsonPayload, err := convertV1CryptoKeys(plain)
+			parsedKEKs, idMap, jsonPayload, err := convertV1CryptoKeys(plain)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			keks = parsedKEKs
+			kekIDMap = idMap
 			updates[settings.KeyCryptoKeys] = jsonPayload
 			continue
 		}
 		key := settings.Key(k)
-		if _, ok := st.Runtime(ctx).Raw[key]; ok {
+		if _, ok := knownKeys[key]; ok {
 			plain := v
 			if strings.HasPrefix(v, "enc:") {
 				plain, err = box.Open(v, k)
@@ -253,25 +260,30 @@ func migrateSystemConfig(ctx context.Context, srcDB *sql.DB, st *settings.Store,
 					continue
 				}
 			}
+			if key == settings.KeyUploadMaxFileBytes && strings.TrimSpace(plain) == "0" {
+				plain = settings.Unlimited
+			} else if key == settings.KeySharePickupTTL && (strings.TrimSpace(plain) == "0" || strings.TrimSpace(plain) == "0s") {
+				plain = settings.Unlimited
+			}
 			updates[key] = plain
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	for k, val := range updates {
 		if err := st.Set(ctx, k, val, 0); err != nil && k == settings.KeyCryptoKeys {
-			return nil, fmt.Errorf("写入 v2 crypto.keys 失败: %w", err)
+			return nil, nil, fmt.Errorf("写入 v2 crypto.keys 失败: %w", err)
 		}
 	}
-	return keks, nil
+	return keks, kekIDMap, nil
 }
 
-func convertV1CryptoKeys(raw string) (map[string][]byte, string, error) {
+func convertV1CryptoKeys(raw string) (map[int64][]byte, map[string]int64, string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return nil, "", errors.New("v1 crypto.keys 为空")
+		return nil, nil, "", errors.New("v1 crypto.keys 为空")
 	}
 	if strings.HasPrefix(raw, "{") {
 		var obj struct {
@@ -279,50 +291,79 @@ func convertV1CryptoKeys(raw string) (map[string][]byte, string, error) {
 			Keys    map[string]string `json:"keys"`
 		}
 		if err := json.Unmarshal([]byte(raw), &obj); err == nil && len(obj.Keys) > 0 {
-			out := make(map[string][]byte, len(obj.Keys))
+			decoded := make(map[string][]byte, len(obj.Keys))
 			for id, enc := range obj.Keys {
-				b, decErr := decodeBase64Any(enc)
-				if decErr == nil && len(b) == xph.KeySize {
-					out[id] = b
+				b, decErr := service.DecodeEncryptionKey(enc)
+				if decErr == nil {
+					decoded[id] = b
 				}
 			}
-			if len(out) > 0 {
-				return out, raw, nil
+			if len(decoded) > 0 {
+				primaryName := ""
+				if _, ok := decoded[obj.Primary]; ok && obj.Primary != "" {
+					primaryName = obj.Primary
+				} else if _, ok := decoded["primary"]; ok {
+					primaryName = "primary"
+				}
+
+				keks := make(map[int64][]byte, len(decoded))
+				idMap := make(map[string]int64, len(decoded))
+				entries := make([]service.CryptoKeyEntry, 0, len(decoded))
+				var nextID int64 = 1
+
+				if primaryName != "" {
+					b := decoded[primaryName]
+					keks[1] = b
+					idMap[primaryName] = 1
+					entries = append(entries, service.CryptoKeyEntry{
+						ID:  1,
+						Key: base64.StdEncoding.EncodeToString(b),
+					})
+					nextID = 2
+				}
+
+				restNames := make([]string, 0, len(decoded))
+				for name := range decoded {
+					if name != primaryName {
+						restNames = append(restNames, name)
+					}
+				}
+				sort.Strings(restNames)
+				for _, name := range restNames {
+					b := decoded[name]
+					id := nextID
+					nextID++
+					keks[id] = b
+					idMap[name] = id
+					entries = append(entries, service.CryptoKeyEntry{
+						ID:  id,
+						Key: base64.StdEncoding.EncodeToString(b),
+					})
+				}
+				payload, _ := json.Marshal(service.CryptoKeyring{
+					NextID: nextID,
+					Keys:   entries,
+				})
+				return keks, idMap, string(payload), nil
 			}
 		}
 	}
-	keyBytes, err := decodeBase64Any(raw)
-	if err != nil || len(keyBytes) != xph.KeySize {
-		return nil, "", fmt.Errorf("解析 v1 crypto.keys 为 32 字节密钥失败: %v", err)
+	keyBytes, err := service.DecodeEncryptionKey(raw)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("解析 v1 crypto.keys 为 32 字节密钥失败: %v", err)
 	}
 	b64Std := base64.StdEncoding.EncodeToString(keyBytes)
-	payload, _ := json.Marshal(map[string]any{
-		"primary": "primary",
-		"keys":    map[string]string{"primary": b64Std},
+	payload, _ := json.Marshal(service.CryptoKeyring{
+		NextID: 2,
+		Keys: []service.CryptoKeyEntry{
+			{ID: 1, Key: b64Std},
+		},
 	})
-	return map[string][]byte{"primary": keyBytes}, string(payload), nil
-}
-
-func decodeBase64Any(s string) ([]byte, error) {
-	s = strings.TrimSpace(s)
-	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding} {
-		if b, err := enc.DecodeString(s); err == nil {
-			return b, nil
-		}
-	}
-	return nil, errors.New("invalid base64")
+	return map[int64][]byte{1: keyBytes}, map[string]int64{"primary": 1, "": 1}, string(payload), nil
 }
 
 func createTargetStorage(ctx context.Context, dstDB *store.DB, box *secretbox.Box, cfg storage.BackendConfig) error {
-	payload := struct {
-		Local *storage.LocalConfig `json:"local,omitempty"`
-		COS   *storage.COSConfig   `json:"cos,omitempty"`
-	}{Local: cfg.Local, COS: cfg.COS}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	encJSON, err := box.Seal(string(raw), storageSecretAAD)
+	encJSON, err := service.SealStorageConfig(box, cfg)
 	if err != nil {
 		return err
 	}
@@ -344,7 +385,30 @@ func createTargetStorage(ctx context.Context, dstDB *store.DB, box *secretbox.Bo
 	return err
 }
 
-func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storageID string, report *Report) ([]migratedFileJob, error) {
+func nullablePositiveInt64(v int64) any {
+	if v <= 0 {
+		return nil
+	}
+	return v
+}
+
+func nullableNonNegLimit(v int64) any {
+	if v < 0 {
+		return nil
+	}
+	return v
+}
+
+func srcTableExists(ctx context.Context, srcDB *sql.DB, tableName string) (bool, error) {
+	var cnt int
+	err := srcDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = ?`, tableName).Scan(&cnt)
+	if err != nil {
+		return false, err
+	}
+	return cnt > 0, nil
+}
+
+func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storageID string, kekIDMap map[string]int64, report *Report) ([]migratedFileJob, error) {
 	tx, err := dstDB.W().BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -380,6 +444,10 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 		}
 		report.Groups++
 	}
+	if err := gRows.Err(); err != nil {
+		_ = gRows.Close()
+		return nil, err
+	}
 	_ = gRows.Close()
 
 	qRows, err := srcDB.QueryContext(ctx, `SELECT group_name, quota_key, limit_value FROM group_quotas`)
@@ -407,11 +475,15 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO group_quotas (group_name, metric, limit_bytes) VALUES (?, ?, ?)
 			ON CONFLICT(group_name, metric) DO UPDATE SET limit_bytes = excluded.limit_bytes`,
-			gName, metric, limitVal,
+			gName, metric, nullableNonNegLimit(limitVal),
 		); err != nil {
 			_ = qRows.Close()
 			return nil, err
 		}
+	}
+	if err := qRows.Err(); err != nil {
+		_ = qRows.Close()
+		return nil, err
 	}
 	_ = qRows.Close()
 
@@ -450,6 +522,10 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 		}
 		report.Users++
 	}
+	if err := uRows.Err(); err != nil {
+		_ = uRows.Close()
+		return nil, err
+	}
 	_ = uRows.Close()
 	if maxUserID > 0 {
 		_, _ = tx.ExecContext(ctx, `INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES ('users', ?)`, maxUserID)
@@ -470,25 +546,29 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, scopes, workspace, last_used_at, expires_at, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, userID, name, prefix, keyHash, mapV1APIKeyScopes(scopesMask), ws, lastUsed, exp, createdAt,
+			id, userID, name, prefix, keyHash, mapV1APIKeyScopes(scopesMask), ws, lastUsed, nullablePositiveInt64(exp), createdAt,
 		); err != nil {
 			_ = akRows.Close()
 			return nil, err
 		}
 		report.APIKeys++
 	}
+	if err := akRows.Err(); err != nil {
+		_ = akRows.Close()
+		return nil, err
+	}
 	_ = akRows.Close()
 
 	// invite_codes in v1 only stored code_hash (unrecoverable plaintext); count for report.
 	_ = srcDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM invite_codes`).Scan(&report.InvitesSkipped)
 
-	// 4. files (status IN (1, 3) active/archive)
-	_ = srcDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE status NOT IN (1, 3)`).Scan(&report.FilesSkippedGone)
+	// 4. files (status IN (1, 2, 3) active/disabled/archive)
+	_ = srcDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE status NOT IN (1, 2, 3)`).Scan(&report.FilesSkippedGone)
 	fRows, err := srcDB.QueryContext(ctx, `
 		SELECT checksum, pan_object_name, size_plain, pan_size_wire, enc_algo, enc_chunk_log2,
 			enc_nonce_prefix, enc_salt, dek_envelope, kek_key_id, status, disable_reason,
 			disabled_by, disabled_at, ref_count, archive_purge_at, created_by, created_at, updated_at
-		FROM files WHERE status IN (1, 3)`)
+		FROM files WHERE status IN (1, 2, 3)`)
 	if err != nil {
 		return nil, err
 	}
@@ -506,6 +586,14 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 			_ = fRows.Close()
 			return nil, err
 		}
+		newKEKID, ok := kekIDMap[kekID]
+		if !ok && strings.TrimSpace(kekID) == "" {
+			newKEKID, ok = kekIDMap["primary"]
+		}
+		if !ok {
+			_ = fRows.Close()
+			return nil, fmt.Errorf("文件 %s 引用了未知的 v1 密钥 %q", cs, kekID)
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO files (
 				checksum, storage_id, object_key, size_plain, size_wire, enc_algo, enc_chunk_log2,
@@ -513,7 +601,7 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 				disabled_by, disabled_at, ref_count, archive_purge_at, created_by, created_at, updated_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			cs, storageID, objKey, sizePlain, sizeWire, encAlgo, chunkLog2,
-			noncePfx, salt, env, kekID, status, disReason,
+			noncePfx, salt, env, newKEKID, status, disReason,
 			disBy, disAt, refCnt, purgeAt, createdBy, createdAt, updatedAt,
 		); err != nil {
 			_ = fRows.Close()
@@ -524,8 +612,12 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 		report.WireBytesTotal += sizeWire
 		jobs = append(jobs, migratedFileJob{
 			Checksum: cs, ObjectKey: objKey, SizePlain: sizePlain, SizeWire: sizeWire,
-			EncNoncePrefix: noncePfx, EncChunkLog2: chunkLog2, DEKEnvelope: env, KEKKeyID: kekID,
+			EncNoncePrefix: noncePfx, EncChunkLog2: chunkLog2, DEKEnvelope: env, KEKKeyID: newKEKID,
 		})
+	}
+	if err := fRows.Err(); err != nil {
+		_ = fRows.Close()
+		return nil, err
 	}
 	_ = fRows.Close()
 
@@ -553,52 +645,24 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 		}
 		report.UserNodes++
 	}
+	if err := nRows.Err(); err != nil {
+		_ = nRows.Close()
+		return nil, err
+	}
 	_ = nRows.Close()
 
 	// 6. archive_batches & archive_nodes
-	abRows, err := srcDB.QueryContext(ctx, `SELECT id, user_id, user_account, root_name, root_path, node_type, size_total, deleted_at, state, purge_at, purged_at FROM archive_batches`)
-	if err == nil {
-		for abRows.Next() {
-			var id, ua, rn, rp string
-			var uid, sz, delAt, purgeAt, purgedAt int64
-			var nt, st int
-			if err := abRows.Scan(&id, &uid, &ua, &rn, &rp, &nt, &sz, &delAt, &st, &purgeAt, &purgedAt); err != nil {
-				_ = abRows.Close()
-				return nil, err
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO archive_batches (id, user_id, user_account, root_name, root_path, node_type, size_total, deleted_at, state, purge_at, purged_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				id, uid, ua, rn, rp, nt, sz, delAt, st, purgeAt, purgedAt,
-			); err != nil {
-				_ = abRows.Close()
-				return nil, err
-			}
-			report.ArchiveBatches++
-		}
-		_ = abRows.Close()
+	if err := copyTable1to1(ctx, srcDB, tx, "archive_batches",
+		`SELECT id, user_id, user_account, root_name, root_path, node_type, size_total, deleted_at, state, purge_at, purged_at FROM archive_batches`,
+		`INSERT INTO archive_batches (id, user_id, user_account, root_name, root_path, node_type, size_total, deleted_at, state, purge_at, purged_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		11, &report.ArchiveBatches); err != nil {
+		return nil, err
 	}
-	anRows, err := srcDB.QueryContext(ctx, `SELECT batch_id, original_path, name, node_type, file_checksum, size_plain FROM archive_nodes`)
-	if err == nil {
-		for anRows.Next() {
-			var bid, op, name string
-			var nt int
-			var cs sql.NullString
-			var sz int64
-			if err := anRows.Scan(&bid, &op, &name, &nt, &cs, &sz); err != nil {
-				_ = anRows.Close()
-				return nil, err
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO archive_nodes (batch_id, original_path, name, node_type, file_checksum, size_plain)
-				VALUES (?, ?, ?, ?, ?, ?)`,
-				bid, op, name, nt, cs, sz,
-			); err != nil {
-				_ = anRows.Close()
-				return nil, err
-			}
-		}
-		_ = anRows.Close()
+	if err := copyTable1to1(ctx, srcDB, tx, "archive_nodes",
+		`SELECT batch_id, original_path, name, node_type, file_checksum, size_plain FROM archive_nodes`,
+		`INSERT INTO archive_nodes (batch_id, original_path, name, node_type, file_checksum, size_plain) VALUES (?, ?, ?, ?, ?, ?)`,
+		6, nil); err != nil {
+		return nil, err
 	}
 
 	// 7. shares, pickup_codes, direct_links
@@ -635,8 +699,8 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO shares (id, user_id, sharer_name, kind, root_path, name, access_mode, password_hash, markdown_body, max_views, views, max_downloads, downloads, status, expires_at, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
-			id, ownerID, sharerName, kind, rootPath, name, mode, pwdHash, md, visits, maxDl, dlCnt, status, exp, createdAt, updatedAt,
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+			id, ownerID, sharerName, kind, rootPath, name, mode, pwdHash, md, visits, nullablePositiveInt64(maxDl), dlCnt, status, nullablePositiveInt64(exp), createdAt, updatedAt,
 		); err != nil {
 			_ = sRows.Close()
 			return nil, err
@@ -644,10 +708,19 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 		shareOwners[id] = ownerID
 		report.Shares++
 	}
+	if err := sRows.Err(); err != nil {
+		_ = sRows.Close()
+		return nil, err
+	}
 	_ = sRows.Close()
 
-	pcRows, err := srcDB.QueryContext(ctx, `SELECT code, share_id, created_by, max_uses, used_count, created_at FROM pickup_codes WHERE disabled = 0`)
-	if err == nil {
+	if hasPC, err := srcTableExists(ctx, srcDB, "pickup_codes"); err != nil {
+		return nil, err
+	} else if hasPC {
+		pcRows, err := srcDB.QueryContext(ctx, `SELECT code, share_id, created_by, max_uses, used_count, created_at FROM pickup_codes WHERE disabled = 0`)
+		if err != nil {
+			return nil, err
+		}
 		for pcRows.Next() {
 			var code, sid string
 			var cby, maxU, usedCnt, cat int64
@@ -661,13 +734,17 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO pickup_codes (code, share_id, user_id, max_uses, uses, expires_at, created_at)
-				VALUES (?, ?, ?, ?, ?, 0, ?)`,
-				code, sid, uid, maxU, usedCnt, cat,
+				VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+				code, sid, uid, nullablePositiveInt64(maxU), usedCnt, cat,
 			); err != nil {
 				_ = pcRows.Close()
 				return nil, err
 			}
 			report.PickupCodes++
+		}
+		if err := pcRows.Err(); err != nil {
+			_ = pcRows.Close()
+			return nil, err
 		}
 		_ = pcRows.Close()
 	}
@@ -699,12 +776,16 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO direct_links (id, token, user_id, logical_path, file_checksum, file_name, mime_type, max_downloads, downloads, bytes_served, enabled, expires_at, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
-			id, id, ownerID, srcPath, cs, srcName, mimeType, maxHits, hits, enabled, exp, createdAt, updatedAt,
+			id, id, ownerID, srcPath, cs, srcName, mimeType, nullablePositiveInt64(maxHits), hits, enabled, nullablePositiveInt64(exp), createdAt, updatedAt,
 		); err != nil {
 			_ = dlRows.Close()
 			return nil, err
 		}
 		report.DirectLinks++
+	}
+	if err := dlRows.Err(); err != nil {
+		_ = dlRows.Close()
+		return nil, err
 	}
 	_ = dlRows.Close()
 
@@ -714,8 +795,13 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 	}
 
 	// 9. announcements
-	aRows, err := srcDB.QueryContext(ctx, `SELECT kind, audience, title, body, pinned, enabled, created_by, expire_at, created_at, updated_at FROM announcements`)
-	if err == nil {
+	if hasAnn, err := srcTableExists(ctx, srcDB, "announcements"); err != nil {
+		return nil, err
+	} else if hasAnn {
+		aRows, err := srcDB.QueryContext(ctx, `SELECT kind, audience, title, body, pinned, enabled, created_by, expire_at, created_at, updated_at FROM announcements`)
+		if err != nil {
+			return nil, err
+		}
 		for aRows.Next() {
 			var kind, aud, title, body string
 			var pinned, enabled int
@@ -727,12 +813,16 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO announcements (kind, audience, title, body, pinned, status, created_by, expires_at, created_at, updated_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				kind, aud, title, body, pinned, enabled, cby, expAt, cat, uat,
+				kind, aud, title, body, pinned, enabled, cby, nullablePositiveInt64(expAt), cat, uat,
 			); err != nil {
 				_ = aRows.Close()
 				return nil, err
 			}
 			report.Announcements++
+		}
+		if err := aRows.Err(); err != nil {
+			_ = aRows.Close()
+			return nil, err
 		}
 		_ = aRows.Close()
 	}
@@ -743,200 +833,125 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 	return jobs, nil
 }
 
+func copyTable1to1(ctx context.Context, srcDB *sql.DB, tx *sql.Tx, tableName, selectSQL, insertSQL string, cols int, count *int64) error {
+	has, err := srcTableExists(ctx, srcDB, tableName)
+	if err != nil || !has {
+		return err
+	}
+	rows, err := srcDB.QueryContext(ctx, selectSQL)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	vals := make([]any, cols)
+	ptrs := make([]any, cols)
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, insertSQL, vals...); err != nil {
+			return err
+		}
+		if count != nil {
+			*count++
+		}
+	}
+	return rows.Err()
+}
+
 func migrateMailTx(ctx context.Context, srcDB *sql.DB, tx *sql.Tx, report *Report) error {
-	if rows, err := srcDB.QueryContext(ctx, `SELECT domain, created_at FROM mail_domains`); err == nil {
-		for rows.Next() {
-			var d string
-			var cat int64
-			if err := rows.Scan(&d, &cat); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO mail_domains (domain, created_at) VALUES (?, ?)`, d, cat); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			report.MailDomains++
-		}
-		_ = rows.Close()
+	tables := []struct {
+		name      string
+		selectSQL string
+		insertSQL string
+		cols      int
+		count     *int64
+	}{
+		{
+			name:      "mail_domains",
+			selectSQL: `SELECT domain, created_at FROM mail_domains`,
+			insertSQL: `INSERT INTO mail_domains (domain, created_at) VALUES (?, ?)`,
+			cols:      2,
+			count:     &report.MailDomains,
+		},
+		{
+			name:      "group_mail_domains",
+			selectSQL: `SELECT group_name, domain, receive_enabled, created_at, updated_at FROM group_mail_domains`,
+			insertSQL: `INSERT INTO group_mail_domains (group_name, domain, receive_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+			cols:      5,
+		},
+		{
+			name:      "mail_addresses",
+			selectSQL: `SELECT address, local_part, domain, user_id, status, created_at, updated_at FROM mail_addresses`,
+			insertSQL: `INSERT INTO mail_addresses (address, local_part, domain, user_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			cols:      7,
+			count:     &report.MailAddresses,
+		},
+		{
+			name:      "mail_unbind_requests",
+			selectSQL: `SELECT address, user_id, status, reason, note, reviewed_by, created_at, reviewed_at FROM mail_unbind_requests`,
+			insertSQL: `INSERT INTO mail_unbind_requests (address, user_id, status, reason, note, reviewed_by, created_at, reviewed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			cols:      8,
+		},
+		{
+			name:      "mail_messages",
+			selectSQL: `SELECT id, message_id, from_name, from_address, subject, snippet, sent_at, created_at, thread_root, in_reply_to, size_plain, attachment_count, spf_result FROM mail_messages`,
+			insertSQL: `INSERT INTO mail_messages (id, message_id, from_name, from_address, subject, snippet, sent_at, created_at, thread_root, in_reply_to, size_plain, attachment_count, spf_result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			cols:      13,
+			count:     &report.MailMessages,
+		},
+		{
+			name:      "mail_message_recipients",
+			selectSQL: `SELECT message_id, kind, name, address, seq FROM mail_message_recipients`,
+			insertSQL: `INSERT INTO mail_message_recipients (message_id, kind, name, address, seq) VALUES (?, ?, ?, ?, ?)`,
+			cols:      5,
+		},
+		{
+			name:      "mail_parts",
+			selectSQL: `SELECT message_id, seq, kind, file_name, content_type, content_id, size_plain, file_checksum FROM mail_parts`,
+			insertSQL: `INSERT INTO mail_parts (message_id, seq, kind, file_name, content_type, content_id, size_plain, file_checksum) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			cols:      8,
+		},
+		{
+			name:      "mailboxes",
+			selectSQL: `SELECT message_id, user_id, role, is_read, is_starred, status, charged_bytes, archived_at, purge_at, created_at FROM mailboxes`,
+			insertSQL: `INSERT INTO mailboxes (message_id, user_id, role, is_read, is_starred, status, charged_bytes, archived_at, purge_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			cols:      10,
+		},
 	}
-
-	if rows, err := srcDB.QueryContext(ctx, `SELECT group_name, domain, receive_enabled, created_at, updated_at FROM group_mail_domains`); err == nil {
-		for rows.Next() {
-			var gn, d string
-			var en int
-			var cat, uat int64
-			if err := rows.Scan(&gn, &d, &en, &cat, &uat); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO group_mail_domains (group_name, domain, receive_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
-				gn, d, en, cat, uat,
-			); err != nil {
-				_ = rows.Close()
-				return err
-			}
+	for _, t := range tables {
+		if err := copyTable1to1(ctx, srcDB, tx, t.name, t.selectSQL, t.insertSQL, t.cols, t.count); err != nil {
+			return err
 		}
-		_ = rows.Close()
-	}
-
-	if rows, err := srcDB.QueryContext(ctx, `SELECT address, local_part, domain, user_id, status, created_at, updated_at FROM mail_addresses`); err == nil {
-		for rows.Next() {
-			var addr, lp, d, st string
-			var uid, cat, uat int64
-			if err := rows.Scan(&addr, &lp, &d, &uid, &st, &cat, &uat); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO mail_addresses (address, local_part, domain, user_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				addr, lp, d, uid, st, cat, uat,
-			); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			report.MailAddresses++
-		}
-		_ = rows.Close()
-	}
-
-	if rows, err := srcDB.QueryContext(ctx, `SELECT address, user_id, status, reason, note, reviewed_by, created_at, reviewed_at FROM mail_unbind_requests`); err == nil {
-		for rows.Next() {
-			var addr, st, reason, note string
-			var uid, rby, cat, rat int64
-			if err := rows.Scan(&addr, &uid, &st, &reason, &note, &rby, &cat, &rat); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO mail_unbind_requests (address, user_id, status, reason, note, reviewed_by, created_at, reviewed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-				addr, uid, st, reason, note, rby, cat, rat,
-			); err != nil {
-				_ = rows.Close()
-				return err
-			}
-		}
-		_ = rows.Close()
-	}
-
-	if rows, err := srcDB.QueryContext(ctx, `
-		SELECT id, message_id, from_name, from_address, subject, snippet, sent_at, created_at, thread_root, in_reply_to, size_plain, attachment_count, spf_result
-		FROM mail_messages`); err == nil {
-		for rows.Next() {
-			var id, mid, fn, fa, subj, snip, tr, irt, spf string
-			var sat, cat, sz int64
-			var att int
-			if err := rows.Scan(&id, &mid, &fn, &fa, &subj, &snip, &sat, &cat, &tr, &irt, &sz, &att, &spf); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO mail_messages (id, message_id, from_name, from_address, subject, snippet, sent_at, created_at, thread_root, in_reply_to, size_plain, attachment_count, spf_result)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				id, mid, fn, fa, subj, snip, sat, cat, tr, irt, sz, att, spf,
-			); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			report.MailMessages++
-		}
-		_ = rows.Close()
-	}
-
-	if rows, err := srcDB.QueryContext(ctx, `SELECT message_id, kind, name, address, seq FROM mail_message_recipients`); err == nil {
-		for rows.Next() {
-			var mid, kind, name, addr string
-			var seq int
-			if err := rows.Scan(&mid, &kind, &name, &addr, &seq); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO mail_message_recipients (message_id, kind, name, address, seq) VALUES (?, ?, ?, ?, ?)`,
-				mid, kind, name, addr, seq,
-			); err != nil {
-				_ = rows.Close()
-				return err
-			}
-		}
-		_ = rows.Close()
-	}
-
-	if rows, err := srcDB.QueryContext(ctx, `SELECT message_id, seq, kind, file_name, content_type, content_id, size_plain, file_checksum FROM mail_parts`); err == nil {
-		for rows.Next() {
-			var mid, kind, fname, ct, cid, cs string
-			var seq int
-			var sz int64
-			if err := rows.Scan(&mid, &seq, &kind, &fname, &ct, &cid, &sz, &cs); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO mail_parts (message_id, seq, kind, file_name, content_type, content_id, size_plain, file_checksum) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-				mid, seq, kind, fname, ct, cid, sz, cs,
-			); err != nil {
-				_ = rows.Close()
-				return err
-			}
-		}
-		_ = rows.Close()
-	}
-
-	if rows, err := srcDB.QueryContext(ctx, `SELECT message_id, user_id, role, is_read, is_starred, status, charged_bytes, archived_at, purge_at, created_at FROM mailboxes`); err == nil {
-		for rows.Next() {
-			var mid, role, st string
-			var uid, ch, aat, pat, cat int64
-			var ir, is int
-			if err := rows.Scan(&mid, &uid, &role, &ir, &is, &st, &ch, &aat, &pat, &cat); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO mailboxes (message_id, user_id, role, is_read, is_starred, status, charged_bytes, archived_at, purge_at, created_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				mid, uid, role, ir, is, st, ch, aat, pat, cat,
-			); err != nil {
-				_ = rows.Close()
-				return err
-			}
-		}
-		_ = rows.Close()
 	}
 	return nil
 }
 
 func mapV1APIKeyScopes(mask int64) string {
-	var scopes []string
-	add := func(s auth.Scope) {
-		for _, ex := range scopes {
-			if ex == string(s) {
-				return
-			}
-		}
-		scopes = append(scopes, string(s))
+	scopes := []string{string(auth.ScopeFSRead)}
+	if mask&((1<<0)|(1<<3)) != 0 {
+		scopes = append(scopes, string(auth.ScopeFSWrite))
 	}
-	if mask&(1<<0) != 0 {
-		add(auth.ScopeFSWrite)
-	}
-	if mask&(1<<1) != 0 || mask&(1<<2) != 0 {
-		add(auth.ScopeFSRead)
-		add(auth.ScopeDeliveryPlan)
-	}
-	if mask&(1<<3) != 0 {
-		add(auth.ScopeFSRead)
-		add(auth.ScopeFSWrite)
+	if mask&((1<<1)|(1<<2)) != 0 {
+		scopes = append(scopes, string(auth.ScopeDeliveryPlan))
 	}
 	if mask&(1<<4) != 0 {
-		add(auth.ScopeShareWrite)
+		scopes = append(scopes, string(auth.ScopeShareWrite))
 	}
 	if mask&(1<<5) != 0 {
-		add(auth.ScopeDirectWrite)
+		scopes = append(scopes, string(auth.ScopeDirectWrite))
 	}
 	return strings.Join(scopes, ",")
 }
 
-func processObjects(ctx context.Context, cfg Config, dst storage.BlobStore, keks map[string][]byte, jobs []migratedFileJob, report *Report) error {
+func processObjects(ctx context.Context, cfg Config, dst storage.BlobStore, keks map[int64][]byte, jobs []migratedFileJob, report *Report) error {
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	ch := make(chan migratedFileJob)
 	var mu sync.Mutex
 	var firstErr error
@@ -945,12 +960,13 @@ func processObjects(ctx context.Context, cfg Config, dst storage.BlobStore, keks
 	worker := func() {
 		defer wg.Done()
 		for job := range ch {
-			if err := processOneObject(ctx, cfg, dst, keks, job, report); err != nil {
+			if err := processOneObject(wctx, cfg, dst, keks, job, report); err != nil {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = fmt.Errorf("对象 %s (%s): %w", job.ObjectKey, job.Checksum, err)
 				}
 				mu.Unlock()
+				cancel()
 				return
 			}
 		}
@@ -960,21 +976,23 @@ func processObjects(ctx context.Context, cfg Config, dst storage.BlobStore, keks
 		wg.Add(1)
 		go worker()
 	}
+sendLoop:
 	for _, j := range jobs {
 		select {
-		case <-ctx.Done():
-			close(ch)
-			wg.Wait()
-			return ctx.Err()
+		case <-wctx.Done():
+			break sendLoop
 		case ch <- j:
 		}
 	}
 	close(ch)
 	wg.Wait()
-	return firstErr
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
-func processOneObject(ctx context.Context, cfg Config, dst storage.BlobStore, keks map[string][]byte, job migratedFileJob, report *Report) error {
+func processOneObject(ctx context.Context, cfg Config, dst storage.BlobStore, keks map[int64][]byte, job migratedFileJob, report *Report) error {
 	srcPath := filepath.Join(cfg.UpstreamDir, filepath.FromSlash(job.ObjectKey))
 	st, err := os.Stat(srcPath)
 	if err != nil {
@@ -1041,7 +1059,7 @@ func processOneObject(ctx context.Context, cfg Config, dst storage.BlobStore, ke
 	}
 }
 
-func verifyXphObjectFile(srcPath string, job migratedFileJob, keks map[string][]byte) error {
+func verifyXphObjectFile(srcPath string, job migratedFileJob, keks map[int64][]byte) error {
 	f, err := os.Open(srcPath)
 	if err != nil {
 		return err
@@ -1059,9 +1077,15 @@ func verifyXphObjectFile(srcPath string, job migratedFileJob, keks map[string][]
 	if hdr.PlainSize != job.SizePlain || hdr.CipherSize() != job.SizeWire {
 		return fmt.Errorf("头几何尺寸不符: plain=%d/%d wire=%d/%d", hdr.PlainSize, job.SizePlain, hdr.CipherSize(), job.SizeWire)
 	}
+	if int(hdr.BlockLog2) != job.EncChunkLog2 {
+		return fmt.Errorf("头块指数不符: head=%d db=%d", hdr.BlockLog2, job.EncChunkLog2)
+	}
+	if hdr.NoncePrefix != uint32(job.EncNoncePrefix) {
+		return fmt.Errorf("头 NoncePrefix 不符: head=%d db=%d", hdr.NoncePrefix, job.EncNoncePrefix)
+	}
 	kek := keks[job.KEKKeyID]
 	if len(kek) != xph.KeySize {
-		return fmt.Errorf("缺少 KEK %q", job.KEKKeyID)
+		return fmt.Errorf("缺少密钥 ID %d", job.KEKKeyID)
 	}
 	dek, err := xph.UnwrapDEK(kek, job.DEKEnvelope)
 	if err != nil {
@@ -1119,7 +1143,11 @@ func uploadObjectFile(ctx context.Context, dst storage.BlobStore, srcPath, objec
 		offset += n
 		partNo++
 	}
-	return dst.CompleteMultipart(ctx, objectKey, uploadID, parts)
+	if err := dst.CompleteMultipart(ctx, objectKey, uploadID, parts); err != nil {
+		_ = dst.AbortMultipart(ctx, objectKey, uploadID)
+		return err
+	}
+	return nil
 }
 
 func countForeignKeyErrors(ctx context.Context, db *store.DB) (int64, error) {

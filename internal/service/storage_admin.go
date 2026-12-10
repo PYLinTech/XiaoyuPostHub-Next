@@ -5,40 +5,55 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/perm"
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/secretbox"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/storage"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/store"
 )
 
 const maskedSecret = "***"
 
+func formatLimitOpt(v *int64) string {
+	if v == nil {
+		return "unlimited"
+	}
+	return strconv.FormatInt(*v, 10)
+}
+
 type storageSecretPayload struct {
-	Local *storage.LocalConfig `json:"local,omitempty"`
-	COS   *storage.COSConfig   `json:"cos,omitempty"`
+	Local  *storage.LocalConfig  `json:"local,omitempty"`
+	Object *storage.ObjectConfig `json:"object,omitempty"`
 }
 
 // StoragePoolView 是返回给管理员前端的脱敏存储池详情（附带当前已用容量与对象数）。
 type StoragePoolView struct {
 	storage.BackendConfig
-	HasCOSSecretID  bool  `json:"hasCosSecretId"`
-	HasCOSSecretKey bool  `json:"hasCosSecretKey"`
-	ObjectCount     int64 `json:"objectCount"`
-	UsedBytes       int64 `json:"usedBytes"`
-	CreatedAt       int64 `json:"createdAt"`
-	UpdatedAt       int64 `json:"updatedAt"`
+	HasAccessKeyID     bool  `json:"hasAccessKeyId"`
+	HasAccessKeySecret bool  `json:"hasAccessKeySecret"`
+	ObjectCount        int64 `json:"objectCount"`
+	UsedBytes          int64 `json:"usedBytes"`
+	CreatedAt          int64 `json:"createdAt"`
+	UpdatedAt          int64 `json:"updatedAt"`
 }
 
-func (s *Service) sealStorageConfig(cfg storage.BackendConfig) (string, error) {
-	raw, err := json.Marshal(storageSecretPayload{Local: cfg.Local, COS: cfg.COS})
+// SealStorageConfig 序列化并用 SecretBox 加密存储池底层驱动配置。
+func SealStorageConfig(box *secretbox.Box, cfg storage.BackendConfig) (string, error) {
+	raw, err := json.Marshal(storageSecretPayload{Local: cfg.Local, Object: cfg.Object})
 	if err != nil {
 		return "", err
 	}
-	return s.Box.Seal(string(raw), storageSecretAAD)
+	return box.Seal(string(raw), StorageSecretAAD)
+}
+
+func (s *Service) sealStorageConfig(cfg storage.BackendConfig) (string, error) {
+	return SealStorageConfig(s.Box, cfg)
 }
 
 func (s *Service) openStorageConfig(rec store.StorageBackendRecord) (storage.BackendConfig, error) {
-	plain, err := s.Box.Open(rec.ConfigEncJSON, storageSecretAAD)
+	plain, err := s.Box.Open(rec.ConfigEncJSON, StorageSecretAAD)
 	if err != nil {
 		return storage.BackendConfig{}, fmt.Errorf("解密存储池 %s 配置失败: %w", rec.ID, err)
 	}
@@ -46,10 +61,12 @@ func (s *Service) openStorageConfig(rec store.StorageBackendRecord) (storage.Bac
 	if err := json.Unmarshal([]byte(plain), &payload); err != nil {
 		return storage.BackendConfig{}, fmt.Errorf("解析存储池 %s 配置失败: %w", rec.ID, err)
 	}
+	driver := rec.Driver
+	obj := payload.Object
 	cfg := storage.BackendConfig{
 		ID:                  rec.ID,
 		Name:                rec.Name,
-		Driver:              rec.Driver,
+		Driver:              driver,
 		Status:              rec.Status,
 		IsDefault:           rec.IsDefault,
 		Priority:            rec.Priority,
@@ -60,7 +77,7 @@ func (s *Service) openStorageConfig(rec store.StorageBackendRecord) (storage.Bac
 		DownloadConcurrency: rec.DownloadConcurrency,
 		DeliveryPolicy:      rec.DeliveryPolicy,
 		Local:               payload.Local,
-		COS:                 payload.COS,
+		Object:              obj,
 	}
 	cfg.NormalizeDefaults()
 	return cfg, nil
@@ -91,17 +108,17 @@ func maskStorageView(cfg storage.BackendConfig, rec store.StorageBackendRecord, 
 		CreatedAt:     rec.CreatedAt,
 		UpdatedAt:     rec.UpdatedAt,
 	}
-	if cfg.COS != nil {
-		cosCopy := *cfg.COS
-		v.HasCOSSecretID = cosCopy.SecretID != ""
-		v.HasCOSSecretKey = cosCopy.SecretKey != ""
-		if v.HasCOSSecretID {
-			cosCopy.SecretID = maskedSecret
+	if cfg.Object != nil {
+		objCopy := *cfg.Object
+		v.HasAccessKeyID = objCopy.AccessKeyID != ""
+		v.HasAccessKeySecret = objCopy.AccessKeySecret != ""
+		if v.HasAccessKeyID {
+			objCopy.AccessKeyID = maskedSecret
 		}
-		if v.HasCOSSecretKey {
-			cosCopy.SecretKey = maskedSecret
+		if v.HasAccessKeySecret {
+			objCopy.AccessKeySecret = maskedSecret
 		}
-		v.COS = &cosCopy
+		v.Object = &objCopy
 	}
 	return v
 }
@@ -129,6 +146,9 @@ func (s *Service) ListStoragePools(ctx context.Context) ([]StoragePoolView, erro
 
 // CreateStoragePool 由管理员创建一个新存储池并热加载到 Registry。
 func (s *Service) CreateStoragePool(ctx context.Context, admin Principal, cfg storage.BackendConfig, verify bool) (StoragePoolView, error) {
+	if err := admin.requirePerm(perm.AdminStorage); err != nil {
+		return StoragePoolView{}, err
+	}
 	if cfg.ID == "" {
 		cfg.ID = store.NewID("st")
 	}
@@ -136,12 +156,15 @@ func (s *Service) CreateStoragePool(ctx context.Context, admin Principal, cfg st
 	if err := cfg.Validate(); err != nil {
 		return StoragePoolView{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
 	}
+	testStore, err := storage.NewStore(cfg)
+	if err != nil {
+		return StoragePoolView{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
+	}
+	if ic, ok := testStore.(interface{ CloseIdleConnections() }); ok {
+		defer ic.CloseIdleConnections()
+	}
 	if verify {
-		st, err := storage.NewStore(cfg)
-		if err != nil {
-			return StoragePoolView{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
-		}
-		probe, err := storage.Probe(ctx, st, cfg.CanPresign())
+		probe, err := storage.Probe(ctx, testStore, cfg.CanPresign())
 		if err != nil || !probe.OK {
 			return StoragePoolView{}, fmt.Errorf("%w: 存储自检未通过: %v", ErrBadRequest, err)
 		}
@@ -188,14 +211,40 @@ func (s *Service) CreateStoragePool(ctx context.Context, admin Principal, cfg st
 	s.DB.WriteAuditLog(ctx, store.AuditLog{
 		ActorID: admin.User.ID, ActorName: admin.User.Account,
 		Action: "storage.create", Target: rec.ID,
-		Detail: fmt.Sprintf("name=%s driver=%s quota=%d", rec.Name, rec.Driver, rec.QuotaBytes),
+		Detail: fmt.Sprintf("name=%s driver=%s quota=%s", rec.Name, rec.Driver, formatLimitOpt(rec.QuotaBytes)),
 		IP:     admin.IP,
 	})
 	return maskStorageView(cfg, rec, store.StorageUsageStat{}), nil
 }
 
+func backfillMaskedObjectCreds(dst *storage.BackendConfig, old storage.BackendConfig) {
+	if dst.Driver != storage.DriverObject || dst.Object == nil || old.Object == nil {
+		return
+	}
+	dst.NormalizeDefaults()
+	// 仅当核心端点、桶、区域与驱动未发生变更时才回填已保存的凭据，防止将真实 AK/SK 外泄到任意自定义端点。
+	sameEndpoint := old.Driver == dst.Driver &&
+		dst.Object.Provider == old.Object.Provider &&
+		dst.Object.Bucket == old.Object.Bucket &&
+		dst.Object.Region == old.Object.Region &&
+		dst.Object.EndpointInternal == old.Object.EndpointInternal &&
+		dst.Object.EndpointPublic == old.Object.EndpointPublic
+	if !sameEndpoint {
+		return
+	}
+	if dst.Object.AccessKeyID == "" || dst.Object.AccessKeyID == maskedSecret {
+		dst.Object.AccessKeyID = old.Object.AccessKeyID
+	}
+	if dst.Object.AccessKeySecret == "" || dst.Object.AccessKeySecret == maskedSecret {
+		dst.Object.AccessKeySecret = old.Object.AccessKeySecret
+	}
+}
+
 // UpdateStoragePool 修改存储池配置。保留未重新提交的 SecretID/SecretKey，并对有对象的池锁定底层标识。
 func (s *Service) UpdateStoragePool(ctx context.Context, admin Principal, id string, patch storage.BackendConfig) (StoragePoolView, error) {
+	if err := admin.requirePerm(perm.AdminStorage); err != nil {
+		return StoragePoolView{}, err
+	}
 	oldRec, err := store.GetStorageBackend(ctx, s.DB, id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -212,15 +261,10 @@ func (s *Service) UpdateStoragePool(ctx context.Context, admin Principal, id str
 	if patch.Driver == "" {
 		patch.Driver = oldCfg.Driver
 	}
-	if patch.Driver == storage.DriverCOS && patch.COS != nil && oldCfg.COS != nil {
-		if patch.COS.SecretID == "" || patch.COS.SecretID == maskedSecret {
-			patch.COS.SecretID = oldCfg.COS.SecretID
-		}
-		if patch.COS.SecretKey == "" || patch.COS.SecretKey == maskedSecret {
-			patch.COS.SecretKey = oldCfg.COS.SecretKey
-		}
-	} else if patch.Driver == storage.DriverCOS && patch.COS == nil {
-		patch.COS = oldCfg.COS
+	if patch.Driver == storage.DriverObject && patch.Object == nil {
+		patch.Object = oldCfg.Object
+	} else {
+		backfillMaskedObjectCreds(&patch, oldCfg)
 	}
 	if patch.Driver == storage.DriverLocal && patch.Local == nil {
 		patch.Local = oldCfg.Local
@@ -228,6 +272,12 @@ func (s *Service) UpdateStoragePool(ctx context.Context, admin Principal, id str
 	patch.NormalizeDefaults()
 	if err := patch.Validate(); err != nil {
 		return StoragePoolView{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
+	}
+	// 先校验新配置能成功构造存储驱动，避免写入坏配置导致 ReloadStorageRegistry 与重启失败。
+	if testStore, serr := storage.NewStore(patch); serr != nil {
+		return StoragePoolView{}, fmt.Errorf("%w: %v", ErrBadRequest, serr)
+	} else if ic, ok := testStore.(interface{ CloseIdleConnections() }); ok {
+		ic.CloseIdleConnections()
 	}
 
 	cnt, err := store.StorageObjectCount(ctx, s.DB, id)
@@ -241,7 +291,7 @@ func (s *Service) UpdateStoragePool(ctx context.Context, admin Principal, id str
 		if oldCfg.Driver == storage.DriverLocal && patch.Local.RootDir != oldCfg.Local.RootDir {
 			return StoragePoolView{}, fmt.Errorf("%w: %v", ErrConflict, store.ErrStorageImmutable)
 		}
-		if oldCfg.Driver == storage.DriverCOS && (patch.COS.Bucket != oldCfg.COS.Bucket || patch.COS.Region != oldCfg.COS.Region || patch.COS.Prefix != oldCfg.COS.Prefix) {
+		if oldCfg.Driver == storage.DriverObject && (patch.Object.Provider != oldCfg.Object.Provider || patch.Object.Bucket != oldCfg.Object.Bucket || patch.Object.Region != oldCfg.Object.Region || patch.Object.Prefix != oldCfg.Object.Prefix) {
 			return StoragePoolView{}, fmt.Errorf("%w: %v", ErrConflict, store.ErrStorageImmutable)
 		}
 	}
@@ -278,13 +328,16 @@ func (s *Service) UpdateStoragePool(ctx context.Context, admin Principal, id str
 	s.DB.WriteAuditLog(ctx, store.AuditLog{
 		ActorID: admin.User.ID, ActorName: admin.User.Account,
 		Action: "storage.update", Target: rec.ID,
-		Detail: fmt.Sprintf("status=%s quota=%d chunk=%d delivery=%s", rec.Status, rec.QuotaBytes, rec.UploadChunkBytes, rec.DeliveryPolicy),
+		Detail: fmt.Sprintf("status=%s quota=%s chunk=%d delivery=%s", rec.Status, formatLimitOpt(rec.QuotaBytes), rec.UploadChunkBytes, rec.DeliveryPolicy),
 		IP:     admin.IP,
 	})
 	return maskStorageView(patch, rec, usageMap[id]), nil
 }
 
 func (s *Service) SetDefaultStoragePool(ctx context.Context, admin Principal, id string) error {
+	if err := admin.requirePerm(perm.AdminStorage); err != nil {
+		return err
+	}
 	if err := store.SetDefaultStorageBackend(ctx, s.DB, id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return ErrNotFound
@@ -302,6 +355,9 @@ func (s *Service) SetDefaultStoragePool(ctx context.Context, admin Principal, id
 }
 
 func (s *Service) DeleteStoragePool(ctx context.Context, admin Principal, id string) error {
+	if err := admin.requirePerm(perm.AdminStorage); err != nil {
+		return err
+	}
 	err := store.DeleteStorageBackend(ctx, s.DB, id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -324,17 +380,13 @@ func (s *Service) DeleteStoragePool(ctx context.Context, admin Principal, id str
 
 func (s *Service) ProbeStoragePool(ctx context.Context, id string, inlineCfg *storage.BackendConfig) (storage.ProbeResult, error) {
 	if inlineCfg != nil {
-		cfg := *inlineCfg
-		if cfg.ID == "" && strings.TrimSpace(id) != "" && id != "new" {
-			cfg.ID = id
-			if oldRec, err := store.GetStorageBackend(ctx, s.DB, id); err == nil {
-				if oldCfg, err := s.openStorageConfig(oldRec); err == nil && cfg.COS != nil && oldCfg.COS != nil {
-					if cfg.COS.SecretID == "" || cfg.COS.SecretID == maskedSecret {
-						cfg.COS.SecretID = oldCfg.COS.SecretID
-					}
-					if cfg.COS.SecretKey == "" || cfg.COS.SecretKey == maskedSecret {
-						cfg.COS.SecretKey = oldCfg.COS.SecretKey
-					}
+		cfg := inlineCfg.Clone()
+		trimmedID := strings.TrimSpace(id)
+		if trimmedID != "" && trimmedID != "new" {
+			cfg.ID = trimmedID
+			if oldRec, err := store.GetStorageBackend(ctx, s.DB, trimmedID); err == nil {
+				if oldCfg, err := s.openStorageConfig(oldRec); err == nil {
+					backfillMaskedObjectCreds(&cfg, oldCfg)
 				}
 			}
 		}
@@ -345,6 +397,9 @@ func (s *Service) ProbeStoragePool(ctx context.Context, id string, inlineCfg *st
 		st, err := storage.NewStore(cfg)
 		if err != nil {
 			return storage.ProbeResult{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
+		}
+		if ic, ok := st.(interface{ CloseIdleConnections() }); ok {
+			defer ic.CloseIdleConnections()
 		}
 		return storage.Probe(ctx, st, cfg.CanPresign())
 	}

@@ -2,7 +2,10 @@ package service
 
 import (
 	"errors"
+	"net/netip"
+	"strings"
 
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/clientip"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/perm"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/store"
 )
@@ -24,7 +27,7 @@ type Principal struct {
 	IsGuest   bool
 	User      store.User
 	Group     store.UserGroup
-	Quotas    map[string]int64
+	Quotas    map[string]*int64
 	APIKeyID  string
 	Scopes    string
 	Workspace string
@@ -43,9 +46,17 @@ func (p Principal) ActorType() store.ActorType {
 	return store.ActorUser
 }
 
+func ipAddrOrInvalid(ip string) netip.Addr {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return netip.Addr{}
+	}
+	return addr
+}
+
 func (p Principal) ActorID() string {
 	if p.IsGuest {
-		return "guest:" + p.IP
+		return "guest:" + clientip.Prefix(ipAddrOrInvalid(p.IP), 24, 64)
 	}
 	return formatInt64(p.User.ID)
 }

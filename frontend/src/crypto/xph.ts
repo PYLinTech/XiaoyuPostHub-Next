@@ -1,3 +1,5 @@
+import { createStreamReader, toArrayBuffer, toArrayBufferBytes } from '@/lib/binary'
+
 export const MAGIC = 'XPHCRPT1'
 export const HEADER_SIZE = 64
 export const AAD_SIZE = 40
@@ -5,7 +7,6 @@ export const TAG_SIZE = 16
 export const ALGO_AES_GCM = 1
 export const MIN_BLOCK_LOG2 = 16
 export const MAX_BLOCK_LOG2 = 24
-export const DEFAULT_BLOCK_LOG2 = 20
 
 export interface XphHeader {
   algo: number
@@ -18,14 +19,6 @@ export interface XphHeader {
   blockCount: number
   cipherSize: number
   aad: Uint8Array
-}
-
-export interface ChunkRangePlan {
-  first: number
-  last: number
-  start: number
-  end: number
-  skip: number
 }
 
 export function parseHeader(buf: Uint8Array): XphHeader {
@@ -70,7 +63,7 @@ export function parseHeader(buf: Uint8Array): XphHeader {
   }
 }
 
-export function blockNonce(prefix: number, blockIndex: number): Uint8Array {
+function blockNonce(prefix: number, blockIndex: number): Uint8Array {
   const out = new Uint8Array(12)
   const dv = new DataView(out.buffer)
   dv.setUint32(0, prefix >>> 0, false)
@@ -91,24 +84,13 @@ export function blockCipherOffset(hdr: XphHeader, index: number): number {
   return HEADER_SIZE + index * (hdr.blockSize + TAG_SIZE)
 }
 
-export function chunkRange(hdr: XphHeader, offset: number, length: number): ChunkRangePlan {
-  if (offset < 0 || length <= 0 || offset >= hdr.plainSize) {
-    throw new Error('xph: 请求范围越界')
-  }
-  const clampedEnd = Math.min(hdr.plainSize, offset + length)
-  const first = Math.floor(offset / hdr.blockSize)
-  const last = Math.floor((clampedEnd - 1) / hdr.blockSize)
-  const start = blockCipherOffset(hdr, first)
-  const end = blockCipherOffset(hdr, last) + payloadLen(hdr, last) + TAG_SIZE - 1
-  const skip = offset - first * hdr.blockSize
-  return { first, last, start, end, skip }
-}
-
 export async function importAesGcmKey(rawDek: Uint8Array, usages: KeyUsage[] = ['decrypt']): Promise<CryptoKey> {
   const bytes = new Uint8Array(rawDek.byteLength)
   bytes.set(rawDek)
   return crypto.subtle.importKey('raw', bytes, { name: 'AES-GCM', length: 256 }, false, usages)
 }
+
+const DECRYPT_CONCURRENCY = 6
 
 export async function decryptBlock(
   key: CryptoKey,
@@ -116,9 +98,9 @@ export async function decryptBlock(
   blockIndex: number,
   cipherBlock: Uint8Array,
 ): Promise<Uint8Array> {
-  const iv = new Uint8Array(blockNonce(hdr.noncePrefix, blockIndex))
-  const aad = new Uint8Array(hdr.aad)
-  const data = new Uint8Array(cipherBlock)
+  const iv = toArrayBufferBytes(blockNonce(hdr.noncePrefix, blockIndex))
+  const aad = toArrayBufferBytes(hdr.aad)
+  const data = toArrayBufferBytes(cipherBlock)
   const plain = await crypto.subtle.decrypt(
     { name: 'AES-GCM', iv, additionalData: aad, tagLength: TAG_SIZE * 8 },
     key,
@@ -127,7 +109,14 @@ export async function decryptBlock(
   return new Uint8Array(plain)
 }
 
-export async function decryptAll(cipherBytes: Uint8Array, rawDek: Uint8Array): Promise<Uint8Array> {
+export async function decryptAll(
+  cipherBytes: Uint8Array,
+  rawDek: Uint8Array,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (signal?.aborted) {
+    throw new DOMException('已取消', 'AbortError')
+  }
   const hdr = parseHeader(cipherBytes)
   if (cipherBytes.byteLength !== hdr.cipherSize) {
     throw new Error(`xph: 密文长度不一致 (期望 ${hdr.cipherSize}, 实际 ${cipherBytes.byteLength})`)
@@ -135,14 +124,127 @@ export async function decryptAll(cipherBytes: Uint8Array, rawDek: Uint8Array): P
   if (hdr.plainSize === 0) return new Uint8Array(0)
   const key = await importAesGcmKey(rawDek, ['decrypt'])
   const out = new Uint8Array(hdr.plainSize)
-  let writeOff = 0
+  const inFlight = new Set<Promise<void>>()
+  let firstErr: unknown = null
+
   for (let i = 0; i < hdr.blockCount; i++) {
-    const pLen = payloadLen(hdr, i)
-    const cOff = blockCipherOffset(hdr, i)
+    if (signal?.aborted) {
+      throw new DOMException('已取消', 'AbortError')
+    }
+    if (firstErr) break
+    const idx = i
+    const pLen = payloadLen(hdr, idx)
+    const cOff = blockCipherOffset(hdr, idx)
     const cLen = pLen + TAG_SIZE
-    const plainBlock = await decryptBlock(key, hdr, i, cipherBytes.subarray(cOff, cOff + cLen))
-    out.set(plainBlock, writeOff)
-    writeOff += plainBlock.byteLength
+    const blkCipher = cipherBytes.subarray(cOff, cOff + cLen)
+
+    const p = decryptBlock(key, hdr, idx, blkCipher)
+      .then((plainBlock) => {
+        out.set(plainBlock, idx * hdr.blockSize)
+      })
+      .catch((err) => {
+        if (!firstErr) firstErr = err
+      })
+      .finally(() => {
+        inFlight.delete(p)
+      })
+    inFlight.add(p)
+    if (inFlight.size >= DECRYPT_CONCURRENCY) {
+      await Promise.race(inFlight)
+    }
+  }
+  await Promise.all(inFlight)
+  if (firstErr) throw firstErr
+  if (signal?.aborted) {
+    throw new DOMException('已取消', 'AbortError')
   }
   return out
+}
+
+export async function fetchAndDecryptStream(
+  url: string,
+  rawDek: Uint8Array,
+  options: { maxBytes?: number; signal?: AbortSignal; sameOrigin?: boolean } = {},
+): Promise<ArrayBuffer> {
+  const { maxBytes, signal, sameOrigin = true } = options
+  const resp = await fetch(url, {
+    mode: sameOrigin ? 'same-origin' : 'cors',
+    credentials: sameOrigin ? 'include' : 'omit',
+    signal,
+  })
+  if (!resp.ok) {
+    throw new Error(`拉取密文失败（HTTP ${resp.status}）`)
+  }
+  if (!resp.body) {
+    const raw = new Uint8Array(await resp.arrayBuffer())
+    const hdr = parseHeader(raw)
+    if (maxBytes !== undefined && hdr.plainSize > maxBytes) {
+      throw new Error('文件体积超过在线预览上限，请下载后查看')
+    }
+    const plain = await decryptAll(raw, rawDek, signal)
+    return toArrayBuffer(plain)
+  }
+
+  const stream = createStreamReader(resp.body.getReader())
+
+  let succeeded = false
+  try {
+    const hdrBuf = await stream.readExact(HEADER_SIZE)
+    if (!hdrBuf) {
+      throw new Error('xph: 文件头不足 64 字节')
+    }
+    const hdr = parseHeader(hdrBuf)
+    if (maxBytes !== undefined && hdr.plainSize > maxBytes) {
+      throw new Error('文件体积超过在线预览上限，请下载后查看')
+    }
+    if (hdr.plainSize === 0) {
+      succeeded = true
+      return new ArrayBuffer(0)
+    }
+
+    const key = await importAesGcmKey(rawDek, ['decrypt'])
+    const out = new Uint8Array(hdr.plainSize)
+    const inFlight = new Set<Promise<void>>()
+    let firstErr: unknown = null
+
+    for (let i = 0; i < hdr.blockCount; i++) {
+      if (signal?.aborted) {
+        throw new DOMException('已取消', 'AbortError')
+      }
+      if (firstErr) break
+
+      const cLen = payloadLen(hdr, i) + TAG_SIZE
+      const blkCipher = await stream.readExact(cLen)
+      if (!blkCipher) {
+        throw new Error('xph: 密文流意外结束')
+      }
+      if (firstErr) break
+
+      const idx = i
+      const p = decryptBlock(key, hdr, idx, blkCipher)
+        .then((plain) => {
+          out.set(plain, idx * hdr.blockSize)
+        })
+        .catch((err) => {
+          if (!firstErr) firstErr = err
+        })
+        .finally(() => {
+          inFlight.delete(p)
+        })
+      inFlight.add(p)
+      if (inFlight.size >= DECRYPT_CONCURRENCY) {
+        await Promise.race(inFlight)
+      }
+    }
+
+    await Promise.all(inFlight)
+    if (firstErr) throw firstErr
+    if (signal?.aborted) {
+      throw new DOMException('已取消', 'AbortError')
+    }
+    succeeded = true
+    return out.buffer
+  } finally {
+    await stream.drainAndRelease(succeeded)
+  }
 }

@@ -5,27 +5,31 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "typecheck": "vue-tsc --noEmit -p tsconfig.json",
     "build": "vue-tsc --noEmit -p tsconfig.json && vite build",
-    "build:only": "vite build",
-    "preview": "vite preview",
-    "test": "node --test tests/*.test.mjs"
+    "typecheck": "vue-tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@tailwindcss/vite": "^4.3.5",
+    "@lingo-reader/epub-parser": "^0.4.7",
+    "@lingo-reader/mobi-parser": "^0.4.7",
+    "@webtoon/psd": "^0.4.0",
+    "cfb": "^1.2.2",
     "dompurify": "^3.4.16",
-    "flowbite": "^4.0.2",
-    "flowbite-vue": "^0.5.0",
-    "tailwindcss": "^4.3.5",
+    "fflate": "^0.8.4",
+    "heic-to": "^1.6.7",
+    "libarchive.js": "^2.0.2",
+    "mammoth": "^1.13.1",
+    "pdfjs-dist": "^6.5.438",
+    "pptx-preview": "^1.0.7",
+    "utif2": "^4.1.0",
     "vue": "^3.5.13",
-    "vue-router": "^4.5.0"
+    "vue-router": "^4.6.5",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
-    "@types/dompurify": "^3.2.0",
     "@types/node": "^22.0.0",
     "@vitejs/plugin-vue": "^5.2.1",
     "typescript": "^5.7.3",
-    "vite": "^6.0.11",
+    "vite": "^6.1.0",
     "vue-tsc": "^2.2.0"
   }
 }

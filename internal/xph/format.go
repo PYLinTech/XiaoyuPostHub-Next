@@ -131,17 +131,28 @@ func (h Header) CipherSize() int64 {
 	return size
 }
 
-// BlockCipherOffset 返回第 i 块密文（含 tag）的起始偏移。
-func (h Header) BlockCipherOffset(i int64) int64 {
-	bs := h.BlockSize()
-	if i < 0 || bs == 0 || i > (maxInt64-int64(HeaderSize))/(bs+TagSize) {
-		return -1
+// BlockCipherLen 返回第 i 块密文（含 tag）的长度；索引越界或参数非法时返回 0。
+func (h Header) BlockCipherLen(i int64) int64 {
+	pl := h.PayloadLen(i)
+	if pl <= 0 {
+		return 0
 	}
-	return int64(HeaderSize) + i*(bs+TagSize)
+	return pl + TagSize
 }
 
-// BlockCipherLen 返回第 i 块密文（含 tag）的长度。
-func (h Header) BlockCipherLen(i int64) int64 { return h.PayloadLen(i) + TagSize }
+// Validate 校验文件头核心字段（算法、块大小与明文长度）的合法性。
+func (h Header) Validate() error {
+	if h.Algo != AlgoAESGCM {
+		return ErrBadAlgo
+	}
+	if h.BlockLog2 < MinBlockLog2 || h.BlockLog2 > MaxBlockLog2 {
+		return ErrBadBlockLog2
+	}
+	if h.PlainSize < 0 || h.CipherSize() < 0 {
+		return ErrBadPlainSize
+	}
+	return nil
+}
 
 // geometry returns a checked block layout. The database is trusted only as far
 // as its schema types; a hand-edited or corrupted row must not make arithmetic

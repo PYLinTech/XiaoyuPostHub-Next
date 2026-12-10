@@ -1,452 +1,1138 @@
-<template>
-  <AdminLayout>
-    <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <!-- 顶部单层命令栏（合并汇总指标，去除 4 张嵌套摘要卡片） -->
-      <header class="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-gray-200 px-4 dark:border-gray-800">
-        <div class="flex min-w-0 items-center gap-3">
-          <h1 class="text-sm font-semibold text-gray-900 dark:text-white">存储池管理</h1>
-          <div class="hidden items-center gap-2 text-xs text-gray-500 sm:flex">
-            <span>{{ pools.length }} 池</span>
-            <span>·</span>
-            <span class="text-emerald-600 dark:text-emerald-400">{{ activeCount }} 启用</span>
-            <span>·</span>
-            <span>{{ totalObjects }} 对象</span>
-            <span>·</span>
-            <span>占用 {{ formatBytes(totalUsed) }}</span>
-          </div>
-        </div>
-        <FwbButton size="xs" color="blue" @click="openCreate">
-          <i class="ri-add-line mr-1"></i> 新建存储池
-        </FwbButton>
-      </header>
-
-      <div class="thin-scroll flex-1 overflow-auto">
-        <div v-if="pools.length === 0" class="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
-          <p class="text-sm text-gray-500 dark:text-gray-400">当前尚未配置任何存储池。系统至少需要一个处于「启用」状态的存储池。</p>
-          <FwbButton size="sm" color="blue" @click="openCreate">创建第一个存储池</FwbButton>
-        </div>
-
-        <!-- 贴合全宽通栏列表（零卡片嵌套，清晰对比各存储池配额与分片参数） -->
-        <div v-else class="divide-y divide-gray-200 dark:divide-gray-800">
-          <div
-            v-for="p in pools"
-            :key="p.id"
-            class="flex flex-col gap-3 px-4 py-4 transition-colors hover:bg-gray-50/70 dark:hover:bg-gray-800/30 xl:flex-row xl:items-center xl:justify-between xl:gap-6"
-          >
-            <!-- 左区：名称、驱动、状态、路径/桶 -->
-            <div class="min-w-0 flex-1 space-y-1.5">
-              <div class="flex flex-wrap items-center gap-2">
-                <strong class="text-sm text-gray-900 dark:text-white">{{ p.name }}</strong>
-                <FwbBadge type="indigo" size="xs">{{ p.driver.toUpperCase() }}</FwbBadge>
-                <FwbBadge v-if="p.isDefault" type="green" size="xs">默认写入池</FwbBadge>
-                <FwbBadge :type="p.status === 'active' ? 'green' : p.status === 'readonly' ? 'yellow' : 'red'" size="xs">
-                  {{ p.status === 'active' ? '启用' : p.status === 'readonly' ? '只读' : '停用' }}
-                </FwbBadge>
-                <span class="font-mono text-[11px] text-gray-400">优先级 {{ p.priority }}</span>
-              </div>
-              <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-gray-500 dark:text-gray-400">
-                <span class="font-mono">
-                  <template v-if="p.driver === 'local'">路径：{{ p.local?.rootDir }}</template>
-                  <template v-else>桶：{{ p.cos?.bucket }} ({{ p.cos?.region }}) · 通道：{{ p.cos?.serverFetchMode }}</template>
-                </span>
-                <span>分片 {{ formatBytes(p.uploadChunkBytes) }}</span>
-                <span>并发 ↑{{ p.uploadConcurrency }} / ↓{{ p.downloadConcurrency }}</span>
-                <span>策略：{{ policyLabel(p.deliveryPolicy) }}</span>
-              </div>
-            </div>
-
-            <!-- 中区：容量额度进度 -->
-            <div class="w-full space-y-1 xl:w-64 xl:shrink-0">
-              <div class="flex justify-between text-xs text-gray-500 dark:text-gray-400">
-                <span>{{ p.objectCount }} 对象</span>
-                <span class="font-medium text-gray-800 dark:text-gray-200">
-                  {{ formatBytes(p.usedBytes) }} / {{ p.quotaBytes > 0 ? formatBytes(p.quotaBytes) : '不限' }}
-                </span>
-              </div>
-              <FwbProgress size="sm" :progress="pct(p)" :color="pct(p) > 90 ? 'red' : 'blue'" />
-            </div>
-
-            <!-- 右区：动作按钮 -->
-            <div class="flex shrink-0 flex-wrap items-center gap-1.5">
-              <FwbButton size="xs" color="alternative" @click="probeExisting(p.id)">连通性探针</FwbButton>
-              <FwbButton v-if="!p.isDefault && p.status === 'active'" size="xs" color="alternative" @click="setDefault(p.id)">设为默认</FwbButton>
-              <FwbButton size="xs" color="blue" outline @click="openEdit(p)">编辑</FwbButton>
-              <FwbButton
-                size="xs"
-                color="red"
-                :disabled="p.objectCount > 0"
-                :title="p.objectCount > 0 ? '池内仍有对象，禁止删除' : ''"
-                @click="removePool(p)"
-              >
-                删除
-              </FwbButton>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 新建/编辑存储池弹窗（支持容量单位选择器） -->
-    <FwbModal v-if="modalOpen" size="3xl" @close="modalOpen = false">
-      <template #header>
-        <div class="text-base font-semibold text-gray-900 dark:text-white">{{ editingId ? '编辑存储池' : '新建存储池' }}</div>
-      </template>
-
-      <template #body>
-        <form id="storage-pool-form" class="space-y-4" @submit.prevent="submitPool">
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <FwbInput v-model="form.name" label="存储池名称" placeholder="如 上海COS主桶" required />
-            <FwbSelect
-              v-model="form.driver"
-              label="驱动类型"
-              :options="driverOptions"
-              :disabled="Boolean(editingId && editingObjectCount > 0)"
-            />
-            <FwbSelect v-model="form.status" label="状态" :options="statusOptions" />
-          </div>
-
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <div>
-              <label class="mb-2 block text-sm font-medium text-gray-900 dark:text-white">容量额度上限 (0=不限)</label>
-              <div class="flex items-center gap-1.5">
-                <FwbInput v-model.number="quotaAmount" type="number" min="0" step="0.1" class="flex-1" />
-                <FwbSelect v-model="quotaUnit" :options="unitOptions" class="w-24" />
-              </div>
-            </div>
-            <div>
-              <label class="mb-2 block text-sm font-medium text-gray-900 dark:text-white">单文件上限 (0=不限)</label>
-              <div class="flex items-center gap-1.5">
-                <FwbInput v-model.number="maxFileAmount" type="number" min="0" step="0.1" class="flex-1" />
-                <FwbSelect v-model="maxFileUnit" :options="unitOptions" class="w-24" />
-              </div>
-            </div>
-            <FwbInput v-model.number="chunkMiB" label="分片大小 (MiB，建议 8)" type="number" min="1" />
-          </div>
-
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <FwbInput v-model.number="form.uploadConcurrency" label="上传并发数" type="number" min="1" />
-            <FwbInput v-model.number="form.downloadConcurrency" label="下载并发数" type="number" min="1" />
-            <FwbInput v-model.number="form.priority" label="调度优先级 (越小越优先)" type="number" />
-          </div>
-
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:items-end">
-            <FwbSelect v-model="form.deliveryPolicy" label="交付策略" :options="policyOptions" />
-            <div class="pb-1.5">
-              <FwbToggle v-model="form.isDefault" label="设为站点默认主存储池" />
-            </div>
-          </div>
-
-          <template v-if="form.driver === 'local' && form.local">
-            <div class="space-y-3 border-t border-gray-200 pt-4 dark:border-gray-700">
-              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <FwbInput
-                  v-model="form.local.rootDir"
-                  label="本地根目录路径"
-                  placeholder="/data/objects"
-                  :disabled="Boolean(editingId && editingObjectCount > 0)"
-                  required
-                />
-                <FwbInput v-model.number="reserveMiB" label="预留磁盘余量 (MiB)" type="number" min="0" />
-              </div>
-              <FwbToggle v-model="form.local.atomicWrite" label="启用原子写（先写临时文件再 Rename）" />
-            </div>
-          </template>
-
-          <template v-else-if="form.driver === 'cos' && form.cos">
-            <div class="space-y-3 border-t border-gray-200 pt-4 dark:border-gray-700">
-              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <FwbInput v-model="form.cos.secretId" label="SecretId（留空或 *** 保持原值）" :required="!editingId" />
-                <FwbInput v-model="form.cos.secretKey" label="SecretKey（留空或 *** 保持原值）" type="password" :required="!editingId" />
-              </div>
-              <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <FwbInput v-model="form.cos.bucket" label="Bucket" placeholder="bucket-1250000" :disabled="Boolean(editingId && editingObjectCount > 0)" required />
-                <FwbInput v-model="form.cos.region" label="Region" placeholder="ap-shanghai" :disabled="Boolean(editingId && editingObjectCount > 0)" required />
-                <FwbInput v-model="form.cos.prefix" label="对象键前缀（可选）" :disabled="Boolean(editingId && editingObjectCount > 0)" />
-              </div>
-              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <FwbInput v-model="form.cos.endpointInternal" label="服务端内网端点（免费内网优先）" placeholder="http://cos.ap-shanghai.myqcloud.com" />
-                <FwbInput v-model="form.cos.endpointPublic" label="公网直发端点（浏览器直连/预签名）" placeholder="https://bucket.cos.ap-shanghai.myqcloud.com" />
-              </div>
-              <div class="grid grid-cols-1 gap-3 sm:grid-cols-3 sm:items-end">
-                <FwbSelect v-model="form.cos.serverFetchMode" label="服务端取回通道" :options="fetchModeOptions" />
-                <FwbInput v-model.number="form.cos.presignTtlSeconds" label="预签名有效期 (秒)" type="number" min="30" />
-                <div class="pb-1.5">
-                  <FwbToggle v-model="form.cos.directDownloadEnabled" label="允许浏览器公网直连 COS" />
-                </div>
-              </div>
-            </div>
-          </template>
-        </form>
-      </template>
-
-      <template #footer>
-        <div class="flex w-full flex-wrap items-center justify-between gap-2">
-          <FwbButton color="alternative" type="button" @click="probeDraft">测试连通性探针</FwbButton>
-          <div class="flex items-center gap-2">
-            <FwbButton color="alternative" @click="modalOpen = false">取消</FwbButton>
-            <FwbButton color="blue" type="submit" form="storage-pool-form">保存配置</FwbButton>
-          </div>
-        </div>
-      </template>
-    </FwbModal>
-  </AdminLayout>
-</template>
-
 <script setup lang="ts">
-import { FwbBadge, FwbButton, FwbInput, FwbModal, FwbProgress, FwbSelect, FwbToggle } from 'flowbite-vue'
-import { computed, onMounted, reactive, ref } from 'vue'
-import { api } from '../../api/client'
-import type { DeliveryPolicy, StorageBackendConfig, StoragePoolView, StorageProbeResult } from '../../api/types'
-import { confirmDialog } from '../../stores/dialog'
-import { refreshSession } from '../../stores/session'
-import { toast } from '../../stores/toast'
-import { formatBytes } from '../../utils/format'
-import AdminLayout from './AdminLayout.vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { api } from '@/api/client'
+import type {
+  DeliveryPolicy,
+  ObjectProviderInfo,
+  StoragePoolView,
+  StorageProbeResult,
+} from '@/api/types'
+import AppButton from '@/components/ui/AppButton.vue'
+import AppIcon from '@/components/ui/AppIcon.vue'
+import AppModal from '@/components/ui/AppModal.vue'
+import AppSelect, { type SelectOption } from '@/components/ui/AppSelect.vue'
+import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
+import FormField from '@/components/ui/FormField.vue'
+import NumberStepperInput from '@/components/ui/NumberStepperInput.vue'
+import OverlayScrollTrack from '@/components/ui/OverlayScrollTrack.vue'
+import { useContextMenu } from '@/composables/useContextMenu'
+import { createRequestGate, describeError, logError } from '@/lib/async'
+import { formatBytes } from '@/lib/format'
+import { useOverlayScroll } from '@/lib/overlayScroll'
+import { useSession } from '@/stores/session'
+import { toggleDrawer } from '@/stores/shell'
+import { useToasts } from '@/stores/toast'
 
-type Unit = 'MiB' | 'GiB' | 'TiB'
-
-const UNIT_BYTES: Record<Unit, number> = {
-  MiB: 1024 * 1024,
-  GiB: 1024 * 1024 * 1024,
-  TiB: 1024 * 1024 * 1024 * 1024,
-}
+const session = useSession()
+const toasts = useToasts()
+const gate = createRequestGate()
 
 const pools = ref<StoragePoolView[]>([])
-const modalOpen = ref(false)
-const editingId = ref('')
-const editingObjectCount = ref(0)
+const providers = ref<ObjectProviderInfo[]>([])
+const loading = ref(false)
+const keyword = ref('')
 
-const quotaAmount = ref(0)
-const quotaUnit = ref<Unit>('GiB')
-const maxFileAmount = ref(0)
-const maxFileUnit = ref<Unit>('GiB')
-const chunkMiB = ref(8)
-const reserveMiB = ref(512)
-
-const driverOptions = [
-  { name: '腾讯云 COS', value: 'cos' },
-  { name: '本地目录 / 挂载盘', value: 'local' },
-]
-const statusOptions = [
-  { name: '启用（读写可用）', value: 'active' },
-  { name: '只读（拒绝新写入，溢出至他池）', value: 'readonly' },
-  { name: '停用（禁止读写）', value: 'disabled' },
-]
-const policyOptions = [
-  { name: 'proxy_preferred（服务器中转密文+前端解密）', value: 'proxy_preferred' },
-  { name: 'direct_preferred（优先 COS 公网直链+前端解密）', value: 'direct_preferred' },
-  { name: 'proxy_decrypt_only（强制服务端流式解密）', value: 'proxy_decrypt_only' },
-]
-const fetchModeOptions = [
-  { name: 'internal（内网优先）', value: 'internal' },
-  { name: 'public（公网端点）', value: 'public' },
-]
-const unitOptions = [
-  { name: 'MiB', value: 'MiB' },
-  { name: 'GiB', value: 'GiB' },
-  { name: 'TiB', value: 'TiB' },
-]
-
-const form = reactive<StorageBackendConfig>({
-  name: '',
-  driver: 'cos',
-  status: 'active',
-  isDefault: false,
-  priority: 100,
-  quotaBytes: 0,
-  maxFileBytes: 0,
-  uploadChunkBytes: 8 * 1024 * 1024,
-  uploadConcurrency: 4,
-  downloadConcurrency: 16,
-  deliveryPolicy: 'proxy_preferred',
-  local: { rootDir: '/data/objects', atomicWrite: true, reserveFreeBytes: 512 * 1024 * 1024 },
-  cos: {
-    secretId: '',
-    secretKey: '',
-    bucket: '',
-    region: 'ap-shanghai',
-    prefix: '',
-    endpointInternal: '',
-    endpointPublic: '',
-    serverFetchMode: 'internal',
-    directDownloadEnabled: false,
-    presignTtlSeconds: 600,
-  },
+const filteredPools = computed(() => {
+  const q = keyword.value.trim().toLowerCase()
+  if (!q) return pools.value
+  return pools.value.filter(
+    (p) =>
+      p.name.toLowerCase().includes(q) ||
+      p.id.toLowerCase().includes(q) ||
+      p.driver.toLowerCase().includes(q),
+  )
 })
 
-const activeCount = computed(() => pools.value.filter((p) => p.status === 'active').length)
-const totalObjects = computed(() => pools.value.reduce((acc, p) => acc + p.objectCount, 0))
-const totalUsed = computed(() => pools.value.reduce((acc, p) => acc + p.usedBytes, 0))
+const providerOptions = computed<SelectOption[]>(() =>
+  providers.value.map((p) => ({ value: p.id, label: p.name })),
+)
 
-function pct(p: StoragePoolView): number {
-  if (p.quotaBytes <= 0) return p.usedBytes > 0 ? 12 : 0
-  return Math.min(100, Math.round((p.usedBytes / p.quotaBytes) * 100))
+const driverOptions: SelectOption[] = [
+  { value: 'local', label: '本地磁盘目录 (Local)' },
+  { value: 'object', label: '对象存储（腾讯云 COS）' },
+]
+
+const statusOptions: SelectOption[] = [
+  { value: 'active', label: '启用（读写）' },
+  { value: 'readonly', label: '只读（仅下载）' },
+  { value: 'disabled', label: '停用（不可读写）' },
+]
+
+const policyOptions: SelectOption[] = [
+  { value: 'proxy_preferred', label: '代理优先' },
+  { value: 'direct_preferred', label: '直出优先（客户端解密/签名直链）' },
+  { value: 'proxy_decrypt_only', label: '仅服务端代理流式解密' },
+]
+
+const fetchModeOptions: SelectOption[] = [
+  { value: 'internal', label: '内网 Endpoint' },
+  { value: 'public', label: '公网 Endpoint' },
+]
+
+const limitOptions: SelectOption[] = [
+  { value: 'unlimited', label: '不限制' },
+  { value: 'limited', label: '限制容量' },
+]
+
+const quotaUnitOptions: SelectOption[] = [
+  { value: 'GB', label: 'GB' },
+  { value: 'MB', label: 'MB' },
+]
+
+async function loadAll(): Promise<void> {
+  const token = gate.next()
+  loading.value = true
+  try {
+    const [pList, provList] = await Promise.all([
+      api.get<StoragePoolView[] | null>('/api/admin/storages'),
+      api.get<ObjectProviderInfo[] | null>('/api/admin/storages/providers'),
+    ])
+    if (!gate.isLatest(token)) return
+    pools.value = Array.isArray(pList) ? pList : []
+    providers.value = Array.isArray(provList) ? provList : []
+  } catch (err) {
+    if (!gate.isLatest(token)) return
+    logError('admin.storages.list', err)
+    toasts.error('读取存储池失败', describeError(err))
+  } finally {
+    if (gate.isLatest(token)) {
+      loading.value = false
+    }
+  }
 }
 
-function policyLabel(pol: DeliveryPolicy): string {
-  if (pol === 'direct_preferred') return 'COS直连优先'
-  if (pol === 'proxy_decrypt_only') return '强制中转解密'
-  return '中转密文优先'
-}
+// ---------------------------------------------------------------- 创建 / 编辑弹层
 
-function splitBytes(bytes: number): { amount: number; unit: Unit } {
-  if (bytes <= 0) return { amount: 0, unit: 'GiB' }
-  if (bytes >= UNIT_BYTES.TiB && bytes % UNIT_BYTES.TiB === 0) return { amount: bytes / UNIT_BYTES.TiB, unit: 'TiB' }
-  if (bytes >= UNIT_BYTES.GiB) return { amount: Number((bytes / UNIT_BYTES.GiB).toFixed(2)), unit: 'GiB' }
-  return { amount: Number((bytes / UNIT_BYTES.MiB).toFixed(2)), unit: 'MiB' }
-}
+const modalOpen = ref(false)
+const editingPool = ref<StoragePoolView | null>(null)
+const saveBusy = ref(false)
+const probeBusy = ref(false)
+const probeResult = ref<StorageProbeResult | null>(null)
 
-async function load() {
-  pools.value = (await api.get<StoragePoolView[]>('/api/admin/storages')) || []
-}
+const form = reactive({
+  name: '',
+  driver: 'local' as 'local' | 'object',
+  status: 'active' as 'active' | 'readonly' | 'disabled',
+  isDefault: false,
+  priority: 100,
+  deliveryPolicy: 'proxy_preferred' as DeliveryPolicy,
+  quotaMode: 'unlimited' as 'unlimited' | 'limited',
+  quotaUnit: 'GB' as 'MB' | 'GB',
+  quotaGB: 100,
+  maxFileMode: 'unlimited' as 'unlimited' | 'limited',
+  maxFileMB: 1024,
+  chunkMB: 8,
+  uploadConcurrency: 3,
+  downloadConcurrency: 16,
+  verifyOnCreate: true,
+  rootDir: './data/blobs',
+  atomicWrite: true,
+  reserveFreeMB: 512,
+  provider: 'cos',
+  bucket: '',
+  region: '',
+  prefix: '',
+  accessKeyId: '',
+  accessKeySecret: '',
+  endpointInternal: '',
+  endpointPublic: '',
+  serverFetchMode: 'internal' as 'internal' | 'public',
+  directDownloadEnabled: true,
+  presignTtlSeconds: 600,
+})
 
-function openCreate() {
-  editingId.value = ''
-  editingObjectCount.value = 0
-  Object.assign(form, {
-    name: '',
-    driver: 'cos',
-    status: 'active',
-    isDefault: pools.value.length === 0,
-    priority: 100,
-    uploadConcurrency: 4,
-    downloadConcurrency: 16,
-    deliveryPolicy: 'proxy_preferred',
-    local: { rootDir: '/data/objects', atomicWrite: true, reserveFreeBytes: 512 * 1024 * 1024 },
-    cos: {
-      secretId: '',
-      secretKey: '',
-      bucket: '',
-      region: 'ap-shanghai',
-      prefix: '',
-      endpointInternal: '',
-      endpointPublic: '',
-      serverFetchMode: 'internal',
-      directDownloadEnabled: false,
-      presignTtlSeconds: 600,
-    },
-  })
-  quotaAmount.value = 0
-  quotaUnit.value = 'GiB'
-  maxFileAmount.value = 0
-  maxFileUnit.value = 'GiB'
-  chunkMiB.value = 8
-  reserveMiB.value = 512
+const isImmutableLocation = computed(() => (editingPool.value?.objectCount ?? 0) > 0)
+
+function openCreate(): void {
+  if (saveBusy.value || probeBusy.value) return
+  closeContextMenu()
+  editingPool.value = null
+  probeResult.value = null
+  form.name = ''
+  form.driver = 'local'
+  form.status = 'active'
+  form.isDefault = pools.value.length === 0
+  form.priority = 100
+  form.deliveryPolicy = 'proxy_preferred'
+  form.quotaMode = 'unlimited'
+  form.quotaUnit = 'GB'
+  form.quotaGB = 100
+  form.maxFileMode = 'unlimited'
+  form.maxFileMB = 1024
+  form.chunkMB = 8
+  form.uploadConcurrency = 3
+  form.downloadConcurrency = 16
+  form.verifyOnCreate = true
+  form.rootDir = './data/blobs'
+  form.atomicWrite = true
+  form.reserveFreeMB = 512
+  form.provider = providers.value[0]?.id || 'cos'
+  form.bucket = ''
+  form.region = ''
+  form.prefix = ''
+  form.accessKeyId = ''
+  form.accessKeySecret = ''
+  form.endpointInternal = ''
+  form.endpointPublic = ''
+  form.serverFetchMode = 'internal'
+  form.directDownloadEnabled = true
+  form.presignTtlSeconds = 600
   modalOpen.value = true
 }
 
-function openEdit(p: StoragePoolView) {
-  editingId.value = p.id
-  editingObjectCount.value = p.objectCount
+function openEdit(p: StoragePoolView): void {
+  if (saveBusy.value || probeBusy.value) return
+  closeContextMenu()
+  editingPool.value = p
+  probeResult.value = null
   form.name = p.name
   form.driver = p.driver
   form.status = p.status
   form.isDefault = p.isDefault
-  form.priority = p.priority
-  form.uploadConcurrency = p.uploadConcurrency
-  form.downloadConcurrency = p.downloadConcurrency
+  form.priority = p.priority ?? 100
   form.deliveryPolicy = p.deliveryPolicy
-
-  const q = splitBytes(p.quotaBytes)
-  quotaAmount.value = q.amount
-  quotaUnit.value = q.unit
-  const mf = splitBytes(p.maxFileBytes)
-  maxFileAmount.value = mf.amount
-  maxFileUnit.value = mf.unit
-
-  chunkMiB.value = Math.max(1, Math.round(p.uploadChunkBytes / (1024 * 1024)))
-  if (p.local) {
-    form.local = { ...p.local }
-    reserveMiB.value = Math.round((p.local.reserveFreeBytes || 0) / (1024 * 1024))
+  if (p.quotaBytes !== null) {
+    form.quotaMode = 'limited'
+    if (p.quotaBytes >= 1024 ** 3 && p.quotaBytes % 1024 ** 3 === 0) {
+      form.quotaUnit = 'GB'
+      form.quotaGB = Math.max(1, Math.round(p.quotaBytes / 1024 ** 3))
+    } else {
+      form.quotaUnit = 'MB'
+      form.quotaGB = Math.max(1, Math.round(p.quotaBytes / 1024 ** 2))
+    }
+  } else {
+    form.quotaMode = 'unlimited'
+    form.quotaUnit = 'GB'
+    form.quotaGB = 100
   }
-  if (p.cos) {
-    form.cos = { ...p.cos }
-  }
+  form.maxFileMode = p.maxFileBytes !== null ? 'limited' : 'unlimited'
+  form.maxFileMB =
+    p.maxFileBytes !== null ? Math.max(1, Math.round(p.maxFileBytes / 1024 ** 2)) : 1024
+  form.chunkMB = Math.max(1, Math.round((p.uploadChunkBytes || 8 * 1024 * 1024) / 1024 ** 2))
+  form.uploadConcurrency = p.uploadConcurrency ?? 3
+  form.downloadConcurrency = p.downloadConcurrency ?? 16
+  form.verifyOnCreate = false
+  form.rootDir = p.local?.rootDir || './data/blobs'
+  form.atomicWrite = p.local?.atomicWrite !== false
+  form.reserveFreeMB =
+    p.local?.reserveFreeBytes !== undefined && p.local?.reserveFreeBytes !== null
+      ? Math.max(0, Math.round(p.local.reserveFreeBytes / 1024 ** 2))
+      : 512
+  form.provider = p.object?.provider || providers.value[0]?.id || 'cos'
+  form.bucket = p.object?.bucket || ''
+  form.region = p.object?.region || ''
+  form.prefix = p.object?.prefix || ''
+  form.accessKeyId = ''
+  form.accessKeySecret = ''
+  form.endpointInternal = p.object?.endpointInternal || ''
+  form.endpointPublic = p.object?.endpointPublic || ''
+  form.serverFetchMode = p.object?.serverFetchMode === 'public' ? 'public' : 'internal'
+  form.directDownloadEnabled = p.object?.directDownloadEnabled !== false
+  form.presignTtlSeconds = p.object?.presignTtlSeconds && p.object.presignTtlSeconds > 0
+    ? p.object.presignTtlSeconds
+    : 600
   modalOpen.value = true
 }
 
-function buildPayload(): StorageBackendConfig {
-  const payload: StorageBackendConfig = {
-    name: form.name,
+function buildPayload(): Record<string, unknown> {
+  const quotaScale = form.quotaUnit === 'MB' ? 1024 ** 2 : 1024 ** 3
+  const payload: Record<string, unknown> = {
+    name: form.name.trim(),
     driver: form.driver,
     status: form.status,
     isDefault: form.isDefault,
-    priority: form.priority,
-    quotaBytes: Math.max(0, Math.round(quotaAmount.value * UNIT_BYTES[quotaUnit.value])),
-    maxFileBytes: Math.max(0, Math.round(maxFileAmount.value * UNIT_BYTES[maxFileUnit.value])),
-    uploadChunkBytes: Math.max(1, Math.round(chunkMiB.value)) * 1024 * 1024,
-    uploadConcurrency: form.uploadConcurrency,
-    downloadConcurrency: form.downloadConcurrency,
+    priority: Number.isFinite(form.priority) ? Math.floor(form.priority) : 100,
     deliveryPolicy: form.deliveryPolicy,
+    quotaBytes:
+      form.quotaMode === 'limited' ? Math.max(1, Math.floor(form.quotaGB ?? 1)) * quotaScale : null,
+    maxFileBytes:
+      form.maxFileMode === 'limited'
+        ? Math.max(1, Math.floor(form.maxFileMB ?? 1)) * 1024 ** 2
+        : null,
+    uploadChunkBytes: Math.max(1, Math.floor(form.chunkMB ?? 8)) * 1024 ** 2,
+    uploadConcurrency: Math.max(1, Math.floor(form.uploadConcurrency ?? 3)),
+    downloadConcurrency: Math.max(1, Math.floor(form.downloadConcurrency ?? 16)),
   }
-  if (form.driver === 'local' && form.local) {
-    payload.local = { ...form.local, reserveFreeBytes: Math.max(0, Math.round(reserveMiB.value)) * 1024 * 1024 }
-  } else if (form.driver === 'cos' && form.cos) {
-    payload.cos = { ...form.cos }
+  if (form.driver === 'local') {
+    payload.local = {
+      rootDir: form.rootDir.trim(),
+      atomicWrite: form.atomicWrite,
+      reserveFreeBytes: Math.max(0, Math.floor(form.reserveFreeMB ?? 0)) * 1024 ** 2,
+    }
+  } else {
+    payload.object = {
+      provider: form.provider,
+      bucket: form.bucket.trim(),
+      region: form.region.trim(),
+      prefix: form.prefix.trim(),
+      accessKeyId: form.accessKeyId.trim(),
+      accessKeySecret: form.accessKeySecret.trim(),
+      endpointInternal: form.endpointInternal.trim(),
+      endpointPublic: form.endpointPublic.trim(),
+      serverFetchMode: form.serverFetchMode,
+      directDownloadEnabled: form.directDownloadEnabled,
+      presignTtlSeconds: Math.max(10, Math.floor(form.presignTtlSeconds ?? 600)),
+    }
+  }
+  if (!editingPool.value) {
+    payload.verify = form.verifyOnCreate
   }
   return payload
 }
 
-async function submitPool() {
+async function probeInline(): Promise<void> {
+  if (probeBusy.value || saveBusy.value) return
+  probeBusy.value = true
+  probeResult.value = null
+  try {
+    const id = editingPool.value?.id
+    const url = id ? `/api/admin/storages/${encodeURIComponent(id)}/probe` : '/api/admin/storages/probe'
+    const res = await api.post<StorageProbeResult>(url, buildPayload())
+    probeResult.value = res
+    if (res.ok) toasts.success(`连通性测试通过（${res.latencyMs}ms）`)
+    else toasts.error('连通性测试未通过')
+  } catch (err) {
+    logError('admin.storages.probe', err)
+    toasts.error('连通性测试失败', describeError(err))
+  } finally {
+    probeBusy.value = false
+  }
+}
+
+const rowActionBusyId = ref<string | null>(null)
+
+async function probeExisting(p: StoragePoolView): Promise<void> {
+  closeContextMenu()
+  if (rowActionBusyId.value) return
+  rowActionBusyId.value = p.id
+  try {
+    const res = await api.post<StorageProbeResult>(
+      `/api/admin/storages/${encodeURIComponent(p.id)}/probe`,
+    )
+    if (res.ok) {
+      toasts.success(`「${p.name}」连通性正常（${res.latencyMs}ms）`)
+    } else {
+      toasts.error(`「${p.name}」连通性异常`)
+    }
+  } catch (err) {
+    logError('admin.storages.probeExisting', err)
+    toasts.error('连通性测试失败', describeError(err))
+  } finally {
+    rowActionBusyId.value = null
+  }
+}
+
+async function submitStorage(): Promise<void> {
+  if (saveBusy.value || probeBusy.value) return
+  if (!form.name.trim()) {
+    toasts.error('请填写存储池名称')
+    return
+  }
+  saveBusy.value = true
   try {
     const payload = buildPayload()
-    if (editingId.value) {
-      await api.patch(`/api/admin/storages/${editingId.value}`, payload)
-      toast.success('存储池已热更新')
+    if (editingPool.value) {
+      await api.patch(`/api/admin/storages/${encodeURIComponent(editingPool.value.id)}`, payload)
+      toasts.success('存储池配置已更新')
     } else {
-      await api.post('/api/admin/storages', { ...payload, verify: false })
-      toast.success('存储池已创建')
+      await api.post('/api/admin/storages', payload)
+      toasts.success('存储池已创建')
     }
     modalOpen.value = false
-    await load()
-    void refreshSession()
-  } catch (e) {
-    toast.error(e instanceof Error ? e.message : '保存失败')
+    await loadAll()
+    void session.reloadSiteInfo()
+  } catch (err) {
+    logError('admin.storages.save', err)
+    toasts.error('保存存储池失败', describeError(err))
+  } finally {
+    saveBusy.value = false
   }
 }
 
-async function probeDraft() {
+async function setDefaultPool(p: StoragePoolView): Promise<void> {
+  closeContextMenu()
+  if (rowActionBusyId.value) return
+  rowActionBusyId.value = p.id
   try {
-    const path = editingId.value ? `/api/admin/storages/${editingId.value}/probe` : '/api/admin/storages/probe'
-    const res = await api.post<StorageProbeResult>(path, buildPayload())
-    toast.success(`探针通过：延迟 ${res.latencyMs}ms${res.presignOk ? ' · 预签名可用' : ''}`)
-  } catch (e) {
-    toast.error(e instanceof Error ? e.message : '探针失败')
+    await api.post(`/api/admin/storages/${encodeURIComponent(p.id)}/default`)
+    toasts.success(`已将「${p.name}」设为默认存储池`)
+    await loadAll()
+    void session.reloadSiteInfo()
+  } catch (err) {
+    logError('admin.storages.default', err)
+    toasts.error('设置默认失败', describeError(err))
+  } finally {
+    rowActionBusyId.value = null
   }
 }
 
-async function probeExisting(id: string) {
+// ---------------------------------------------------------------- 删除与菜单
+
+const deleteOpen = ref(false)
+const deleteTarget = ref<StoragePoolView | null>(null)
+const deleteBusy = ref(false)
+
+function openDelete(p: StoragePoolView): void {
+  if (deleteBusy.value) return
+  closeContextMenu()
+  deleteTarget.value = p
+  deleteOpen.value = true
+}
+
+async function doDeletePool(): Promise<void> {
+  const target = deleteTarget.value
+  if (!target || deleteBusy.value) return
+  deleteBusy.value = true
   try {
-    const res = await api.post<StorageProbeResult>(`/api/admin/storages/${id}/probe`)
-    toast.success(`探针通过：延迟 ${res.latencyMs}ms${res.presignOk ? ' · 预签名可用' : ''}`)
-  } catch (e) {
-    toast.error(e instanceof Error ? e.message : '探针失败')
+    await api.del(`/api/admin/storages/${encodeURIComponent(target.id)}`)
+    deleteOpen.value = false
+    deleteTarget.value = null
+    toasts.success('存储池已删除')
+    await loadAll()
+    void session.reloadSiteInfo()
+  } catch (err) {
+    logError('admin.storages.delete', err)
+    toasts.error('删除存储池失败', describeError(err))
+  } finally {
+    deleteBusy.value = false
   }
 }
 
-async function setDefault(id: string) {
-  await api.post(`/api/admin/storages/${id}/default`)
-  toast.success('默认存储池已切换')
-  await load()
-}
+const {
+  menu: contextMenu,
+  menuEl: contextMenuEl,
+  close: closeContextMenu,
+  openForButton: openMenuForButton,
+  openAtEvent: openMenuAtEvent,
+} = useContextMenu<{ item: StoragePoolView; x: number; y: number }>()
 
-async function removePool(p: StoragePoolView) {
-  const ok = await confirmDialog({
-    title: '删除空存储池',
-    message: `确定要删除存储池「${p.name}」吗？该操作不可撤销。`,
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
-  try {
-    await api.del(`/api/admin/storages/${p.id}`)
-    toast.success('存储池已删除')
-    await load()
-    void refreshSession()
-  } catch (e) {
-    toast.error(e instanceof Error ? e.message : '删除失败')
+function openRowMenu(item: StoragePoolView, event: MouseEvent): void {
+  if (contextMenu.value?.item.id === item.id) {
+    closeContextMenu()
+    return
   }
+  openMenuForButton(event, ({ x, y }) => ({ item, x, y }), 164)
 }
 
-onMounted(load)
+function onRowContextMenu(item: StoragePoolView, event: MouseEvent): void {
+  openMenuAtEvent(event, ({ x, y }) => ({ item, x, y }))
+}
+
+function policyLabel(pol: DeliveryPolicy): string {
+  if (pol === 'direct_preferred') return '直出优先'
+  if (pol === 'proxy_decrypt_only') return '仅代理流'
+  return '代理优先'
+}
+
+const poolRows = computed(() =>
+  filteredPools.value.map((p) => {
+    const pct =
+      p.quotaBytes !== null && p.quotaBytes > 0
+        ? Math.min(100, Math.round((p.usedBytes / p.quotaBytes) * 100))
+        : null
+    return {
+      pool: p,
+      driverLabel: p.driver === 'local' ? '本地磁盘' : p.object?.provider?.toUpperCase() || '对象存储',
+      dotClass:
+        p.status === 'active'
+          ? 'ac-dot--success'
+          : p.status === 'readonly'
+            ? 'ac-dot--warn'
+            : 'ac-dot--danger',
+      statusLabel: p.status === 'active' ? '启用' : p.status === 'readonly' ? '只读' : '停用',
+      pct,
+      meterTone:
+        pct !== null && pct >= 90 ? 'meter__fill--danger' : pct !== null && pct >= 75 ? 'meter__fill--warn' : '',
+      policyText: policyLabel(p.deliveryPolicy),
+    }
+  }),
+)
+
+onMounted(() => {
+  void loadAll()
+})
+
+onBeforeUnmount(() => {
+  gate.next()
+})
+
+const listEl = ref<HTMLElement | null>(null)
+const scrollHandlers = useOverlayScroll(listEl, 'y')
 </script>
+
+<template>
+  <div class="ac-page">
+    <header class="ac-topbar">
+      <div class="ac-topbar__left">
+        <button type="button" class="ac-burger" aria-label="打开导航" @click="toggleDrawer">
+          <AppIcon name="menu" :size="18" />
+        </button>
+
+        <h1 class="ac-topbar__title">存储池管理</h1>
+
+        <div class="ac-search">
+          <AppIcon name="search" :size="15" class="ac-search__icon" />
+          <input
+            v-model="keyword"
+            type="text"
+            class="ac-search__input"
+            placeholder="搜索存储池名称、ID 或驱动…"
+            aria-label="搜索存储池"
+          />
+          <button
+            v-if="keyword"
+            type="button"
+            class="ac-search__clear"
+            aria-label="清空"
+            @click="keyword = ''"
+          >
+            <AppIcon name="close" :size="14" />
+          </button>
+        </div>
+      </div>
+
+      <div class="ac-topbar__right">
+        <AppButton size="sm" variant="primary" icon="plus" @click="openCreate">
+          新建存储池
+        </AppButton>
+        <button type="button" class="ac-iconbtn" title="刷新" aria-label="刷新" @click="loadAll">
+          <AppIcon name="refresh" :size="16" :class="{ 'ac-spin': loading }" />
+        </button>
+      </div>
+    </header>
+
+    <section class="ac-stage ovscroll-layer ovscroll-layer--y">
+      <div ref="listEl" class="ac-scroll ovscroll">
+        <div v-if="loading && pools.length === 0" class="ac-empty">
+          <span class="spinner" />
+          <p class="faint">正在加载存储池…</p>
+        </div>
+
+        <div v-else-if="filteredPools.length === 0" class="ac-empty">
+          <div class="ac-empty__emblem">
+            <AppIcon name="hardDrive" :size="26" />
+          </div>
+          <p class="ac-empty__title">{{ keyword ? '没有匹配的存储池' : '尚未配置存储池' }}</p>
+          <AppButton v-if="!keyword" size="sm" variant="primary" icon="plus" @click="openCreate">
+            新建存储池
+          </AppButton>
+        </div>
+
+        <div v-else class="ac-table">
+          <div class="ac-thead st-grid">
+            <span>存储池</span>
+            <span class="st-col-driver">驱动 / 提供商</span>
+            <span class="st-col-status">状态</span>
+            <span class="st-col-usage">已用空间 / 对象</span>
+            <span class="st-col-policy">交付策略</span>
+            <span class="ac-cell ac-cell--right" aria-hidden="true" />
+          </div>
+
+          <div
+            v-for="row in poolRows"
+            :key="row.pool.id"
+            class="ac-trow ac-trow--click st-grid"
+            :class="{ 'ac-trow--menu': contextMenu?.item.id === row.pool.id }"
+            @click="openEdit(row.pool)"
+            @contextmenu="onRowContextMenu(row.pool, $event)"
+          >
+            <div class="ac-cell st-main">
+              <span class="st-emblem">
+                <AppIcon :name="row.pool.driver === 'local' ? 'hardDrive' : 'cloud'" :size="17" />
+              </span>
+              <div class="st-text">
+                <div class="st-title">
+                  <strong class="truncate">{{ row.pool.name }}</strong>
+                  <span v-if="row.pool.isDefault" class="badge badge--accent">默认</span>
+                </div>
+                <code class="st-id truncate mono">{{ row.pool.id }} · 优先级 {{ row.pool.priority }}</code>
+              </div>
+            </div>
+
+            <div class="ac-cell st-col-driver">
+              <span class="badge">{{ row.driverLabel }}</span>
+            </div>
+
+            <div class="ac-cell st-col-status">
+              <span class="ac-dot-wrap">
+                <span class="ac-dot" :class="row.dotClass" />
+                <span>{{ row.statusLabel }}</span>
+              </span>
+            </div>
+
+            <div class="ac-cell st-col-usage">
+              <div class="st-usage">
+                <span class="mono st-usage__txt">
+                  {{ formatBytes(row.pool.usedBytes) }}
+                  <template v-if="row.pool.quotaBytes !== null">
+                    / {{ formatBytes(row.pool.quotaBytes) }}
+                  </template>
+                  <template v-else> · {{ row.pool.objectCount }} 对象</template>
+                </span>
+                <div v-if="row.pct !== null" class="meter meter--slim">
+                  <div
+                    class="meter__fill"
+                    :class="row.meterTone"
+                    :style="{ width: `${row.pct}%` }"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div class="ac-cell st-col-policy">
+              <span class="st-sub">{{ row.policyText }}</span>
+            </div>
+
+            <div class="ac-cell ac-cell--right ac-row-actions" @click.stop>
+              <button
+                type="button"
+                class="ac-row-btn"
+                title="检测连通性"
+                aria-label="检测连通性"
+                :disabled="rowActionBusyId === row.pool.id"
+                @click="probeExisting(row.pool)"
+              >
+                <AppIcon name="activity" :size="15" />
+              </button>
+              <button
+                type="button"
+                class="ac-row-btn stmenu-trigger"
+                title="更多"
+                aria-label="更多操作"
+                @click="openRowMenu(row.pool, $event)"
+              >
+                <AppIcon name="ri-more-fill" :size="17" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <OverlayScrollTrack :scroll="scrollHandlers" />
+    </section>
+
+    <footer class="ac-footer">
+      <span>共 {{ pools.length }} 个存储池</span>
+    </footer>
+
+    <!-- 右键/三点菜单 -->
+    <Teleport to="body">
+      <div
+        v-if="contextMenu"
+        ref="contextMenuEl"
+        class="ac-menu"
+        role="menu"
+        :style="{ top: `${contextMenu.y}px`, left: `${contextMenu.x}px` }"
+      >
+        <button type="button" class="ac-menu__item" role="menuitem" @click="openEdit(contextMenu.item)">
+          <AppIcon name="edit" :size="15" />
+          <span>编辑配置</span>
+        </button>
+        <button
+          v-if="!contextMenu.item.isDefault"
+          type="button"
+          class="ac-menu__item"
+          role="menuitem"
+          @click="setDefaultPool(contextMenu.item)"
+        >
+          <AppIcon name="check" :size="15" />
+          <span>设为默认存储池</span>
+        </button>
+        <button
+          type="button"
+          class="ac-menu__item"
+          role="menuitem"
+          @click="probeExisting(contextMenu.item)"
+        >
+          <AppIcon name="activity" :size="15" />
+          <span>检测连通性</span>
+        </button>
+        <hr class="ac-menu__sep" />
+        <button
+          type="button"
+          class="ac-menu__item ac-menu__item--danger"
+          role="menuitem"
+          @click="openDelete(contextMenu.item)"
+        >
+          <AppIcon name="trash" :size="15" />
+          <span>删除存储池</span>
+        </button>
+      </div>
+    </Teleport>
+
+    <!-- 创建/编辑存储池弹层 -->
+    <AppModal
+      :open="modalOpen"
+      :title="editingPool ? `编辑存储池 · ${editingPool.name}` : '新建存储池'"
+      width="md"
+      :busy="saveBusy || probeBusy"
+      @close="modalOpen = false"
+    >
+      <form id="storage-pool-form" class="stack" @submit.prevent="submitStorage">
+        <p v-if="isImmutableLocation" class="notice notice--warn">
+          已有物理对象，驱动与存储位置已锁定不可更改。
+        </p>
+
+        <div class="ac-form-grid">
+          <FormField label="存储池名称" required>
+            <input
+              v-model="form.name"
+              type="text"
+              class="input ac-input"
+              placeholder="输入存储池名称"
+              :disabled="saveBusy"
+            />
+          </FormField>
+
+          <FormField label="存储驱动">
+            <AppSelect
+              v-model="form.driver"
+              :options="driverOptions"
+              :disabled="saveBusy || isImmutableLocation"
+            />
+          </FormField>
+        </div>
+
+        <div class="ac-form-grid">
+          <FormField label="运行状态">
+            <AppSelect v-model="form.status" :options="statusOptions" :disabled="saveBusy" />
+          </FormField>
+
+          <FormField label="交付策略">
+            <AppSelect
+              v-model="form.deliveryPolicy"
+              :options="policyOptions"
+              :disabled="saveBusy"
+            />
+          </FormField>
+        </div>
+
+        <div class="ac-form-grid">
+          <FormField label="容量配额">
+            <div class="ac-limit-pair">
+              <AppSelect v-model="form.quotaMode" :options="limitOptions" :disabled="saveBusy" />
+              <template v-if="form.quotaMode === 'limited'">
+                <NumberStepperInput
+                  v-model="form.quotaGB"
+                  :min="1"
+                  :disabled="saveBusy"
+                />
+                <AppSelect v-model="form.quotaUnit" :options="quotaUnitOptions" :disabled="saveBusy" />
+              </template>
+            </div>
+          </FormField>
+
+          <FormField label="单文件上限 (MB)">
+            <div class="ac-limit-pair">
+              <AppSelect v-model="form.maxFileMode" :options="limitOptions" :disabled="saveBusy" />
+              <NumberStepperInput
+                v-if="form.maxFileMode === 'limited'"
+                v-model="form.maxFileMB"
+                :min="1"
+                :disabled="saveBusy"
+              />
+            </div>
+          </FormField>
+        </div>
+
+        <div class="ac-form-grid">
+          <FormField label="分片大小 (MB)">
+            <NumberStepperInput v-model="form.chunkMB" :min="1" :max="128" :disabled="saveBusy" />
+          </FormField>
+          <FormField label="上传并发">
+            <NumberStepperInput
+              v-model="form.uploadConcurrency"
+              :min="1"
+              :max="64"
+              :disabled="saveBusy"
+            />
+          </FormField>
+        </div>
+
+        <div class="ac-form-grid">
+          <FormField label="下载并发">
+            <NumberStepperInput
+              v-model="form.downloadConcurrency"
+              :min="1"
+              :max="256"
+              :disabled="saveBusy"
+            />
+          </FormField>
+          <FormField label="调度优先级">
+            <NumberStepperInput v-model="form.priority" :min="0" :disabled="saveBusy" />
+          </FormField>
+        </div>
+
+        <!-- 本地驱动参数 -->
+        <template v-if="form.driver === 'local'">
+          <FormField label="本地根目录" required>
+            <input
+              v-model="form.rootDir"
+              type="text"
+              class="input mono ac-input"
+              placeholder="输入存储根目录"
+              :disabled="saveBusy || isImmutableLocation"
+            />
+          </FormField>
+          <div class="ac-form-grid">
+            <FormField label="保留剩余空间 (MB)">
+              <NumberStepperInput v-model="form.reserveFreeMB" :min="0" :disabled="saveBusy" />
+            </FormField>
+            <FormField label="原子写入">
+              <div class="st-switch-slot">
+                <button
+                  type="button"
+                  role="switch"
+                  class="ac-switch"
+                  :class="{ 'ac-switch--on': form.atomicWrite }"
+                  :aria-checked="form.atomicWrite"
+                  aria-label="原子写入"
+                  :disabled="saveBusy"
+                  @click="form.atomicWrite = !form.atomicWrite"
+                >
+                  <span class="ac-switch__thumb" />
+                </button>
+              </div>
+            </FormField>
+          </div>
+        </template>
+
+        <!-- 对象存储参数 -->
+        <template v-else>
+          <div class="ac-form-grid">
+            <FormField label="对象存储提供商">
+              <AppSelect
+                v-model="form.provider"
+                :options="providerOptions"
+                :disabled="saveBusy || isImmutableLocation"
+              />
+            </FormField>
+            <FormField label="Bucket 名称" required>
+              <input
+                v-model="form.bucket"
+                type="text"
+                class="input mono ac-input"
+                placeholder="输入 Bucket 名称"
+                :disabled="saveBusy || isImmutableLocation"
+              />
+            </FormField>
+          </div>
+
+          <div class="ac-form-grid">
+            <FormField label="Region" required>
+              <input
+                v-model="form.region"
+                type="text"
+                class="input mono ac-input"
+                placeholder="输入 Region"
+                :disabled="saveBusy || isImmutableLocation"
+              />
+            </FormField>
+            <FormField label="对象前缀">
+              <input
+                v-model="form.prefix"
+                type="text"
+                class="input mono ac-input"
+                placeholder="输入对象前缀"
+                :disabled="saveBusy || isImmutableLocation"
+              />
+            </FormField>
+          </div>
+
+          <div class="ac-form-grid">
+            <FormField
+              label="AccessKey ID"
+              :required="!editingPool || !editingPool.hasAccessKeyId"
+            >
+              <input
+                v-model="form.accessKeyId"
+                type="text"
+                class="input mono ac-input"
+                :placeholder="editingPool?.hasAccessKeyId ? '留空保持不变' : '输入 AccessKey ID'"
+                :disabled="saveBusy"
+              />
+            </FormField>
+            <FormField
+              label="AccessKey Secret"
+              :required="!editingPool || !editingPool.hasAccessKeySecret"
+            >
+              <input
+                v-model="form.accessKeySecret"
+                type="password"
+                class="input mono ac-input"
+                :placeholder="editingPool?.hasAccessKeySecret ? '留空保持不变' : '输入 AccessKey Secret'"
+                :disabled="saveBusy"
+              />
+            </FormField>
+          </div>
+
+          <div class="ac-form-grid">
+            <FormField label="内网 Endpoint">
+              <input
+                v-model="form.endpointInternal"
+                type="text"
+                class="input mono ac-input"
+                placeholder="输入内网 Endpoint"
+                :disabled="saveBusy"
+              />
+            </FormField>
+            <FormField label="公网 Endpoint">
+              <input
+                v-model="form.endpointPublic"
+                type="text"
+                class="input mono ac-input"
+                placeholder="输入公网 Endpoint"
+                :disabled="saveBusy"
+              />
+            </FormField>
+          </div>
+
+          <div class="ac-form-grid">
+            <FormField label="服务端回源方式">
+              <AppSelect
+                v-model="form.serverFetchMode"
+                :options="fetchModeOptions"
+                :disabled="saveBusy"
+              />
+            </FormField>
+            <FormField label="允许签名直出下载">
+              <div class="st-switch-slot">
+                <button
+                  type="button"
+                  role="switch"
+                  class="ac-switch"
+                  :class="{ 'ac-switch--on': form.directDownloadEnabled }"
+                  :aria-checked="form.directDownloadEnabled"
+                  aria-label="允许签名直出下载"
+                  :disabled="saveBusy"
+                  @click="form.directDownloadEnabled = !form.directDownloadEnabled"
+                >
+                  <span class="ac-switch__thumb" />
+                </button>
+              </div>
+            </FormField>
+          </div>
+
+          <FormField label="直出签名有效期 (秒)">
+            <NumberStepperInput
+              v-model="form.presignTtlSeconds"
+              :min="10"
+              :max="86400"
+              :disabled="saveBusy"
+            />
+          </FormField>
+        </template>
+
+        <div class="st-switches">
+          <div class="st-switch-item">
+            <span>设为系统默认存储池</span>
+            <button
+              type="button"
+              role="switch"
+              class="ac-switch"
+              :class="{ 'ac-switch--on': form.isDefault }"
+              :aria-checked="form.isDefault"
+              :disabled="saveBusy || probeBusy"
+              @click="form.isDefault = !form.isDefault"
+            >
+              <span class="ac-switch__thumb" />
+            </button>
+          </div>
+          <div v-if="!editingPool" class="st-switch-item">
+            <span>创建前执行读写自检</span>
+            <button
+              type="button"
+              role="switch"
+              class="ac-switch"
+              :class="{ 'ac-switch--on': form.verifyOnCreate }"
+              :aria-checked="form.verifyOnCreate"
+              :disabled="saveBusy || probeBusy"
+              @click="form.verifyOnCreate = !form.verifyOnCreate"
+            >
+              <span class="ac-switch__thumb" />
+            </button>
+          </div>
+        </div>
+
+        <div v-if="probeResult" class="st-probe" :class="{ 'st-probe--ok': probeResult.ok }">
+          <strong v-if="probeResult.ok">探测通过 · 耗时 {{ probeResult.latencyMs }}ms</strong>
+          <strong v-else>探测失败</strong>
+          <span v-if="probeResult.presignNote"> · {{ probeResult.presignNote }}</span>
+        </div>
+      </form>
+
+      <template #footer>
+        <div class="st-foot">
+          <AppButton
+            icon="activity"
+            :loading="probeBusy"
+            :disabled="saveBusy"
+            @click="probeInline"
+          >
+            检测连通性
+          </AppButton>
+          <span class="spacer" />
+          <AppButton :disabled="saveBusy" @click="modalOpen = false">取消</AppButton>
+          <AppButton type="submit" form="storage-pool-form" variant="primary" :loading="saveBusy">
+            {{ editingPool ? '保存配置' : '创建存储池' }}
+          </AppButton>
+        </div>
+      </template>
+    </AppModal>
+
+    <ConfirmDialog
+      :open="deleteOpen"
+      title="删除存储池"
+      :message="`确定删除存储池「${deleteTarget?.name || ''}」吗？`"
+      detail="仅当该存储池内物理对象数为 0 时允许删除。"
+      confirm-text="删除存储池"
+      danger
+      :busy="deleteBusy"
+      @close="deleteOpen = false"
+      @confirm="doDeletePool"
+    />
+  </div>
+</template>
+
+<style scoped>
+.st-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) 104px 80px 168px 96px 68px;
+  align-items: center;
+  gap: var(--sp-3);
+  width: 100%;
+  min-width: 0;
+  padding-left: var(--sp-4);
+  padding-right: var(--sp-4);
+}
+
+.st-main {
+  gap: var(--sp-3);
+  overflow: hidden;
+}
+
+.st-emblem {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--r-sm);
+  background: var(--c-accent-weak);
+  color: var(--c-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.st-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.st-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.st-title strong {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--c-text);
+}
+
+.st-id {
+  font-size: 11px;
+  color: var(--c-text-faint);
+}
+
+.st-sub {
+  font-size: var(--fs-xs);
+  color: var(--c-text-muted);
+}
+
+.st-usage {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.st-usage__txt {
+  font-size: var(--fs-xs);
+  color: var(--c-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 980px) {
+  .st-grid {
+    grid-template-columns: minmax(0, 1.3fr) 80px 144px 68px;
+  }
+
+  .st-col-driver,
+  .st-col-policy {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .st-grid {
+    grid-template-columns: minmax(0, 1fr) 68px;
+  }
+
+  .st-col-status,
+  .st-col-usage {
+    display: none;
+  }
+}
+
+.st-switches {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-md);
+  background: var(--c-surface-2);
+}
+
+.st-switch-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  font-size: var(--fs-sm);
+  color: var(--c-text);
+}
+
+.st-probe {
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--c-danger-weak);
+  color: var(--c-danger);
+  font-size: var(--fs-xs);
+}
+
+.st-probe--ok {
+  background: var(--c-success-weak);
+  color: var(--c-success);
+}
+
+.st-switch-slot {
+  height: 38px;
+  display: flex;
+  align-items: center;
+}
+
+.st-foot {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+</style>

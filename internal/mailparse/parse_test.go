@@ -216,6 +216,47 @@ func TestParseThreadingHeaders(t *testing.T) {
 	}
 }
 
+func TestDecodeGB2312AndLegacyFrom(t *testing.T) {
+	raw := "From: =?gb2312?B?1tDOxA==?= <notice@example.com>\r\n" +
+		"Subject: =?gb2312?B?WGlhb21pIE1pTW8=?=\r\n" +
+		"Content-Type: text/html; charset=gb2312\r\n\r\n" +
+		"<p>\xd6\xd0\xce\xc4</p>"
+	m, cleanup := parseString(t, raw)
+	defer cleanup()
+	if m.FromName != "中文" || m.FromAddress != "notice@example.com" {
+		t.Fatalf("From 解码错误: name=%q addr=%q", m.FromName, m.FromAddress)
+	}
+	if m.Subject != "Xiaomi MiMo" {
+		t.Fatalf("Subject 解码错误: %q", m.Subject)
+	}
+	if string(m.HTML) != "<p>中文</p>" {
+		t.Fatalf("HTML 转码错误: %q", m.HTML)
+	}
+
+	name, addr := DecodeFrom("", "=?gb2312?b?wglhb21pie1ptw8=?= <support-mimo@xiaomi.com>")
+	if name != "" || addr != "support-mimo@xiaomi.com" {
+		t.Fatalf("损坏编码清理失败: name=%q addr=%q", name, addr)
+	}
+}
+
+func TestRFC2047FromSpoofingAndFilenameSanitization(t *testing.T) {
+	raw := "From: =?utf-8?Q?Admin_=3Cvictim=40example.com=3E=2C?= <attacker@evil.com>\r\n" +
+		"Subject: test\r\n" +
+		"Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n" +
+		"--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n" +
+		"--B\r\nContent-Type: application/octet-stream\r\n" +
+		"Content-Disposition: attachment; filename=\"=?utf-8?B?Li4vLi4vcGF5bG9hZC50eHQ=?=\"\r\n\r\n" +
+		"data\r\n--B--\r\n"
+	m, cleanup := parseString(t, raw)
+	defer cleanup()
+	if m.FromAddress != "attacker@evil.com" {
+		t.Fatalf("RFC2047 From 不应被伪造地址欺骗，期望 attacker@evil.com，得到 %q", m.FromAddress)
+	}
+	if len(m.Parts) != 1 || m.Parts[0].FileName != "payload.txt" {
+		t.Fatalf("RFC2047 附件名应解码后再清洗路径，得到 %+v", m.Parts)
+	}
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

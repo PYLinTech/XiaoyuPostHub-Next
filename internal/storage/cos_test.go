@@ -205,9 +205,10 @@ func TestCOSStoreDualEndpointMultipartRangeAndPresign(t *testing.T) {
 	publicMock.objects = internalMock.objects
 
 	ctx := context.Background()
-	store, err := NewCOSStore(COSConfig{
-		SecretID:              "AKIDtest123456",
-		SecretKey:             "SecretKeytest123456",
+	store, err := NewCOSStore(ObjectConfig{
+		Provider:              ProviderCOS,
+		AccessKeyID:           "AKIDtest123456",
+		AccessKeySecret:       "SecretKeytest123456",
 		Bucket:                "cos-sh-1334714800",
 		Region:                "ap-shanghai",
 		Prefix:                "xph-v2",

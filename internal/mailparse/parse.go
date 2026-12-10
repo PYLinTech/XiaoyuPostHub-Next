@@ -1,15 +1,12 @@
 // Package mailparse 把一封入站 RFC822/MIME 邮件解析为入库所需的中立结构：
 // 头部字段、text/html 与 text/plain 正文、以及已做传输解码并落临时盘的
 // 附件 / 内嵌图。
-//
-// 刻意不做的事（M2 边界）：
-//   - 不做字符集转码（项目纯标准库，无 x/text）：正文按原始字节保留，
-//     只保证 UTF-8 / US-ASCII 语义；非 UTF-8 邮件在前端按声明处理；
-//   - 不验 DKIM / 不改写内容 / 不折叠头部；
-//   - 不做 HTML 清洗（阅读链 M3 在沙箱里渲染）。
 package mailparse
 
 import (
+	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -20,6 +17,10 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/htmlindex"
+	"golang.org/x/text/transform"
 )
 
 const (
@@ -27,6 +28,10 @@ const (
 	maxDepth = 32
 	// maxLeafParts 限制叶子部件总数。
 	maxLeafParts = 200
+	// maxTextBodyBytes 限制读入内存的 text/plain / text/html 正文体积。
+	maxTextBodyBytes = 16 << 20
+	// maxPartBytes 限制单个落盘附件/内嵌资源解码后体积。
+	maxPartBytes = 256 << 20
 )
 
 // PartKind 是落盘部件的种类。
@@ -55,11 +60,9 @@ type Message struct {
 	Subject     string
 	FromName    string
 	FromAddress string
-	ReplyTo     string
-	// ToRaw/CcRaw/BccRaw 是未展开的原始收件人头，由调用方按需 ParseAddressList。
-	ToRaw  string
-	CcRaw  string
-	BccRaw string
+	// ToRaw/CcRaw 是未展开的原始收件人头，由调用方按需 ParseAddressList。
+	ToRaw string
+	CcRaw string
 
 	// MessageID 已剥掉尖括号；ThreadRoot 取 References 第一项否则 InReplyTo。
 	MessageID  string
@@ -101,13 +104,11 @@ func Parse(raw io.Reader, tempDir string) (m *Message, cleanup func(), err error
 		}
 	}()
 
-	dec := new(mime.WordDecoder)
+	dec := newWordDecoder()
 	m.Subject = decodeHeader(dec, msg.Header.Get("Subject"))
 	m.FromName, m.FromAddress = parseFrom(dec, msg.Header.Get("From"))
-	m.ReplyTo = parseReplyTo(msg.Header.Get("Reply-To"))
 	m.ToRaw = msg.Header.Get("To")
 	m.CcRaw = msg.Header.Get("Cc")
-	m.BccRaw = msg.Header.Get("Bcc")
 	m.MessageID = stripAngles(msg.Header.Get("Message-ID"))
 	m.InReplyTo = stripAngles(msg.Header.Get("In-Reply-To"))
 	m.ThreadRoot = firstReference(msg.Header.Get("References"))
@@ -170,20 +171,26 @@ func (m *Message) walk(dec *mime.WordDecoder, h headerReader, body io.Reader,
 		switch mediaType {
 		case "text/plain":
 			if m.Text == nil {
-				data, err := io.ReadAll(decoded)
+				data, err := io.ReadAll(io.LimitReader(decoded, maxTextBodyBytes+1))
 				if err != nil {
 					return fmt.Errorf("读取纯文本正文失败: %w", err)
 				}
-				m.Text = data
+				if int64(len(data)) > maxTextBodyBytes {
+					return fmt.Errorf("纯文本正文超过 %d 字节上限", maxTextBodyBytes)
+				}
+				m.Text = DecodeCharsetBytes(data, params["charset"])
 				return nil
 			}
 		case "text/html":
 			if m.HTML == nil {
-				data, err := io.ReadAll(decoded)
+				data, err := io.ReadAll(io.LimitReader(decoded, maxTextBodyBytes+1))
 				if err != nil {
 					return fmt.Errorf("读取 HTML 正文失败: %w", err)
 				}
-				m.HTML = data
+				if int64(len(data)) > maxTextBodyBytes {
+					return fmt.Errorf("HTML 正文超过 %d 字节上限", maxTextBodyBytes)
+				}
+				m.HTML = DecodeCharsetBytes(data, params["charset"])
 				return nil
 			}
 		}
@@ -195,24 +202,34 @@ func (m *Message) walk(dec *mime.WordDecoder, h headerReader, body io.Reader,
 	if name == "" {
 		name = params["name"]
 	}
+	if name != "" {
+		name = decodeHeader(dec, name)
+	}
+	name = sanitizeAttachmentName(name)
 	kind := PartAttachment
 	if contentID != "" {
 		kind = PartInline
 	}
-	if name == "" {
-		name = "attachment.bin"
-	}
-	name = filepath.Base(name)
 
 	f, err := os.CreateTemp(tempDir, "part-*")
 	if err != nil {
 		return fmt.Errorf("创建部件临时文件失败: %w", err)
 	}
-	n, copyErr := io.Copy(f, decoded)
+	bw := bufio.NewWriterSize(f, 64<<10)
+	n, copyErr := io.Copy(bw, io.LimitReader(decoded, maxPartBytes+1))
+	flushErr := bw.Flush()
 	syncErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(f.Name())
 		return fmt.Errorf("写入部件 %q 失败: %w", name, copyErr)
+	}
+	if n > maxPartBytes {
+		_ = os.Remove(f.Name())
+		return fmt.Errorf("部件 %q 解码体积超过 %d 字节上限", name, maxPartBytes)
+	}
+	if flushErr != nil {
+		_ = os.Remove(f.Name())
+		return fmt.Errorf("刷新部件 %q 缓冲失败: %w", name, flushErr)
 	}
 	if syncErr != nil {
 		_ = os.Remove(f.Name())
@@ -228,6 +245,23 @@ func (m *Message) walk(dec *mime.WordDecoder, h headerReader, body io.Reader,
 		Size:        n,
 	})
 	return nil
+}
+
+func sanitizeAttachmentName(raw string) string {
+	s := strings.Map(func(r rune) rune {
+		if r == 0 || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		if r == '\\' {
+			return '/'
+		}
+		return r
+	}, strings.TrimSpace(raw))
+	s = filepath.Base(s)
+	if s == "" || s == "." || s == ".." || s == "/" {
+		return "attachment.bin"
+	}
+	return s
 }
 
 // headerReader 是 textproto.MIMEHeader 与 mail.Header 的共同形状。
@@ -266,14 +300,16 @@ var b64Alphabet = func() (t [256]bool) {
 // lenientBase64Reader 逐字符跳过不在 base64 字母表内的字节（空白由调用方
 // 的换行处理覆盖），并在每凑满 4 个有效字符时产出 3 字节。
 //
-// 不处理填充 '='：邮件体的 base64 常常没有或只有尾部 '='，忽略它能让被
-// 裁剪的正文还原出可用前缀，而不是整段丢弃。
+// 遇到 '=' 终止解码并处理尾部填充，避免填充后的脏字节破坏数据，同时保留底层
+// reader 的非 EOF 错误并在单次 Read 内尽量填满调用方缓冲。
 type lenientBase64Reader struct {
-	src io.Reader
-	buf [3]byte // 待输出的解码字节
-	n   int     // buf 中的有效字节数
-	pos int     // buf 中已消费的位置
-	eof bool
+	src      io.Reader
+	buf      [3]byte // 待输出的解码字节
+	n        int     // buf 中的有效字节数
+	pos      int     // buf 中已消费的位置
+	eof      bool
+	padEnded bool
+	err      error
 	// pend 保存上次从 src 读到但还没凑进解码组的字节。必须跨 fill 保留：
 	// 一次 Read 可能带回远超一个解码组的数据，丢掉余量就会少解内容。
 	pend []byte
@@ -289,30 +325,38 @@ const maxEmptyReads = 1024
 func newLenientBase64Reader(r io.Reader) io.Reader { return &lenientBase64Reader{src: r} }
 
 func (l *lenientBase64Reader) Read(p []byte) (int, error) {
-	for {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	total := 0
+	for total < len(p) {
 		if l.pos < l.n {
-			n := copy(p, l.buf[l.pos:l.n])
+			n := copy(p[total:], l.buf[l.pos:l.n])
 			l.pos += n
-			return n, nil
-		}
-		if l.fill() {
-			l.pos = 0
+			total += n
 			continue
 		}
-		// fill 已尽力：源读完且残留不足 1 字节（6 位无法成字节），到此为止。
+		if l.fill() {
+			continue
+		}
+		if total > 0 {
+			return total, nil
+		}
+		if l.err != nil {
+			return 0, l.err
+		}
 		return 0, io.EOF
 	}
+	return total, nil
 }
 
 // fill 从源里读到下一个解码组，产出解码字节到 l.buf。
 // 返回 true 表示产出了字节（l.buf[l.pos:l.n] 有效）；false 表示再也产不出
-// 字节，调用方应返回 EOF。
-//
-// 注意 l.eof 只是"源已读完"的内部标记，**不能**在 pend 里还有未解码字符时
-// 让 Read 提前返回 EOF：multipart.Part 会在一次 Read 里同时交出全部数据
-// 与 io.EOF（err 与 n 同时非零是合法的），若据此判定无数据可解，附件会被
-// 截断到第一组。
+// 字节，调用方应返回底层错误或 EOF。
 func (l *lenientBase64Reader) fill() bool {
+	if l.padEnded {
+		return false
+	}
 	var group [4]byte
 	got := 0
 	l.pos, l.n = 0, 0
@@ -320,16 +364,18 @@ func (l *lenientBase64Reader) fill() bool {
 		for len(l.pend) > 0 && got < 4 {
 			c := l.pend[0]
 			l.pend = l.pend[1:]
+			if c == '=' {
+				l.padEnded = true
+				l.pend = nil
+				break
+			}
 			if b64Alphabet[c] {
 				group[got] = c
 				got++
 			}
 			// 换行、空白与任何畸形字符一律跳过，不中止解码。
 		}
-		if got == 4 {
-			break
-		}
-		if l.eof {
+		if got == 4 || l.padEnded || l.eof {
 			break
 		}
 		// (0, nil) 是合法的 Read 返回（multipart.Part 等包装 reader 会这样），
@@ -337,13 +383,16 @@ func (l *lenientBase64Reader) fill() bool {
 		// 第一次短读之后就提前收尾，附件内容被截断。
 		n, err := l.src.Read(l.chunk[:])
 		if n > 0 {
-			l.pend = append(l.pend, l.chunk[:n]...)
+			l.pend = l.chunk[:n]
 			l.emptyReads = 0
 		}
 		if err != nil {
 			// 标记源已读完但**不**退出：刚读进 pend 的字节还没参与解码，
 			// 直接 break 会把它们连同这一组一起丢掉。
 			l.eof = true
+			if !errors.Is(err, io.EOF) && l.err == nil {
+				l.err = err
+			}
 			continue
 		}
 		if n == 0 {
@@ -351,6 +400,9 @@ func (l *lenientBase64Reader) fill() bool {
 			l.emptyReads++
 			if l.emptyReads >= maxEmptyReads {
 				l.eof = true
+				if l.err == nil {
+					l.err = io.ErrNoProgress
+				}
 				continue
 			}
 		}
@@ -417,15 +469,100 @@ func parseDisposition(raw string) (string, map[string]string) {
 	return strings.ToLower(d), params
 }
 
+func newWordDecoder() *mime.WordDecoder {
+	return &mime.WordDecoder{
+		CharsetReader: func(charset string, input io.Reader) (io.Reader, error) {
+			enc, err := htmlindex.Get(strings.TrimSpace(charset))
+			if err != nil {
+				return nil, err
+			}
+			return transform.NewReader(input, enc.NewDecoder()), nil
+		},
+	}
+}
+
+// DecodeCharsetBytes 把非 UTF-8 声明字符集的文本字节转码为 UTF-8。
+func DecodeCharsetBytes(data []byte, charset string) []byte {
+	cs := strings.ToLower(strings.TrimSpace(charset))
+	if cs == "" || cs == "utf-8" || cs == "utf8" || cs == "us-ascii" || cs == "ascii" {
+		return data
+	}
+	enc, err := htmlindex.Get(cs)
+	if err != nil {
+		return data
+	}
+	decoded, err := io.ReadAll(io.LimitReader(transform.NewReader(bytes.NewReader(data), enc.NewDecoder()), maxTextBodyBytes*4))
+	if err != nil {
+		return data
+	}
+	return decoded
+}
+
+// DecodeHeader 解码 RFC 2047 邮件头，支持 GB2312/GBK/GB18030 等非 UTF-8 编码。
+func DecodeHeader(raw string) string {
+	return decodeHeader(newWordDecoder(), raw)
+}
+
 func decodeHeader(dec *mime.WordDecoder, raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
-	out, err := dec.DecodeHeader(raw)
+	normalized := strings.Join(strings.Fields(raw), " ")
+	out, err := dec.DecodeHeader(normalized)
 	if err != nil {
 		return raw
 	}
 	return out
+}
+
+func isCorruptedDisplayName(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.Contains(s, "=?") && strings.Contains(s, "?=") {
+		return true
+	}
+	return !utf8.ValidString(s) || strings.ContainsRune(s, '\uFFFD')
+}
+
+// DecodeFrom 清洗与解码发件人名称和邮箱地址（兼容存量未解码或历史小写的头部）。
+func DecodeFrom(fromName, fromAddress string) (string, string) {
+	dec := newWordDecoder()
+	ap := &mail.AddressParser{WordDecoder: dec}
+	name := strings.TrimSpace(decodeHeader(dec, fromName))
+	addr := strings.TrimSpace(fromAddress)
+
+	if strings.Contains(addr, "<") || strings.Contains(addr, "=?") {
+		if a, err := ap.Parse(addr); err == nil && a.Address != "" {
+			if name == "" && a.Name != "" {
+				name = a.Name
+			}
+			addr = a.Address
+		} else if start := strings.LastIndex(addr, "<"); start >= 0 {
+			if end := strings.Index(addr[start:], ">"); end > 1 {
+				extracted := strings.TrimSpace(addr[start+1 : start+end])
+				prefix := strings.TrimSpace(decodeHeader(dec, addr[:start]))
+				if name == "" && !isCorruptedDisplayName(prefix) {
+					name = strings.Trim(prefix, `"'`)
+				}
+				addr = extracted
+			}
+		}
+	}
+
+	if isCorruptedDisplayName(name) {
+		name = ""
+	}
+	if strings.EqualFold(name, addr) {
+		name = ""
+	}
+	return name, addr
+}
+
+// ParseAddressList 使用支持多字符集 RFC 2047 编码的解码器解析邮件地址列表。
+func ParseAddressList(raw string) ([]*mail.Address, error) {
+	ap := &mail.AddressParser{WordDecoder: newWordDecoder()}
+	return ap.ParseList(raw)
 }
 
 func parseFrom(dec *mime.WordDecoder, raw string) (name, address string) {
@@ -433,26 +570,15 @@ func parseFrom(dec *mime.WordDecoder, raw string) (name, address string) {
 	if raw == "" {
 		return "", ""
 	}
-	decoded := decodeHeader(dec, raw)
-	if list, err := mail.ParseAddressList(decoded); err == nil && len(list) > 0 {
-		return list[0].Name, list[0].Address
+	ap := &mail.AddressParser{WordDecoder: dec}
+	if list, err := ap.ParseList(raw); err == nil && len(list) > 0 {
+		return DecodeFrom(list[0].Name, list[0].Address)
 	}
-	if a, err := mail.ParseAddress(decoded); err == nil {
-		return a.Name, a.Address
+	if a, err := ap.Parse(raw); err == nil {
+		return DecodeFrom(a.Name, a.Address)
 	}
 	// 彻底无法解析时保留裸值，发件人信息不能丢。
-	return "", raw
-}
-
-func parseReplyTo(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if list, err := mail.ParseAddressList(decodeHeader(new(mime.WordDecoder), raw)); err == nil && len(list) > 0 {
-		return list[0].Address
-	}
-	return raw
+	return DecodeFrom("", raw)
 }
 
 // stripAngles 去掉 Message-ID / In-Reply-To 的尖括号与空白。

@@ -12,12 +12,10 @@ import (
 	"time"
 )
 
-// cosSignHeader 生成腾讯云 COS 请求所需的 Authorization 签名头。
-func cosSignHeader(secretID, secretKey, method, uriPath string, query url.Values, headers http.Header, now time.Time, ttl time.Duration) string {
+func cosSignParts(secretKey, method, uriPath string, query url.Values, headers http.Header, now time.Time, ttl time.Duration) (signTime, headerList, paramList, signature string) {
 	start := now.Add(-60 * time.Second).Unix()
 	end := now.Add(ttl).Unix()
-	signTime := fmt.Sprintf("%d;%d", start, end)
-
+	signTime = fmt.Sprintf("%d;%d", start, end)
 	signKey := hmacSHA1Hex([]byte(secretKey), []byte(signTime))
 
 	paramList, canonicalParams := canonicalizeValues(query)
@@ -30,8 +28,13 @@ func cosSignHeader(secretID, secretKey, method, uriPath string, query url.Values
 
 	h := sha1.Sum([]byte(httpString))
 	stringToSign := "sha1\n" + signTime + "\n" + hex.EncodeToString(h[:]) + "\n"
-	signature := hmacSHA1Hex([]byte(signKey), []byte(stringToSign))
+	signature = hmacSHA1Hex([]byte(signKey), []byte(stringToSign))
+	return signTime, headerList, paramList, signature
+}
 
+// cosSignHeader 生成腾讯云 COS 请求所需的 Authorization 签名头。
+func cosSignHeader(secretID, secretKey, method, uriPath string, query url.Values, headers http.Header, now time.Time, ttl time.Duration) string {
+	signTime, headerList, paramList, signature := cosSignParts(secretKey, method, uriPath, query, headers, now, ttl)
 	return fmt.Sprintf(
 		"q-sign-algorithm=sha1&q-ak=%s&q-sign-time=%s&q-key-time=%s&q-header-list=%s&q-url-param-list=%s&q-signature=%s",
 		secretID, signTime, signTime, headerList, paramList, signature,
@@ -40,21 +43,9 @@ func cosSignHeader(secretID, secretKey, method, uriPath string, query url.Values
 
 // cosPresignURL 生成腾讯云 COS 预签名直链 URL（签名参数全部置于 QueryString）。
 func cosPresignURL(secretID, secretKey string, base *url.URL, uriPath string, query url.Values, now time.Time, ttl time.Duration) string {
-	start := now.Add(-60 * time.Second).Unix()
-	end := now.Add(ttl).Unix()
-	signTime := fmt.Sprintf("%d;%d", start, end)
-	signKey := hmacSHA1Hex([]byte(secretKey), []byte(signTime))
-
 	headers := http.Header{}
 	headers.Set("Host", base.Host)
-
-	paramList, canonicalParams := canonicalizeValues(query)
-	headerList, canonicalHeaders := canonicalizeHeaders(headers)
-
-	httpString := "get\n" + uriPath + "\n" + canonicalParams + "\n" + canonicalHeaders + "\n"
-	h := sha1.Sum([]byte(httpString))
-	stringToSign := "sha1\n" + signTime + "\n" + hex.EncodeToString(h[:]) + "\n"
-	signature := hmacSHA1Hex([]byte(signKey), []byte(stringToSign))
+	signTime, headerList, paramList, signature := cosSignParts(secretKey, http.MethodGet, uriPath, query, headers, now, ttl)
 
 	outQuery := url.Values{}
 	for k, vals := range query {
@@ -72,7 +63,7 @@ func cosPresignURL(secretID, secretKey string, base *url.URL, uriPath string, qu
 
 	u := *base
 	u.Path = uriPath
-	u.RawQuery = outQuery.Encode()
+	u.RawQuery = encodeCOSQuery(outQuery)
 	return u.String()
 }
 

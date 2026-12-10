@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,24 +34,40 @@ func envOr(key, fallback string) string {
 }
 
 func loadOrCreateMasterKey(path string) ([]byte, error) {
-	if raw, err := os.ReadFile(path); err == nil {
+	raw, err := os.ReadFile(path)
+	if err == nil {
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) >= 16 {
 			return trimmed, nil
 		}
 		return nil, errors.New("master.key 长度不能少于 16 字节")
 	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
+	// 十六进制编码为纯 ASCII，避免首尾随机出现空白字节时在重启 TrimSpace 后长度变化。
+	encoded := []byte(hex.EncodeToString(key) + "\n")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, key, 0o600); err != nil {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
 		return nil, err
 	}
-	return key, nil
+	if _, werr := f.Write(encoded); werr != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return nil, werr
+	}
+	if cerr := f.Close(); cerr != nil {
+		_ = os.Remove(path)
+		return nil, cerr
+	}
+	return bytes.TrimSpace(encoded), nil
 }
 
 func main() {
@@ -88,6 +106,12 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化服务层失败: %v", err)
 	}
+	if setupTok := svc.SetupToken(ctx); setupTok != "" {
+		log.Printf("================================================================")
+		log.Printf("系统尚未初始化，请访问 Web 初始化页面并填写以下随机验证码：")
+		log.Printf("    SETUP TOKEN: %s", setupTok)
+		log.Printf("================================================================")
+	}
 
 	smtpSup := smtpd.NewSupervisor(smtpd.Config{
 		Receiver: svc,
@@ -99,9 +123,15 @@ func main() {
 		log.Printf("[WARN] 入站 SMTP 监听 (%s) 暂未就绪: %v（后台将定期重试）", *smtpAddr, err)
 	}
 
-	st.OnChange(func(cctx context.Context, _ []settings.Key) {
-		if err := svc.ReconcileSMTP(cctx, *smtpAddr); err != nil {
-			log.Printf("[WARN] SMTP 热对账失败: %v", err)
+	st.OnChange(func(cctx context.Context, keys []settings.Key) {
+		for _, k := range keys {
+			switch k {
+			case settings.KeyMailReceiveEnabled, settings.KeySiteSystemMode, settings.KeyMailMaxMessageBytes:
+				if err := svc.ReconcileSMTP(cctx, *smtpAddr); err != nil {
+					log.Printf("[WARN] SMTP 热对账失败: %v", err)
+				}
+				return
+			}
 		}
 	})
 
@@ -109,12 +139,16 @@ func main() {
 		Addr:              *httpAddr,
 		Handler:           httpapi.New(svc, webui.Handler()),
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	stopCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		ticker := time.NewTicker(1 * time.Minute)
 		defer ticker.Stop()
 		for {
@@ -130,17 +164,28 @@ func main() {
 		}
 	}()
 
+	errCh := make(chan error, 1)
 	go func() {
 		log.Printf("XiaoyuPostHub v2 HTTP listening on %s (data=%s)", *httpAddr, *dataDir)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("HTTP 服务异常退出: %v", err)
+			errCh <- err
 		}
 	}()
 
-	<-stopCtx.Done()
+	var serveErr error
+	select {
+	case <-stopCtx.Done():
+	case serveErr = <-errCh:
+		stop()
+	}
+
 	log.Println("正在优雅关闭服务...")
 	shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutCtx)
+	wg.Wait()
 	_ = smtpSup.Close(shutCtx)
+	if serveErr != nil {
+		log.Fatalf("HTTP 服务异常退出: %v", serveErr)
+	}
 }

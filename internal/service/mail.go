@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
-	"net/mail"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,6 +20,7 @@ import (
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/perm"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/spf"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/store"
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/xph"
 )
 
 var validLocalPartRe = regexp.MustCompile(`^[a-zA-Z0-9._+-]{1,64}$`)
@@ -37,7 +38,7 @@ func (s *Service) VerifyRecipient(ctx context.Context, address string, declaredS
 	if !rt.MailEnabled() || !rt.Mail.ReceiveEnabled {
 		return mailin.Reject(450, "mail service disabled")
 	}
-	if len(s.Storage.List()) == 0 {
+	if !s.HasActiveStorage() {
 		return mailin.Reject(452, "no active storage backend configured")
 	}
 	addr, err := s.DB.GetMailAddress(ctx, address)
@@ -55,22 +56,27 @@ func (s *Service) VerifyRecipient(ctx context.Context, address string, declaredS
 	if err != nil || !perm.Has(g.Permissions, perm.MailAccess) {
 		return mailin.Reject(550, "mailbox access denied")
 	}
-	if gmList, err := s.DB.ListGroupMailDomains(ctx, g.Name); err == nil {
-		allowed := false
-		for _, gm := range gmList {
-			if gm.Domain == addr.Domain && gm.ReceiveEnabled {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			return mailin.Reject(450, "domain disabled for recipient group")
+	gmList, err := s.DB.ListGroupMailDomains(ctx, g.Name)
+	if err != nil {
+		return mailin.Reject(451, "temporary domain lookup error")
+	}
+	allowed := false
+	for _, gm := range gmList {
+		if gm.Domain == addr.Domain && gm.ReceiveEnabled {
+			allowed = true
+			break
 		}
 	}
+	if !allowed {
+		return mailin.Reject(450, "domain disabled for recipient group")
+	}
 	quotas, _ := s.DB.GetGroupQuotas(ctx, g.Name)
-	if limit, ok := quotas["mail_storage"]; ok && limit >= 0 && !perm.Has(g.Permissions, perm.BypassQuota) {
+	if limit, ok := quotas["mail_storage"]; ok && limit != nil && !perm.Has(g.Permissions, perm.BypassQuota) {
 		used, err := s.DB.UserMailStorageUsed(ctx, u.ID)
-		if err == nil && used+declaredSize > limit {
+		if err != nil {
+			return mailin.Reject(451, "temporary quota lookup error")
+		}
+		if used+declaredSize > *limit {
 			return mailin.Reject(452, "insufficient mail storage quota")
 		}
 	}
@@ -86,10 +92,7 @@ func (s *Service) CheckSender(ctx context.Context, remoteIP, helo, mailFrom stri
 	if domain == "" || ip == nil {
 		return "none", nil
 	}
-	res, err := spf.NewChecker(nil).Check(ctx, domain, ip)
-	if err != nil {
-		return "temperror", nil
-	}
+	res := spf.NewChecker(nil).Check(ctx, domain, ip)
 	return string(res), nil
 }
 
@@ -101,7 +104,6 @@ func (s *Service) Receive(ctx context.Context, env mailin.Envelope, raw io.Reade
 	parseTmp := filepath.Join(s.TempDir, "mail-"+store.NewID("mp"))
 	parsed, cleanup, err := mailparse.Parse(raw, parseTmp)
 	if err != nil {
-		cleanup()
 		_ = os.RemoveAll(parseTmp)
 		return mailin.Reject(554, "invalid RFC822 message")
 	}
@@ -135,23 +137,57 @@ func (s *Service) Receive(ctx context.Context, env mailin.Envelope, raw io.Reade
 		totalSize += pt.Size
 	}
 
-	// 按 RFC Message-ID 幂等去重
-	if parsed.MessageID != "" {
-		if existing, err := s.DB.FindMessageByRFCID(ctx, parsed.MessageID); err == nil {
-			for _, uid := range targetUsers {
-				_ = s.DB.EnsureMailboxDelivery(ctx, existing.ID, uid, existing.SizePlain)
+	// 仅对“当前收件用户自身是否已投递过同一 RFC Message-ID”做幂等去重，严禁跨用户复用避免邮件内容越权泄露，同时复核实际体积配额。
+	var eligibleUsers []int64
+	allDup := true
+	for _, uid := range targetUsers {
+		u, uerr := s.DB.GetUserByID(ctx, uid)
+		if uerr != nil || u.Status != store.UserEnabled {
+			allDup = false
+			continue
+		}
+		g, gerr := s.DB.GetUserGroup(ctx, u.GroupName)
+		if gerr != nil || !perm.Has(g.Permissions, perm.MailAccess) {
+			allDup = false
+			continue
+		}
+		if parsed.MessageID != "" {
+			if dup, derr := s.DB.HasUserReceivedRFCMessageID(ctx, uid, parsed.MessageID); derr == nil && dup {
+				continue
 			}
+		}
+		allDup = false
+		quotas, _ := s.DB.GetGroupQuotas(ctx, g.Name)
+		if limit, ok := quotas["mail_storage"]; ok && limit != nil && !perm.Has(g.Permissions, perm.BypassQuota) {
+			used, qerr := s.DB.UserMailStorageUsed(ctx, u.ID)
+			if qerr != nil || used+totalSize > *limit {
+				continue
+			}
+		}
+		eligibleUsers = append(eligibleUsers, uid)
+	}
+	if len(eligibleUsers) == 0 {
+		if allDup {
 			return nil
 		}
+		return mailin.Reject(452, "no eligible recipients within mail quota")
 	}
+	targetUsers = eligibleUsers
 
 	var parts []store.MailPart
+	var ingestedChecksums []string
+	cleanupIngested := func() {
+		for _, cs := range ingestedChecksums {
+			s.cleanupUnreferencedFile(ctx, cs)
+		}
+	}
 	seq := 0
 	if len(parsed.Text) > 0 {
 		f, err := s.ingestEncryptedBlob(ctx, 0, "", "", int64(len(parsed.Text)), bytes.NewReader(parsed.Text))
 		if err != nil {
 			return mailin.Reject(451, "storage unavailable")
 		}
+		ingestedChecksums = append(ingestedChecksums, f.Checksum)
 		parts = append(parts, store.MailPart{
 			Seq: seq, Kind: "body", FileName: "body.txt", ContentType: "text/plain; charset=utf-8",
 			SizePlain: f.SizePlain, FileChecksum: f.Checksum,
@@ -161,8 +197,10 @@ func (s *Service) Receive(ctx context.Context, env mailin.Envelope, raw io.Reade
 	if len(parsed.HTML) > 0 {
 		f, err := s.ingestEncryptedBlob(ctx, 0, "", "", int64(len(parsed.HTML)), bytes.NewReader(parsed.HTML))
 		if err != nil {
+			cleanupIngested()
 			return mailin.Reject(451, "storage unavailable")
 		}
+		ingestedChecksums = append(ingestedChecksums, f.Checksum)
 		parts = append(parts, store.MailPart{
 			Seq: seq, Kind: "body", FileName: "body.html", ContentType: "text/html; charset=utf-8",
 			SizePlain: f.SizePlain, FileChecksum: f.Checksum,
@@ -173,13 +211,16 @@ func (s *Service) Receive(ctx context.Context, env mailin.Envelope, raw io.Reade
 	for _, pt := range parsed.Parts {
 		fh, err := os.Open(pt.Path)
 		if err != nil {
+			cleanupIngested()
 			return mailin.Reject(451, "read part failed")
 		}
 		f, encErr := s.ingestEncryptedBlob(ctx, 0, "", "", pt.Size, fh)
 		_ = fh.Close()
 		if encErr != nil {
+			cleanupIngested()
 			return mailin.Reject(451, "storage unavailable")
 		}
+		ingestedChecksums = append(ingestedChecksums, f.Checksum)
 		kind := string(pt.Kind)
 		if kind == "" {
 			kind = "attachment"
@@ -221,6 +262,7 @@ func (s *Service) Receive(ctx context.Context, env mailin.Envelope, raw io.Reade
 		SPFResult:       env.SPFResult,
 	}
 	if _, err := s.DB.StoreInboundMailTx(ctx, msg, recips, parts, targetUsers); err != nil {
+		cleanupIngested()
 		return mailin.Reject(451, "store message failed")
 	}
 	return nil
@@ -230,7 +272,7 @@ func parseMailRecipients(raw, kind string, baseSeq int) []store.MailRecipient {
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
-	addrs, err := mail.ParseAddressList(raw)
+	addrs, err := mailparse.ParseAddressList(raw)
 	if err != nil {
 		return nil
 	}
@@ -265,14 +307,8 @@ func (s *Service) requireMailAccess(ctx context.Context, p Principal) error {
 	return p.requirePerm(perm.MailAccess)
 }
 
-func (s *Service) ListAvailableMailDomains(ctx context.Context, p Principal) ([]string, error) {
-	if err := s.requireMailAccess(ctx, p); err != nil {
-		return nil, err
-	}
-	if err := p.requireScope(auth.ScopeMailRead); err != nil {
-		return nil, err
-	}
-	gmList, err := s.DB.ListGroupMailDomains(ctx, p.Group.Name)
+func (s *Service) availableMailDomainsForGroup(ctx context.Context, groupName string) ([]string, error) {
+	gmList, err := s.DB.ListGroupMailDomains(ctx, groupName)
 	if err != nil {
 		return nil, err
 	}
@@ -283,6 +319,36 @@ func (s *Service) ListAvailableMailDomains(ctx context.Context, p Principal) ([]
 		}
 	}
 	return domains, nil
+}
+
+func (s *Service) ListAvailableMailDomains(ctx context.Context, p Principal) ([]string, error) {
+	if err := s.requireMailAccess(ctx, p); err != nil {
+		return nil, err
+	}
+	if err := p.requireScope(auth.ScopeMailRead); err != nil {
+		return nil, err
+	}
+	return s.availableMailDomainsForGroup(ctx, p.Group.Name)
+}
+
+func (s *Service) ListMyMailAddresses(ctx context.Context, p Principal) ([]store.MailAddress, error) {
+	if err := s.requireMailAccess(ctx, p); err != nil {
+		return nil, err
+	}
+	if err := p.requireScope(auth.ScopeMailRead); err != nil {
+		return nil, err
+	}
+	return s.DB.ListMailAddressesByUser(ctx, p.User.ID)
+}
+
+func (s *Service) ListMyUnbindRequests(ctx context.Context, p Principal) ([]store.MailUnbindRequest, error) {
+	if err := s.requireMailAccess(ctx, p); err != nil {
+		return nil, err
+	}
+	if err := p.requireScope(auth.ScopeMailRead); err != nil {
+		return nil, err
+	}
+	return s.DB.ListUnbindRequests(ctx, p.User.ID, "")
 }
 
 func (s *Service) BindMyMailAddress(ctx context.Context, p Principal, localPart, domain string) (store.MailAddress, error) {
@@ -297,7 +363,7 @@ func (s *Service) BindMyMailAddress(ctx context.Context, p Principal, localPart,
 	if !validLocalPartRe.MatchString(localPart) {
 		return store.MailAddress{}, fmt.Errorf("%w: 邮箱前缀不合法", ErrBadRequest)
 	}
-	allowed, err := s.ListAvailableMailDomains(ctx, p)
+	allowed, err := s.availableMailDomainsForGroup(ctx, p.Group.Name)
 	if err != nil {
 		return store.MailAddress{}, err
 	}
@@ -329,17 +395,34 @@ func (s *Service) RequestUnbindMail(ctx context.Context, p Principal, address, r
 	if err != nil || ma.UserID != p.User.ID {
 		return store.MailUnbindRequest{}, ErrNotFound
 	}
+	if pending, err := s.DB.HasPendingUnbindRequest(ctx, p.User.ID, ma.Address); err == nil && pending {
+		return store.MailUnbindRequest{}, fmt.Errorf("%w: 该地址已有待审核的解绑申请", ErrConflict)
+	}
 	return s.DB.CreateUnbindRequest(ctx, p.User.ID, ma.Address, reason)
 }
 
-func (s *Service) ListMyMailbox(ctx context.Context, p Principal, status string, starred, unread bool, query string, limit, offset int) ([]store.MailboxItem, int64, error) {
+func normalizeMailMessage(m *store.MailMessage) {
+	if s := mailparse.DecodeHeader(m.Subject); s != "" {
+		m.Subject = s
+	}
+	m.FromName, m.FromAddress = mailparse.DecodeFrom(m.FromName, m.FromAddress)
+}
+
+func (s *Service) ListMyMailbox(ctx context.Context, p Principal, status string, starred, unread bool, address, query string, limit, offset int) ([]store.MailboxItem, int64, error) {
 	if err := s.requireMailAccess(ctx, p); err != nil {
 		return nil, 0, err
 	}
 	if err := p.requireScope(auth.ScopeMailRead); err != nil {
 		return nil, 0, err
 	}
-	return s.DB.ListMailboxMessages(ctx, p.User.ID, status, starred, unread, query, limit, offset)
+	items, total, err := s.DB.ListMailboxMessages(ctx, p.User.ID, status, starred, unread, address, query, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	for i := range items {
+		normalizeMailMessage(&items[i].Message)
+	}
+	return items, total, nil
 }
 
 func (s *Service) GetMyMailDetail(ctx context.Context, p Principal, messageID string) (MailDetailView, error) {
@@ -358,6 +441,10 @@ func (s *Service) GetMyMailDetail(ctx context.Context, p Principal, messageID st
 		_ = s.DB.UpdateMailboxFlags(ctx, p.User.ID, messageID, &t, nil)
 		mb.IsRead = true
 	}
+	normalizeMailMessage(&mb.Message)
+	for i := range recips {
+		recips[i].Name, recips[i].Address = mailparse.DecodeFrom(recips[i].Name, recips[i].Address)
+	}
 	view := MailDetailView{Mailbox: mb, Recipients: recips, Parts: parts}
 	for _, pt := range parts {
 		if pt.Kind != "body" {
@@ -367,39 +454,73 @@ func (s *Service) GetMyMailDetail(ctx context.Context, p Principal, messageID st
 		if err != nil {
 			continue
 		}
-		if strings.Contains(pt.ContentType, "html") {
-			view.HTMLBody = string(plain)
+		ctLower := strings.ToLower(pt.ContentType)
+		_, params, _ := mime.ParseMediaType(pt.ContentType)
+		decoded := string(mailparse.DecodeCharsetBytes(plain, params["charset"]))
+		if strings.Contains(ctLower, "html") {
+			view.HTMLBody = decoded
 		} else {
-			view.TextBody = string(plain)
+			view.TextBody = decoded
 		}
 	}
 	return view, nil
 }
 
+const maxMailBodyReadBytes = 16 << 20
+
 func (s *Service) readDecryptedFileBytes(ctx context.Context, checksum string) ([]byte, error) {
 	f, err := s.DB.GetFile(ctx, checksum)
-	if err != nil || f.Status == store.FilePurged {
+	if err != nil || f.Status != store.FileNormal {
 		return nil, ErrNotFound
 	}
 	managed, err := s.Storage.Get(f.StorageID)
 	if err != nil {
 		return nil, ErrNoStorage
 	}
+	release, err := managed.AcquireDownload(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	dek, err := s.decryptFileDEK(f)
 	if err != nil {
 		return nil, err
 	}
 	hdr := buildFileHeader(f)
-	rc, err := xphSeekWhole(ctx, managed, f.ObjectKey, hdr, dek, f.SizePlain)
+	limit := f.SizePlain
+	if limit > maxMailBodyReadBytes {
+		limit = maxMailBodyReadBytes
+	}
+	rc, err := xph.DecryptSeek(ctx, func(octx context.Context, off, ln int64) (io.ReadCloser, error) {
+		orc, _, oerr := managed.Store.OpenRange(octx, f.ObjectKey, off, ln)
+		return orc, oerr
+	}, hdr, dek, 0, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
-	return io.ReadAll(rc)
+	return io.ReadAll(io.LimitReader(rc, maxMailBodyReadBytes))
 }
 
-func (s *Service) PrepareMailPartDelivery(ctx context.Context, p Principal, messageID string, partID int64, purpose store.Purpose, preferMode store.DeliveryMode, jwk *ClientRSAJWK) (DeliveryPlan, error) {
+func (s *Service) PrepareMailPartDelivery(ctx context.Context, p Principal, messageID string, partID int64, purpose store.Purpose, preferMode store.DeliveryMode, clientPublicKey string) (DeliveryPlan, error) {
 	if err := s.requireMailAccess(ctx, p); err != nil {
+		return DeliveryPlan{}, err
+	}
+	if purpose == store.PurposePreview {
+		if err := p.requirePerm(perm.Preview); err != nil {
+			return DeliveryPlan{}, err
+		}
+	} else {
+		purpose = store.PurposeDownload
+		if err := p.requirePerm(perm.Download); err != nil {
+			return DeliveryPlan{}, err
+		}
+	}
+	if err := p.requireScope(auth.ScopeMailRead); err != nil {
+		return DeliveryPlan{}, err
+	}
+	if err := p.requireScope(auth.ScopeDeliveryPlan); err != nil {
 		return DeliveryPlan{}, err
 	}
 	pt, err := s.DB.GetMailPartForUser(ctx, p.User.ID, messageID, partID)
@@ -412,8 +533,20 @@ func (s *Service) PrepareMailPartDelivery(ctx context.Context, p Principal, mess
 	}
 	return s.PrepareDelivery(ctx, p, DeliveryRequest{
 		File: f, FileName: pt.FileName, MimeType: pt.ContentType, Purpose: purpose,
-		OwnerUserID: p.User.ID, PreferMode: preferMode, ClientJWK: jwk,
+		OwnerUserID: p.User.ID, PreferMode: preferMode, ClientPublicKey: clientPublicKey,
 	})
+}
+
+func sanitizeAttachmentFileName(name string, partID int64) string {
+	s := strings.TrimSpace(strings.ReplaceAll(name, "\\", "/"))
+	if idx := strings.LastIndex(s, "/"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	s = strings.TrimSpace(s)
+	if s == "" || s == "." || s == ".." {
+		return fmt.Sprintf("attachment-%d.bin", partID)
+	}
+	return s
 }
 
 func (s *Service) SaveMailPartToDrive(ctx context.Context, p Principal, messageID string, partID int64, parentPath, conflict string) (store.UserNode, error) {
@@ -423,12 +556,22 @@ func (s *Service) SaveMailPartToDrive(ctx context.Context, p Principal, messageI
 	if err := p.requirePerm(perm.ManageOwnNodes); err != nil {
 		return store.UserNode{}, err
 	}
+	if err := p.requireScope(auth.ScopeMailRead); err != nil {
+		return store.UserNode{}, err
+	}
 	if err := p.requireScope(auth.ScopeFSWrite); err != nil {
 		return store.UserNode{}, err
 	}
 	pt, err := s.DB.GetMailPartForUser(ctx, p.User.ID, messageID, partID)
 	if err != nil {
 		return store.UserNode{}, ErrNotFound
+	}
+	f, err := s.DB.GetFile(ctx, pt.FileChecksum)
+	if err != nil || f.Status == store.FilePurged {
+		return store.UserNode{}, ErrNotFound
+	}
+	if f.Status == store.FileDisabled {
+		return store.UserNode{}, ErrDisabled
 	}
 	if err := s.checkUserStorageQuota(ctx, p, pt.SizePlain); err != nil {
 		return store.UserNode{}, err
@@ -437,16 +580,20 @@ func (s *Service) SaveMailPartToDrive(ctx context.Context, p Principal, messageI
 	if err != nil {
 		return store.UserNode{}, err
 	}
-	fileName := pt.FileName
-	if fileName == "" {
-		fileName = fmt.Sprintf("attachment-%d.bin", pt.ID)
-	}
+	fileName := sanitizeAttachmentFileName(pt.FileName, pt.ID)
 	target, overwrite, err := s.resolveUniqueTargetPath(ctx, p.User.ID, parent, fileName, conflict)
 	if err != nil {
 		return store.UserNode{}, err
 	}
 	rt := s.Settings.Runtime(ctx)
-	return s.DB.PutFileNode(ctx, p.User.ID, target, pt.FileChecksum, pt.SizePlain, overwrite, rt.Archive.RetentionDays)
+	node, err := s.DB.PutFileNode(ctx, p.User.ID, target, pt.FileChecksum, pt.SizePlain, overwrite, rt.Archive.RetentionDays)
+	if errors.Is(err, store.ErrConflict) {
+		return store.UserNode{}, ErrConflict
+	}
+	if err != nil {
+		return store.UserNode{}, err
+	}
+	return p.mapNodeForCaller(node), nil
 }
 
 func (s *Service) UpdateMyMailboxFlags(ctx context.Context, p Principal, messageID string, isRead, isStarred *bool, status *string) error {

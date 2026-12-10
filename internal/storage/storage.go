@@ -1,4 +1,4 @@
-// Package storage 提供统一的多存储池抽象、本地目录驱动、纯标准库腾讯云 COS 驱动及热更新注册表。
+// Package storage 提供统一的多存储池抽象、本地目录驱动、可扩展对象存储驱动注册表及热更新池注册表。
 package storage
 
 import (
@@ -17,9 +17,43 @@ import (
 type Driver string
 
 const (
-	DriverLocal Driver = "local"
-	DriverCOS   Driver = "cos"
+	DriverLocal  Driver = "local"
+	DriverObject Driver = "object"
 )
+
+// ObjectProvider 标识具体的对象存储服务商实现。
+type ObjectProvider string
+
+const (
+	ProviderCOS ObjectProvider = "cos"
+)
+
+// ObjectProviderInfo 描述一个已注册的对象存储实现元数据（供前端/运维动态渲染下拉）。
+type ObjectProviderInfo struct {
+	ID          ObjectProvider `json:"id"`
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+}
+
+var staticObjectProviders = []ObjectProviderInfo{
+	{
+		ID:          ProviderCOS,
+		Name:        "腾讯云 COS",
+		Description: "腾讯云对象存储（支持内网直连与公网预签名直发）",
+	},
+}
+
+// ListObjectProviders 返回内置支持的所有对象存储实现。
+func ListObjectProviders() []ObjectProviderInfo {
+	out := make([]ObjectProviderInfo, len(staticObjectProviders))
+	copy(out, staticObjectProviders)
+	return out
+}
+
+// HasObjectProvider 检查指定对象存储实现是否受支持。
+func HasObjectProvider(id ObjectProvider) bool {
+	return ObjectProvider(strings.ToLower(strings.TrimSpace(string(id)))) == ProviderCOS
+}
 
 // Status 标识存储池的运行状态。
 type Status string
@@ -66,7 +100,6 @@ var (
 	ErrNotFound             = errors.New("storage: 对象不存在")
 	ErrNoAvailableStorage   = errors.New("storage: 没有可用的写入存储池")
 	ErrStorageQuotaExceeded = errors.New("storage: 存储池剩余空间不足")
-	ErrStorageNotWritable   = errors.New("storage: 存储池当前不可写入")
 	ErrStorageDisabled      = errors.New("storage: 存储池已停用")
 	ErrPresignUnsupported   = errors.New("storage: 该存储池未启用公网预签名直链")
 	ErrInvalidConfig        = errors.New("storage: 存储配置无效")
@@ -80,10 +113,11 @@ type LocalConfig struct {
 	ReserveFreeBytes int64  `json:"reserveFreeBytes,omitempty"`
 }
 
-// COSConfig 是腾讯云 COS 原生驱动配置。
-type COSConfig struct {
-	SecretID              string          `json:"secretId"`
-	SecretKey             string          `json:"secretKey"`
+// ObjectConfig 描述通用对象存储配置，并通过 Provider 指定具体实现。
+type ObjectConfig struct {
+	Provider              ObjectProvider  `json:"provider"`
+	AccessKeyID           string          `json:"accessKeyId"`
+	AccessKeySecret       string          `json:"accessKeySecret"`
 	Bucket                string          `json:"bucket"`
 	Region                string          `json:"region"`
 	Prefix                string          `json:"prefix,omitempty"`
@@ -102,14 +136,14 @@ type BackendConfig struct {
 	Status              Status         `json:"status"`
 	IsDefault           bool           `json:"isDefault"`
 	Priority            int            `json:"priority"`
-	QuotaBytes          int64          `json:"quotaBytes"`
-	MaxFileBytes        int64          `json:"maxFileBytes"`
+	QuotaBytes          *int64         `json:"quotaBytes"`
+	MaxFileBytes        *int64         `json:"maxFileBytes"`
 	UploadChunkBytes    int64          `json:"uploadChunkBytes"`
 	UploadConcurrency   int            `json:"uploadConcurrency"`
 	DownloadConcurrency int            `json:"downloadConcurrency"`
 	DeliveryPolicy      DeliveryPolicy `json:"deliveryPolicy"`
 	Local               *LocalConfig   `json:"local,omitempty"`
-	COS                 *COSConfig     `json:"cos,omitempty"`
+	Object              *ObjectConfig  `json:"object,omitempty"`
 }
 
 // NormalizeDefaults 填充缺省参数并裁剪空白。
@@ -134,29 +168,56 @@ func (c *BackendConfig) NormalizeDefaults() {
 	if c.Local != nil {
 		c.Local.RootDir = strings.TrimSpace(c.Local.RootDir)
 	}
-	if c.COS != nil {
-		c.COS.SecretID = strings.TrimSpace(c.COS.SecretID)
-		c.COS.SecretKey = strings.TrimSpace(c.COS.SecretKey)
-		c.COS.Bucket = strings.TrimSpace(c.COS.Bucket)
-		c.COS.Region = strings.TrimSpace(c.COS.Region)
-		c.COS.Prefix = strings.Trim(strings.TrimSpace(c.COS.Prefix), "/")
-		c.COS.EndpointInternal = strings.TrimRight(strings.TrimSpace(c.COS.EndpointInternal), "/")
-		c.COS.EndpointPublic = strings.TrimRight(strings.TrimSpace(c.COS.EndpointPublic), "/")
-		if c.COS.ServerFetchMode == "" {
-			if c.COS.EndpointInternal != "" {
-				c.COS.ServerFetchMode = FetchInternal
+	if c.Object != nil {
+		c.Object.Provider = ObjectProvider(strings.ToLower(strings.TrimSpace(string(c.Object.Provider))))
+		if c.Object.Provider == "" {
+			c.Object.Provider = ProviderCOS
+		}
+		c.Object.AccessKeyID = strings.TrimSpace(c.Object.AccessKeyID)
+		c.Object.AccessKeySecret = strings.TrimSpace(c.Object.AccessKeySecret)
+		c.Object.Bucket = strings.TrimSpace(c.Object.Bucket)
+		c.Object.Region = strings.TrimSpace(c.Object.Region)
+		c.Object.Prefix = strings.Trim(strings.TrimSpace(c.Object.Prefix), "/")
+		c.Object.EndpointInternal = strings.TrimRight(strings.TrimSpace(c.Object.EndpointInternal), "/")
+		c.Object.EndpointPublic = strings.TrimRight(strings.TrimSpace(c.Object.EndpointPublic), "/")
+		if c.Object.ServerFetchMode == "" {
+			if c.Object.EndpointInternal != "" {
+				c.Object.ServerFetchMode = FetchInternal
 			} else {
-				c.COS.ServerFetchMode = FetchPublic
+				c.Object.ServerFetchMode = FetchPublic
 			}
 		}
-		if c.COS.PresignTTLSeconds <= 0 {
-			c.COS.PresignTTLSeconds = DefaultPresignTTLSeconds
+		if c.Object.PresignTTLSeconds <= 0 {
+			c.Object.PresignTTLSeconds = DefaultPresignTTLSeconds
 		}
 	}
 }
 
+// Clone 返回深拷贝，避免调用方修改配置指针影响运行时存储实例。
+func (c BackendConfig) Clone() BackendConfig {
+	cp := c
+	if c.QuotaBytes != nil {
+		v := *c.QuotaBytes
+		cp.QuotaBytes = &v
+	}
+	if c.MaxFileBytes != nil {
+		v := *c.MaxFileBytes
+		cp.MaxFileBytes = &v
+	}
+	if c.Local != nil {
+		lv := *c.Local
+		cp.Local = &lv
+	}
+	if c.Object != nil {
+		ov := *c.Object
+		cp.Object = &ov
+	}
+	return cp
+}
+
 // Validate 校验存储池配置合法性。
 func (c BackendConfig) Validate() error {
+	c = c.Clone()
 	c.NormalizeDefaults()
 	if c.Name == "" {
 		return fmt.Errorf("%w: 存储池名称不能为空", ErrInvalidConfig)
@@ -171,8 +232,11 @@ func (c BackendConfig) Validate() error {
 	default:
 		return fmt.Errorf("%w: 不支持的交付策略 %q", ErrInvalidConfig, c.DeliveryPolicy)
 	}
-	if c.QuotaBytes < 0 || c.MaxFileBytes < 0 {
-		return fmt.Errorf("%w: 容量上限不得为负", ErrInvalidConfig)
+	if c.QuotaBytes != nil && *c.QuotaBytes <= 0 {
+		return fmt.Errorf("%w: 存储容量上限必须大于 0，不限制请留空(null)", ErrInvalidConfig)
+	}
+	if c.MaxFileBytes != nil && *c.MaxFileBytes <= 0 {
+		return fmt.Errorf("%w: 单文件大小上限必须大于 0，不限制请留空(null)", ErrInvalidConfig)
 	}
 	if c.UploadChunkBytes < MinUploadChunkBytes || c.UploadChunkBytes > MaxUploadChunkBytes {
 		return fmt.Errorf("%w: 分片大小必须在 1 MiB 到 128 MiB 之间", ErrInvalidConfig)
@@ -192,32 +256,35 @@ func (c BackendConfig) Validate() error {
 		if c.Local.ReserveFreeBytes < 0 {
 			return fmt.Errorf("%w: reserveFreeBytes 不得为负", ErrInvalidConfig)
 		}
-	case DriverCOS:
-		if c.COS == nil {
-			return fmt.Errorf("%w: cos 驱动缺少配置块", ErrInvalidConfig)
+	case DriverObject:
+		if c.Object == nil {
+			return fmt.Errorf("%w: object 驱动缺少配置块", ErrInvalidConfig)
 		}
-		if c.COS.SecretID == "" || c.COS.SecretKey == "" {
-			return fmt.Errorf("%w: cos 驱动必须填写 secretId 与 secretKey", ErrInvalidConfig)
+		if !HasObjectProvider(c.Object.Provider) {
+			return fmt.Errorf("%w: 不支持的对象存储实现 %q", ErrInvalidConfig, c.Object.Provider)
 		}
-		if c.COS.Bucket == "" || c.COS.Region == "" {
-			return fmt.Errorf("%w: cos 驱动必须填写 bucket 与 region", ErrInvalidConfig)
+		if c.Object.AccessKeyID == "" || c.Object.AccessKeySecret == "" {
+			return fmt.Errorf("%w: object 驱动必须填写 accessKeyId 与 accessKeySecret", ErrInvalidConfig)
 		}
-		if c.COS.EndpointInternal == "" && c.COS.EndpointPublic == "" {
-			return fmt.Errorf("%w: cos 驱动至少需要配置内网或公网端点之一", ErrInvalidConfig)
+		if c.Object.Bucket == "" || c.Object.Region == "" {
+			return fmt.Errorf("%w: object 驱动必须填写 bucket 与 region", ErrInvalidConfig)
 		}
-		switch c.COS.ServerFetchMode {
+		if c.Object.EndpointInternal == "" && c.Object.EndpointPublic == "" {
+			return fmt.Errorf("%w: object 驱动至少需要配置内网或公网端点之一", ErrInvalidConfig)
+		}
+		switch c.Object.ServerFetchMode {
 		case FetchInternal:
-			if c.COS.EndpointInternal == "" {
+			if c.Object.EndpointInternal == "" {
 				return fmt.Errorf("%w: serverFetchMode=internal 时必须填写 endpointInternal", ErrInvalidConfig)
 			}
 		case FetchPublic:
-			if c.COS.EndpointPublic == "" {
+			if c.Object.EndpointPublic == "" {
 				return fmt.Errorf("%w: serverFetchMode=public 时必须填写 endpointPublic", ErrInvalidConfig)
 			}
 		default:
-			return fmt.Errorf("%w: 无效的 serverFetchMode %q", ErrInvalidConfig, c.COS.ServerFetchMode)
+			return fmt.Errorf("%w: 无效的 serverFetchMode %q", ErrInvalidConfig, c.Object.ServerFetchMode)
 		}
-		if c.COS.DirectDownloadEnabled && c.COS.EndpointPublic == "" {
+		if c.Object.DirectDownloadEnabled && c.Object.EndpointPublic == "" {
 			return fmt.Errorf("%w: 启用公网直连下载必须配置 endpointPublic", ErrInvalidConfig)
 		}
 	default:
@@ -239,7 +306,7 @@ func (c BackendConfig) EffectiveDeliveryPolicy() DeliveryPolicy {
 
 // CanPresign 判断该存储池是否支持签发浏览器直连下载 URL。
 func (c BackendConfig) CanPresign() bool {
-	return c.Driver == DriverCOS && c.COS != nil && c.COS.DirectDownloadEnabled && strings.TrimSpace(c.COS.EndpointPublic) != ""
+	return c.Driver == DriverObject && c.Object != nil && c.Object.DirectDownloadEnabled && strings.TrimSpace(c.Object.EndpointPublic) != ""
 }
 
 // NewStore 根据配置构造具体的 BlobStore 实例。
@@ -251,8 +318,13 @@ func NewStore(cfg BackendConfig) (BlobStore, error) {
 	switch cfg.Driver {
 	case DriverLocal:
 		return NewLocalStore(*cfg.Local)
-	case DriverCOS:
-		return NewCOSStore(*cfg.COS, cfg.UploadChunkBytes, cfg.UploadConcurrency)
+	case DriverObject:
+		switch ObjectProvider(strings.ToLower(strings.TrimSpace(string(cfg.Object.Provider)))) {
+		case ProviderCOS:
+			return NewCOSStore(*cfg.Object, cfg.UploadChunkBytes, cfg.UploadConcurrency)
+		default:
+			return nil, fmt.Errorf("%w: 不支持的对象存储实现 %q", ErrInvalidConfig, cfg.Object.Provider)
+		}
 	default:
 		return nil, fmt.Errorf("%w: %s", ErrInvalidConfig, cfg.Driver)
 	}
@@ -281,7 +353,6 @@ type ObjectInfo struct {
 type PresignOptions struct {
 	FileName    string
 	ContentType string
-	Inline      bool
 }
 
 // BlobStore 是全系统统一的存储后端接口。

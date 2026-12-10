@@ -23,9 +23,9 @@ type CreateShareRequest struct {
 	AccessMode   string `json:"accessMode"`
 	Password     string `json:"password"`
 	MarkdownBody string `json:"markdownBody"`
-	MaxViews     int64  `json:"maxViews"`
-	MaxDownloads int64  `json:"maxDownloads"`
-	ExpiresInSec int64  `json:"expiresInSec"`
+	MaxViews     *int64 `json:"maxViews"`
+	MaxDownloads *int64 `json:"maxDownloads"`
+	ExpiresInSec *int64 `json:"expiresInSec"`
 }
 
 type SharePublicMeta struct {
@@ -36,7 +36,8 @@ type SharePublicMeta struct {
 	AccessMode   string `json:"accessMode"`
 	RequiresAuth bool   `json:"requiresAuth"`
 	MarkdownBody string `json:"markdownBody,omitempty"`
-	ExpiresAt    int64  `json:"expiresAt"`
+	MaxDownloads *int64 `json:"maxDownloads"`
+	ExpiresAt    *int64 `json:"expiresAt"`
 	Views        int64  `json:"views"`
 	Downloads    int64  `json:"downloads"`
 }
@@ -51,15 +52,8 @@ func (s *Service) CreateShare(ctx context.Context, p Principal, req CreateShareR
 	if err := p.requireScope(auth.ScopeShareWrite); err != nil {
 		return store.Share{}, err
 	}
-	norm, err := p.resolveWorkspacePath(req.RootPath)
+	kind, norm, name, err := s.resolveShareRootNode(ctx, p, req.RootPath)
 	if err != nil {
-		return store.Share{}, err
-	}
-	node, err := s.DB.GetNode(ctx, p.User.ID, norm)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return store.Share{}, ErrNotFound
-		}
 		return store.Share{}, err
 	}
 	mode := req.AccessMode
@@ -79,32 +73,426 @@ func (s *Service) CreateShare(ctx context.Context, p Principal, req CreateShareR
 			return store.Share{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
 		}
 	}
+	if req.MaxViews != nil && *req.MaxViews <= 0 {
+		return store.Share{}, fmt.Errorf("%w: maxViews 必须大于 0（不限制请留空）", ErrBadRequest)
+	}
+	if req.MaxDownloads != nil && *req.MaxDownloads <= 0 {
+		return store.Share{}, fmt.Errorf("%w: maxDownloads 必须大于 0（不限制请留空）", ErrBadRequest)
+	}
+	if req.ExpiresInSec != nil && *req.ExpiresInSec <= 0 {
+		return store.Share{}, fmt.Errorf("%w: expiresInSec 必须大于 0（永不过期请留空）", ErrBadRequest)
+	}
 	rt := s.Settings.Runtime(ctx)
 	if rt.Share.MarkdownMaxChars > 0 && len([]rune(req.MarkdownBody)) > rt.Share.MarkdownMaxChars {
 		return store.Share{}, fmt.Errorf("%w: 分享说明超出字符上限", ErrBadRequest)
 	}
-	kind := "file"
-	if node.NodeType == store.NodeFolder {
-		kind = "folder"
-	}
-	exp := int64(0)
-	if req.ExpiresInSec > 0 {
-		exp = time.Now().Unix() + req.ExpiresInSec
+	var exp *int64
+	if req.ExpiresInSec != nil {
+		exp = store.Int64Ptr(time.Now().Unix() + *req.ExpiresInSec)
 	}
 	sharerName := p.User.DisplayName
 	if sharerName == "" {
 		sharerName = p.User.Account
 	}
 	return s.DB.CreateShare(ctx, store.Share{
-		UserID: p.User.ID, SharerName: sharerName, Kind: kind, RootPath: norm, Name: node.Name,
+		UserID: p.User.ID, SharerName: sharerName, Kind: kind, RootPath: norm, Name: name,
 		AccessMode: mode, PasswordHash: passHash, MarkdownBody: req.MarkdownBody,
 		MaxViews: req.MaxViews, MaxDownloads: req.MaxDownloads, Status: 1, ExpiresAt: exp,
 	})
 }
 
+func (s *Service) resolveShareRootNode(ctx context.Context, p Principal, rawPath string) (kind, normPath, name string, err error) {
+	norm, err := p.resolveWorkspacePath(rawPath)
+	if err != nil {
+		return "", "", "", err
+	}
+	node, err := s.DB.GetNode(ctx, p.User.ID, norm)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return "", "", "", ErrNotFound
+		}
+		return "", "", "", err
+	}
+	kind = "file"
+	if node.NodeType == store.NodeFolder {
+		kind = "folder"
+	}
+	return kind, norm, node.Name, nil
+}
+
+func (s *Service) ListShares(ctx context.Context, p Principal) ([]store.Share, error) {
+	if p.IsGuest {
+		return nil, ErrUnauthorized
+	}
+	if err := p.requirePerm(perm.Share); err != nil {
+		return nil, err
+	}
+	if err := p.requireScope(auth.ScopeFSRead); err != nil {
+		return nil, err
+	}
+	items, err := s.DB.ListSharesByUser(ctx, p.User.ID)
+	if err != nil {
+		return nil, err
+	}
+	if p.hasScopedWorkspace() {
+		filtered := make([]store.Share, 0, len(items))
+		for _, it := range items {
+			if vpath.IsAncestor(p.Workspace, it.RootPath) {
+				filtered = append(filtered, it)
+			}
+		}
+		return filtered, nil
+	}
+	return items, nil
+}
+
+func (s *Service) GetOwnedShare(ctx context.Context, p Principal, id string) (store.Share, error) {
+	if p.IsGuest {
+		return store.Share{}, ErrUnauthorized
+	}
+	if err := p.requirePerm(perm.Share); err != nil {
+		return store.Share{}, err
+	}
+	if err := p.requireScope(auth.ScopeFSRead); err != nil {
+		return store.Share{}, err
+	}
+	sh, err := s.DB.GetShare(ctx, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.Share{}, ErrNotFound
+		}
+		return store.Share{}, err
+	}
+	isAdminOverride := p.APIKeyID == "" && p.HasPerm(perm.AdminFiles)
+	if sh.UserID != p.User.ID && !isAdminOverride {
+		return store.Share{}, ErrForbidden
+	}
+	if sh.UserID == p.User.ID {
+		if err := p.allowsAbsolutePath(sh.RootPath); err != nil {
+			return store.Share{}, err
+		}
+	}
+	return sh, nil
+}
+
+type UpdateShareInput struct {
+	RootPath        *string
+	AccessMode      *string
+	Password        *string
+	MarkdownBody    *string
+	MaxViews        *int64
+	ClearMaxViews   bool
+	MaxDownloads    *int64
+	ClearMaxDown    bool
+	Status          *int
+	ExpiresInSec    *int64
+	ClearExpiration bool
+	ExpectUpdatedAt int64
+}
+
+func (s *Service) UpdateShare(ctx context.Context, p Principal, id string, in UpdateShareInput) (store.Share, error) {
+	if p.IsGuest {
+		return store.Share{}, ErrUnauthorized
+	}
+	if err := p.requirePerm(perm.Share); err != nil {
+		return store.Share{}, err
+	}
+	if err := p.requireScope(auth.ScopeShareWrite); err != nil {
+		return store.Share{}, err
+	}
+	sh, err := s.DB.GetShare(ctx, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.Share{}, ErrNotFound
+		}
+		return store.Share{}, err
+	}
+	if sh.UserID != p.User.ID {
+		return store.Share{}, ErrForbidden
+	}
+	if err := p.allowsAbsolutePath(sh.RootPath); err != nil {
+		return store.Share{}, err
+	}
+	if in.ExpectUpdatedAt > 0 && sh.UpdatedAt != in.ExpectUpdatedAt {
+		return store.Share{}, ErrConflict
+	}
+	if in.RootPath != nil {
+		kind, normPath, name, err := s.resolveShareRootNode(ctx, p, *in.RootPath)
+		if err != nil {
+			return store.Share{}, err
+		}
+		sh.Kind = kind
+		sh.RootPath = normPath
+		sh.Name = name
+	}
+	if in.AccessMode != nil {
+		m := *in.AccessMode
+		if m != "public" && m != "password" && m != "login" && m != "restricted" {
+			return store.Share{}, fmt.Errorf("%w: 不支持的分享访问模式", ErrBadRequest)
+		}
+		sh.AccessMode = m
+		if m != "password" {
+			sh.PasswordHash = ""
+		}
+	}
+	if in.Password != nil && *in.Password != "" {
+		hash, err := auth.HashSharePassword(*in.Password)
+		if err != nil {
+			return store.Share{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
+		}
+		sh.PasswordHash = hash
+	}
+	if sh.AccessMode != "password" {
+		sh.PasswordHash = ""
+	}
+	if sh.AccessMode == "password" && sh.PasswordHash == "" {
+		return store.Share{}, fmt.Errorf("%w: 密码分享需设置不少于 4 位的访问密码", ErrBadRequest)
+	}
+	if in.MarkdownBody != nil {
+		rt := s.Settings.Runtime(ctx)
+		if rt.Share.MarkdownMaxChars > 0 && len([]rune(*in.MarkdownBody)) > rt.Share.MarkdownMaxChars {
+			return store.Share{}, fmt.Errorf("%w: 分享说明超出字符上限", ErrBadRequest)
+		}
+		sh.MarkdownBody = *in.MarkdownBody
+	}
+	if in.ClearMaxViews {
+		sh.MaxViews = nil
+	} else if in.MaxViews != nil {
+		if *in.MaxViews <= 0 {
+			return store.Share{}, fmt.Errorf("%w: maxViews 必须大于 0（不限制请留空）", ErrBadRequest)
+		}
+		sh.MaxViews = in.MaxViews
+	}
+	if in.ClearMaxDown {
+		sh.MaxDownloads = nil
+	} else if in.MaxDownloads != nil {
+		if *in.MaxDownloads <= 0 {
+			return store.Share{}, fmt.Errorf("%w: maxDownloads 必须大于 0（不限制请留空）", ErrBadRequest)
+		}
+		sh.MaxDownloads = in.MaxDownloads
+	}
+	if in.Status != nil {
+		if *in.Status != 0 && *in.Status != 1 {
+			return store.Share{}, fmt.Errorf("%w: 非法分享状态", ErrBadRequest)
+		}
+		sh.Status = *in.Status
+	}
+	if in.ClearExpiration {
+		sh.ExpiresAt = nil
+	} else if in.ExpiresInSec != nil {
+		if *in.ExpiresInSec <= 0 {
+			return store.Share{}, fmt.Errorf("%w: expiresInSec 必须大于 0（永不过期请留空）", ErrBadRequest)
+		}
+		sh.ExpiresAt = store.Int64Ptr(time.Now().Unix() + *in.ExpiresInSec)
+	}
+	if err := s.DB.UpdateShare(ctx, sh); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.Share{}, ErrNotFound
+		}
+		return store.Share{}, err
+	}
+	return sh, nil
+}
+
+func (s *Service) DeleteShare(ctx context.Context, p Principal, id string) error {
+	if p.IsGuest {
+		return ErrUnauthorized
+	}
+	if err := p.requirePerm(perm.Share); err != nil {
+		return err
+	}
+	if err := p.requireScope(auth.ScopeShareWrite); err != nil {
+		return err
+	}
+	sh, err := s.DB.GetShare(ctx, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if sh.UserID != p.User.ID {
+		return ErrForbidden
+	}
+	if err := p.allowsAbsolutePath(sh.RootPath); err != nil {
+		return err
+	}
+	return s.DB.DeleteShare(ctx, p.User.ID, id)
+}
+
+func (s *Service) ListShareAccesses(ctx context.Context, p Principal, id string, limit int) ([]store.ShareAccess, error) {
+	if _, err := s.GetOwnedShare(ctx, p, id); err != nil {
+		return nil, err
+	}
+	return s.DB.ListShareAccesses(ctx, id, limit)
+}
+
+func (s *Service) ListPickupCodesByShare(ctx context.Context, p Principal, shareID string) ([]store.PickupCode, error) {
+	if _, err := s.GetOwnedShare(ctx, p, shareID); err != nil {
+		return nil, err
+	}
+	return s.DB.ListPickupCodesByShare(ctx, shareID)
+}
+
+func (s *Service) DeletePickupCode(ctx context.Context, p Principal, code string) error {
+	if p.IsGuest {
+		return ErrUnauthorized
+	}
+	if err := p.requirePerm(perm.Pickup); err != nil {
+		return err
+	}
+	if err := p.requireScope(auth.ScopeShareWrite); err != nil {
+		return err
+	}
+	pc, err := s.DB.GetPickupCode(ctx, strings.TrimSpace(code))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if pc.UserID != p.User.ID {
+		return ErrNotFound
+	}
+	if sh, serr := s.DB.GetShare(ctx, pc.ShareID); serr == nil {
+		if err := p.allowsAbsolutePath(sh.RootPath); err != nil {
+			return err
+		}
+	}
+	err = s.DB.DeletePickupCode(ctx, p.User.ID, pc.Code)
+	if errors.Is(err, store.ErrNotFound) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *Service) ListDirectLinks(ctx context.Context, p Principal) ([]store.DirectLink, error) {
+	if p.IsGuest {
+		return nil, ErrUnauthorized
+	}
+	if err := p.requirePerm(perm.DirectLink); err != nil {
+		return nil, err
+	}
+	if err := p.requireScope(auth.ScopeFSRead); err != nil {
+		return nil, err
+	}
+	items, err := s.DB.ListDirectLinksByUser(ctx, p.User.ID)
+	if err != nil {
+		return nil, err
+	}
+	if p.hasScopedWorkspace() {
+		filtered := make([]store.DirectLink, 0, len(items))
+		for _, it := range items {
+			if vpath.IsAncestor(p.Workspace, it.LogicalPath) {
+				filtered = append(filtered, it)
+			}
+		}
+		return filtered, nil
+	}
+	return items, nil
+}
+
+func (s *Service) ListDirectLinksByChecksums(ctx context.Context, p Principal, checksums []string) ([]store.DirectLink, error) {
+	if p.IsGuest {
+		return nil, ErrUnauthorized
+	}
+	if err := p.requirePerm(perm.DirectLink); err != nil {
+		return nil, err
+	}
+	if err := p.requireScope(auth.ScopeFSRead); err != nil {
+		return nil, err
+	}
+	items, err := s.DB.ListDirectLinksByChecksums(ctx, p.User.ID, checksums)
+	if err != nil {
+		return nil, err
+	}
+	if p.hasScopedWorkspace() {
+		filtered := make([]store.DirectLink, 0, len(items))
+		for _, it := range items {
+			if vpath.IsAncestor(p.Workspace, it.LogicalPath) {
+				filtered = append(filtered, it)
+			}
+		}
+		return filtered, nil
+	}
+	return items, nil
+}
+
+func (s *Service) GetDirectLinkForCaller(ctx context.Context, p Principal, idOrToken string) (store.DirectLink, error) {
+	if p.IsGuest {
+		return store.DirectLink{}, ErrUnauthorized
+	}
+	if err := p.requirePerm(perm.DirectLink); err != nil {
+		return store.DirectLink{}, err
+	}
+	if err := p.requireScope(auth.ScopeFSRead); err != nil {
+		return store.DirectLink{}, err
+	}
+	dl, err := s.DB.GetDirectLinkByIDOrToken(ctx, p.User.ID, strings.TrimSpace(idOrToken))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.DirectLink{}, ErrNotFound
+		}
+		return store.DirectLink{}, err
+	}
+	if err := p.allowsAbsolutePath(dl.LogicalPath); err != nil {
+		return store.DirectLink{}, err
+	}
+	return dl, nil
+}
+
+func (s *Service) DescribeDirectLinkTarget(ctx context.Context, dl store.DirectLink) (sizePlain int64, available bool) {
+	f, err := s.DB.GetFile(ctx, dl.FileChecksum)
+	if err != nil {
+		return 0, false
+	}
+	if f.Status != store.FileNormal {
+		return f.SizePlain, false
+	}
+	node, err := s.DB.GetNode(ctx, dl.UserID, dl.LogicalPath)
+	available = err == nil && node.NodeType == store.NodeFile && node.FileChecksum == dl.FileChecksum
+	return f.SizePlain, available
+}
+
+func (s *Service) HasEncryptionReady() bool {
+	return s.hasAnyKEK()
+}
+
+func (s *Service) HasActiveStorage() bool {
+	for _, p := range s.Storage.List() {
+		if p.Status == "active" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) DeleteDirectLink(ctx context.Context, p Principal, id string) error {
+	if p.IsGuest {
+		return ErrUnauthorized
+	}
+	if err := p.requirePerm(perm.DirectLink); err != nil {
+		return err
+	}
+	if err := p.requireScope(auth.ScopeDirectWrite); err != nil {
+		return err
+	}
+	dl, err := s.DB.GetDirectLinkByIDOrToken(ctx, p.User.ID, strings.TrimSpace(id))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if err := p.allowsAbsolutePath(dl.LogicalPath); err != nil {
+		return err
+	}
+	return s.DB.DeleteDirectLink(ctx, p.User.ID, dl.ID)
+}
+
 func (s *Service) validateShareAccess(sh store.Share, p Principal, password string, byPickup bool) error {
 	now := time.Now().Unix()
-	if sh.Status != 1 || (sh.ExpiresAt > 0 && sh.ExpiresAt <= now) {
+	if sh.Status != 1 || (sh.ExpiresAt != nil && *sh.ExpiresAt <= now) {
 		return ErrNotFound
 	}
 	switch sh.AccessMode {
@@ -113,12 +501,25 @@ func (s *Service) validateShareAccess(sh store.Share, p Principal, password stri
 			return ErrUnauthorized
 		}
 	case "restricted":
-		if p.IsGuest || (p.User.ID != sh.UserID && !p.HasPerm(perm.AdminFiles)) {
+		isAdminOverride := p.APIKeyID == "" && p.HasPerm(perm.AdminFiles)
+		if p.IsGuest || (p.User.ID != sh.UserID && !isAdminOverride) {
 			return ErrForbidden
 		}
 	case "password":
-		if !byPickup && p.User.ID != sh.UserID && !auth.VerifyPassword(sh.PasswordHash, password) {
-			return fmt.Errorf("%w: 访问密码错误", ErrForbidden)
+		if !byPickup && p.User.ID != sh.UserID {
+			if password == "" {
+				return fmt.Errorf("%w: 需要访问密码", ErrForbidden)
+			}
+			tKey := fmt.Sprintf("share|%s|%s", sh.ID, ipPrefixOf(p.IP))
+			tNow := time.Now()
+			if wait := s.Throttle.Check(tKey, tNow); wait > 0 {
+				return fmt.Errorf("%w: 请 %d 秒后再试", ErrTooManyRequests, int(wait.Seconds())+1)
+			}
+			if !auth.VerifyPassword(sh.PasswordHash, password) {
+				s.Throttle.RecordFailure(tKey, tNow)
+				return fmt.Errorf("%w: 访问密码错误", ErrForbidden)
+			}
+			s.Throttle.Reset(tKey)
 		}
 	}
 	return nil
@@ -128,30 +529,61 @@ func (s *Service) OpenShare(ctx context.Context, p Principal, shareID, password 
 	return s.openShareInternal(ctx, p, shareID, password, false)
 }
 
-func (s *Service) openShareInternal(ctx context.Context, p Principal, shareID, password string, byPickup bool) (SharePublicMeta, []store.UserNode, error) {
+func (s *Service) loadAccessibleShare(ctx context.Context, p Principal, shareID, password string, byPickup bool) (store.Share, SharePublicMeta, error) {
 	sh, err := s.DB.GetShare(ctx, shareID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return SharePublicMeta{}, nil, ErrNotFound
+			return store.Share{}, SharePublicMeta{}, ErrNotFound
 		}
-		return SharePublicMeta{}, nil, err
-	}
-	if sh.Status != 1 || (sh.ExpiresAt > 0 && sh.ExpiresAt <= time.Now().Unix()) {
-		return SharePublicMeta{}, nil, ErrNotFound
+		return store.Share{}, SharePublicMeta{}, err
 	}
 	if err := s.validateShareAccess(sh, p, password, byPickup); err != nil {
-		return SharePublicMeta{
+		if sh.AccessMode == "restricted" || errors.Is(err, ErrNotFound) {
+			return store.Share{}, SharePublicMeta{}, err
+		}
+		return store.Share{}, SharePublicMeta{
 			ID: sh.ID, SharerName: sh.SharerName, Kind: sh.Kind, Name: sh.Name,
 			AccessMode: sh.AccessMode, RequiresAuth: true, ExpiresAt: sh.ExpiresAt,
-		}, nil, err
+		}, err
 	}
-	if sh.MaxViews > 0 && sh.Views >= sh.MaxViews {
-		return SharePublicMeta{}, nil, fmt.Errorf("%w: 分享查看次数已达上限", ErrForbidden)
+	if sh.MaxViews != nil && sh.Views >= *sh.MaxViews {
+		return store.Share{}, SharePublicMeta{}, fmt.Errorf("%w: 分享查看次数已达上限", ErrForbidden)
 	}
-	_ = s.DB.IncrementShareViews(ctx, sh.ID)
-	_ = s.DB.RecordShareAccess(ctx, store.ShareAccess{
-		ShareID: sh.ID, Action: "view", ActorType: string(p.ActorType()), ActorID: p.ActorID(), IP: p.IP, UserAgent: p.UserAgent,
-	})
+	return sh, SharePublicMeta{}, nil
+}
+
+// ListShareNodes 按相对目录列出分享下的直接子节点（不计入查看次数）。
+func (s *Service) ListShareNodes(ctx context.Context, p Principal, shareID, relPath, password string) ([]store.UserNode, error) {
+	sh, _, err := s.loadAccessibleShare(ctx, p, shareID, password, false)
+	if err != nil {
+		return nil, err
+	}
+	if sh.Kind == "file" {
+		n, err := s.DB.GetNode(ctx, sh.UserID, sh.RootPath)
+		if err != nil {
+			return nil, ErrNotFound
+		}
+		return []store.UserNode{n}, nil
+	}
+	if _, err := s.DB.GetNode(ctx, sh.UserID, sh.RootPath); err != nil {
+		return nil, ErrNotFound
+	}
+	targetParent := sh.RootPath
+	if rel := strings.TrimSpace(relPath); rel != "" && rel != "/" {
+		joined, jerr := vpath.JoinRel(sh.RootPath, rel)
+		if jerr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrBadRequest, jerr)
+		}
+		targetParent = joined
+	}
+	return s.DB.ListNodes(ctx, sh.UserID, targetParent)
+}
+
+func (s *Service) openShareInternal(ctx context.Context, p Principal, shareID, password string, byPickup bool) (SharePublicMeta, []store.UserNode, error) {
+	sh, authMeta, err := s.loadAccessibleShare(ctx, p, shareID, password, byPickup)
+	if err != nil {
+		return authMeta, nil, err
+	}
 
 	var nodes []store.UserNode
 	if sh.Kind == "file" {
@@ -161,20 +593,51 @@ func (s *Service) openShareInternal(ctx context.Context, p Principal, shareID, p
 		}
 		nodes = []store.UserNode{n}
 	} else {
+		if _, err := s.DB.GetNode(ctx, sh.UserID, sh.RootPath); err != nil {
+			return SharePublicMeta{}, nil, ErrNotFound
+		}
 		nodes, err = s.DB.ListTreeNodes(ctx, sh.UserID, sh.RootPath)
 		if err != nil {
 			return SharePublicMeta{}, nil, err
 		}
 	}
 
+	if err := s.DB.TryIncrementShareViews(ctx, sh.ID); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return SharePublicMeta{}, nil, fmt.Errorf("%w: 分享查看次数已达上限", ErrForbidden)
+		}
+		return SharePublicMeta{}, nil, err
+	}
+	_ = s.DB.RecordShareAccess(ctx, store.ShareAccess{
+		ShareID: sh.ID, Action: "view", ActorType: string(p.ActorType()), ActorID: p.ActorID(), IP: p.IP, UserAgent: p.UserAgent,
+	})
+
 	return SharePublicMeta{
 		ID: sh.ID, SharerName: sh.SharerName, Kind: sh.Kind, Name: sh.Name,
 		AccessMode: sh.AccessMode, MarkdownBody: sh.MarkdownBody,
-		ExpiresAt: sh.ExpiresAt, Views: sh.Views + 1, Downloads: sh.Downloads,
+		MaxDownloads: sh.MaxDownloads, ExpiresAt: sh.ExpiresAt,
+		Views: sh.Views + 1, Downloads: sh.Downloads,
 	}, nodes, nil
 }
 
-func (s *Service) PrepareShareDelivery(ctx context.Context, p Principal, shareID, password, targetPath string, purpose store.Purpose, preferMode store.DeliveryMode, jwk *ClientRSAJWK) (DeliveryPlan, error) {
+func resolveShareTargetPath(sh store.Share, targetPath, relPath string) string {
+	cand := strings.TrimSpace(targetPath)
+	if cand == "" {
+		cand = strings.TrimSpace(relPath)
+	}
+	if sh.Kind != "folder" || cand == "" || cand == "/" {
+		return sh.RootPath
+	}
+	if norm, err := vpath.Normalize(cand); err == nil && vpath.IsWithin(sh.RootPath, norm) {
+		return norm
+	}
+	if joined, jerr := vpath.JoinRel(sh.RootPath, cand); jerr == nil {
+		return joined
+	}
+	return cand
+}
+
+func (s *Service) PrepareShareDelivery(ctx context.Context, p Principal, shareID, password, targetPath, relPath string, purpose store.Purpose, preferMode store.DeliveryMode, clientPublicKey string) (DeliveryPlan, error) {
 	sh, err := s.DB.GetShare(ctx, shareID)
 	if err != nil {
 		return DeliveryPlan{}, ErrNotFound
@@ -182,7 +645,11 @@ func (s *Service) PrepareShareDelivery(ctx context.Context, p Principal, shareID
 	if err := s.validateShareAccess(sh, p, password, false); err != nil {
 		return DeliveryPlan{}, err
 	}
-	if sh.MaxDownloads > 0 && sh.Downloads >= sh.MaxDownloads {
+	return s.prepareShareTargetDelivery(ctx, p, sh, targetPath, relPath, purpose, preferMode, clientPublicKey, "")
+}
+
+func (s *Service) prepareShareTargetDelivery(ctx context.Context, p Principal, sh store.Share, targetPath, relPath string, purpose store.Purpose, preferMode store.DeliveryMode, clientPublicKey, pickupCode string) (DeliveryPlan, error) {
+	if sh.MaxDownloads != nil && sh.Downloads >= *sh.MaxDownloads {
 		return DeliveryPlan{}, fmt.Errorf("%w: 分享下载次数已达上限", ErrForbidden)
 	}
 	rt := s.Settings.Runtime(ctx)
@@ -197,10 +664,11 @@ func (s *Service) PrepareShareDelivery(ctx context.Context, p Principal, shareID
 
 	lookupPath := sh.RootPath
 	if sh.Kind == "folder" {
-		if targetPath == "" {
+		resolved := resolveShareTargetPath(sh, targetPath, relPath)
+		if strings.TrimSpace(targetPath) == "" && strings.TrimSpace(relPath) == "" {
 			return DeliveryPlan{}, fmt.Errorf("%w: 目录分享需指定 targetPath", ErrBadRequest)
 		}
-		norm, err := vpath.Normalize(targetPath)
+		norm, err := vpath.Normalize(resolved)
 		if err != nil || !vpath.IsWithin(sh.RootPath, norm) {
 			return DeliveryPlan{}, ErrForbidden
 		}
@@ -217,7 +685,7 @@ func (s *Service) PrepareShareDelivery(ctx context.Context, p Principal, shareID
 	}
 	return s.PrepareDelivery(ctx, p, DeliveryRequest{
 		File: f, FileName: node.Name, Purpose: purpose, OwnerUserID: sh.UserID,
-		ShareID: sh.ID, PreferMode: preferMode, ClientJWK: jwk,
+		ShareID: sh.ID, PickupCode: pickupCode, PreferMode: preferMode, ClientPublicKey: clientPublicKey,
 	})
 }
 
@@ -229,26 +697,41 @@ func randomSixDigits() (string, error) {
 	return fmt.Sprintf("%06d", n.Int64()), nil
 }
 
-func (s *Service) CreatePickupCode(ctx context.Context, p Principal, shareID string, maxUses, ttlSec int64) (store.PickupCode, error) {
+func (s *Service) CreatePickupCode(ctx context.Context, p Principal, shareID string, maxUses, ttlSec *int64) (store.PickupCode, error) {
 	if p.IsGuest {
 		return store.PickupCode{}, ErrUnauthorized
 	}
 	if err := p.requirePerm(perm.Pickup); err != nil {
 		return store.PickupCode{}, err
 	}
+	if err := p.requireScope(auth.ScopeShareWrite); err != nil {
+		return store.PickupCode{}, err
+	}
+	if maxUses != nil && *maxUses <= 0 {
+		return store.PickupCode{}, fmt.Errorf("%w: maxUses 必须大于 0（不限制请留空）", ErrBadRequest)
+	}
+	if ttlSec != nil && *ttlSec <= 0 {
+		return store.PickupCode{}, fmt.Errorf("%w: ttlSec 必须大于 0（永不过期请留空）", ErrBadRequest)
+	}
 	sh, err := s.DB.GetShare(ctx, shareID)
 	if err != nil {
 		return store.PickupCode{}, ErrNotFound
 	}
-	if sh.UserID != p.User.ID && !p.HasPerm(perm.AdminFiles) {
+	isAdminOverride := p.APIKeyID == "" && p.HasPerm(perm.AdminFiles)
+	if sh.UserID != p.User.ID && !isAdminOverride {
 		return store.PickupCode{}, ErrForbidden
 	}
+	if sh.UserID == p.User.ID {
+		if err := p.allowsAbsolutePath(sh.RootPath); err != nil {
+			return store.PickupCode{}, err
+		}
+	}
 	rt := s.Settings.Runtime(ctx)
-	exp := int64(0)
-	if ttlSec > 0 {
-		exp = time.Now().Unix() + ttlSec
-	} else if rt.Share.PickupTTL > 0 {
-		exp = time.Now().Add(rt.Share.PickupTTL).Unix()
+	var exp *int64
+	if ttlSec != nil {
+		exp = store.Int64Ptr(time.Now().Unix() + *ttlSec)
+	} else if rt.Share.PickupTTL != nil {
+		exp = store.Int64Ptr(time.Now().Add(*rt.Share.PickupTTL).Unix())
 	}
 
 	for attempt := 0; attempt < 8; attempt++ {
@@ -259,22 +742,87 @@ func (s *Service) CreatePickupCode(ctx context.Context, p Principal, shareID str
 		pc := store.PickupCode{
 			Code: code, ShareID: shareID, UserID: p.User.ID, MaxUses: maxUses, ExpiresAt: exp,
 		}
-		if err := s.DB.CreatePickupCode(ctx, pc); err == nil {
+		cerr := s.DB.CreatePickupCode(ctx, pc)
+		if cerr == nil {
 			return pc, nil
+		}
+		if !errors.Is(cerr, store.ErrConflict) {
+			return store.PickupCode{}, cerr
 		}
 	}
 	return store.PickupCode{}, ErrConflict
 }
 
-func (s *Service) ResolvePickupCode(ctx context.Context, p Principal, code string) (SharePublicMeta, []store.UserNode, error) {
-	pc, err := s.DB.ConsumePickupCode(ctx, strings.TrimSpace(code), time.Now().Unix())
+func (s *Service) getValidPickupCode(ctx context.Context, code string) (store.PickupCode, error) {
+	pc, err := s.DB.GetPickupCode(ctx, strings.TrimSpace(code))
 	if err != nil {
-		return SharePublicMeta{}, nil, ErrNotFound
+		return store.PickupCode{}, ErrNotFound
 	}
-	return s.openShareInternal(ctx, p, pc.ShareID, "", true)
+	now := time.Now().Unix()
+	if (pc.ExpiresAt != nil && *pc.ExpiresAt <= now) || (pc.MaxUses != nil && pc.Uses >= *pc.MaxUses) {
+		return store.PickupCode{}, ErrNotFound
+	}
+	return pc, nil
 }
 
-func (s *Service) CreateDirectLink(ctx context.Context, p Principal, logicalPath string, maxDownloads, expiresInSec int64) (store.DirectLink, error) {
+// ResolvePickupCode 解析取件码并返回关联分享元信息（查看内容不扣减取件码可用次数）。
+func (s *Service) ResolvePickupCode(ctx context.Context, p Principal, code string) (SharePublicMeta, []store.UserNode, store.PickupCode, error) {
+	tKey := "pickup|" + ipPrefixOf(p.IP)
+	tNow := time.Now()
+	if wait := s.Throttle.Check(tKey, tNow); wait > 0 {
+		return SharePublicMeta{}, nil, store.PickupCode{}, fmt.Errorf("%w: 请 %d 秒后再试", ErrTooManyRequests, int(wait.Seconds())+1)
+	}
+	pc, err := s.getValidPickupCode(ctx, code)
+	if err != nil {
+		s.Throttle.RecordFailure(tKey, tNow)
+		return SharePublicMeta{}, nil, store.PickupCode{}, ErrNotFound
+	}
+	s.Throttle.Reset(tKey)
+	meta, nodes, err := s.openShareInternal(ctx, p, pc.ShareID, "", true)
+	if err != nil {
+		return SharePublicMeta{}, nil, store.PickupCode{}, err
+	}
+	return meta, nodes, pc, nil
+}
+
+// PreparePickupDelivery 通过取件码签发下载或预览交付计划；仅下载会扣减一次取件码次数。
+func (s *Service) PreparePickupDelivery(ctx context.Context, p Principal, code, targetPath, relPath string, purpose store.Purpose, preferMode store.DeliveryMode, clientPublicKey string) (DeliveryPlan, error) {
+	tKey := "pickup|" + ipPrefixOf(p.IP)
+	tNow := time.Now()
+	if wait := s.Throttle.Check(tKey, tNow); wait > 0 {
+		return DeliveryPlan{}, fmt.Errorf("%w: 请 %d 秒后再试", ErrTooManyRequests, int(wait.Seconds())+1)
+	}
+	normCode := strings.TrimSpace(code)
+	pc, err := s.getValidPickupCode(ctx, normCode)
+	if err != nil {
+		s.Throttle.RecordFailure(tKey, tNow)
+		return DeliveryPlan{}, ErrNotFound
+	}
+	s.Throttle.Reset(tKey)
+	sh, err := s.DB.GetShare(ctx, pc.ShareID)
+	if err != nil {
+		return DeliveryPlan{}, ErrNotFound
+	}
+	if err := s.validateShareAccess(sh, p, "", true); err != nil {
+		return DeliveryPlan{}, err
+	}
+	if purpose == store.PurposeDownload {
+		consumed, err := s.DB.ConsumePickupCode(ctx, normCode, time.Now().Unix())
+		if err != nil {
+			return DeliveryPlan{}, ErrNotFound
+		}
+		pc = consumed
+		plan, err := s.prepareShareTargetDelivery(ctx, p, sh, targetPath, relPath, purpose, preferMode, clientPublicKey, pc.Code)
+		if err != nil {
+			_ = s.DB.DecrementPickupCodeUses(ctx, pc.Code)
+			return DeliveryPlan{}, err
+		}
+		return plan, nil
+	}
+	return s.prepareShareTargetDelivery(ctx, p, sh, targetPath, relPath, purpose, preferMode, clientPublicKey, pc.Code)
+}
+
+func (s *Service) CreateDirectLink(ctx context.Context, p Principal, logicalPath string, maxDownloads, expiresInSec *int64) (store.DirectLink, error) {
 	if p.IsGuest {
 		return store.DirectLink{}, ErrUnauthorized
 	}
@@ -286,6 +834,12 @@ func (s *Service) CreateDirectLink(ctx context.Context, p Principal, logicalPath
 	}
 	if !s.Settings.Runtime(ctx).Site.DirectLinkEnabled {
 		return store.DirectLink{}, ErrDisabled
+	}
+	if maxDownloads != nil && *maxDownloads <= 0 {
+		return store.DirectLink{}, fmt.Errorf("%w: maxDownloads 必须大于 0（不限制请留空）", ErrBadRequest)
+	}
+	if expiresInSec != nil && *expiresInSec <= 0 {
+		return store.DirectLink{}, fmt.Errorf("%w: expiresInSec 必须大于 0（永不过期请留空）", ErrBadRequest)
 	}
 	norm, err := p.resolveWorkspacePath(logicalPath)
 	if err != nil {
@@ -299,14 +853,107 @@ func (s *Service) CreateDirectLink(ctx context.Context, p Principal, logicalPath
 	if err != nil {
 		return store.DirectLink{}, err
 	}
-	exp := int64(0)
-	if expiresInSec > 0 {
-		exp = time.Now().Unix() + expiresInSec
+	var exp *int64
+	if expiresInSec != nil {
+		exp = store.Int64Ptr(time.Now().Unix() + *expiresInSec)
 	}
-	return s.DB.CreateDirectLink(ctx, store.DirectLink{
+	dl, err := s.DB.CreateDirectLink(ctx, store.DirectLink{
 		Token: tok, UserID: p.User.ID, LogicalPath: norm, FileChecksum: node.FileChecksum,
 		FileName: node.Name, MimeType: detectMimeType(node.Name, ""), MaxDownloads: maxDownloads, Enabled: true, ExpiresAt: exp,
 	})
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return store.DirectLink{}, ErrConflict
+		}
+		return store.DirectLink{}, err
+	}
+	if f, ferr := s.DB.GetFile(ctx, node.FileChecksum); ferr == nil {
+		dl.SizePlain = f.SizePlain
+		dl.TargetAvailable = f.Status == store.FileNormal
+	}
+	return dl, nil
+}
+
+type UpdateDirectLinkInput struct {
+	Path            *string
+	Enabled         *bool
+	MaxDownloadsSet bool
+	MaxDownloads    *int64
+	ExpiresAtSet    bool
+	ExpiresAt       *int64
+	ExpectUpdatedAt int64
+}
+
+func (s *Service) UpdateDirectLink(ctx context.Context, p Principal, id string, in UpdateDirectLinkInput) (store.DirectLink, error) {
+	if p.IsGuest {
+		return store.DirectLink{}, ErrUnauthorized
+	}
+	if err := p.requirePerm(perm.DirectLink); err != nil {
+		return store.DirectLink{}, err
+	}
+	if err := p.requireScope(auth.ScopeDirectWrite); err != nil {
+		return store.DirectLink{}, err
+	}
+	if !s.Settings.Runtime(ctx).Site.DirectLinkEnabled {
+		return store.DirectLink{}, ErrDisabled
+	}
+	dl, err := s.DB.GetDirectLinkByIDOrToken(ctx, p.User.ID, strings.TrimSpace(id))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.DirectLink{}, ErrNotFound
+		}
+		return store.DirectLink{}, err
+	}
+	if err := p.allowsAbsolutePath(dl.LogicalPath); err != nil {
+		return store.DirectLink{}, err
+	}
+	if in.ExpectUpdatedAt > 0 && dl.UpdatedAt != in.ExpectUpdatedAt {
+		return store.DirectLink{}, ErrConflict
+	}
+	if in.Path != nil {
+		norm, err := p.resolveWorkspacePath(*in.Path)
+		if err != nil {
+			return store.DirectLink{}, err
+		}
+		node, err := s.DB.GetNode(ctx, p.User.ID, norm)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return store.DirectLink{}, ErrNotFound
+			}
+			return store.DirectLink{}, err
+		}
+		if node.NodeType != store.NodeFile {
+			return store.DirectLink{}, fmt.Errorf("%w: 直链仅支持绑定文件", ErrBadRequest)
+		}
+		dl.LogicalPath = norm
+		dl.FileChecksum = node.FileChecksum
+		dl.FileName = node.Name
+		dl.MimeType = detectMimeType(node.Name, "")
+	}
+	if in.Enabled != nil {
+		dl.Enabled = *in.Enabled
+	}
+	if in.MaxDownloadsSet {
+		if in.MaxDownloads != nil && *in.MaxDownloads <= 0 {
+			return store.DirectLink{}, fmt.Errorf("%w: maxDownloads 必须大于 0（不限制请留空）", ErrBadRequest)
+		}
+		dl.MaxDownloads = in.MaxDownloads
+	}
+	if in.ExpiresAtSet {
+		if in.ExpiresAt != nil && *in.ExpiresAt <= 0 {
+			return store.DirectLink{}, fmt.Errorf("%w: expiresAt 必须大于 0（永不过期请留空）", ErrBadRequest)
+		}
+		dl.ExpiresAt = in.ExpiresAt
+	}
+	updated, err := s.DB.UpdateDirectLink(ctx, dl)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.DirectLink{}, ErrNotFound
+		}
+		return store.DirectLink{}, err
+	}
+	updated.SizePlain, updated.TargetAvailable = s.DescribeDirectLinkTarget(ctx, updated)
+	return updated, nil
 }
 
 // ServeDirectLink 处理公共直链 /d/{token}，始终以服务端流式解密返回原文并支持 HTTP 206 Range。
@@ -319,24 +966,86 @@ func (s *Service) ServeDirectLink(ctx context.Context, token, ip string, w http.
 		return ErrNotFound
 	}
 	now := time.Now().Unix()
-	if !dl.Enabled || (dl.ExpiresAt > 0 && dl.ExpiresAt <= now) {
+	if !dl.Enabled || (dl.ExpiresAt != nil && *dl.ExpiresAt <= now) {
 		return ErrNotFound
 	}
-	if dl.MaxDownloads > 0 && dl.Downloads >= dl.MaxDownloads {
+	if dl.MaxDownloads != nil && dl.Downloads >= *dl.MaxDownloads {
 		return fmt.Errorf("%w: 直链下载次数已达上限", ErrForbidden)
+	}
+	// 确认绑定的用户节点依然存在，避免文件被删除但物理对象因其他用户去重存在时仍可通过直链下载。
+	node, err := s.DB.GetNode(ctx, dl.UserID, dl.LogicalPath)
+	if err != nil || node.NodeType != store.NodeFile || node.FileChecksum != dl.FileChecksum {
+		return ErrNotFound
 	}
 	f, err := s.DB.GetFile(ctx, dl.FileChecksum)
 	if err != nil || f.Status != store.FileNormal {
 		return ErrDisabled
 	}
-	guestP := Principal{IsGuest: true, IP: ip}
-	plan, err := s.PrepareDelivery(ctx, guestP, DeliveryRequest{
-		File: f, FileName: path.Base(dl.FileName), MimeType: dl.MimeType,
-		Purpose: store.PurposeDownload, OwnerUserID: dl.UserID, DirectID: dl.ID,
-		PreferMode: store.DeliveryProxyDecrypt,
-	})
+	managed, err := s.Storage.Get(f.StorageID)
 	if err != nil {
+		return fmt.Errorf("%w: 文件所在存储池不可用", ErrDisabled)
+	}
+
+	totalSize := f.SizePlain
+	start, end, isRange, rerr := parseSingleRange(r.Header.Get("Range"), totalSize)
+	if rerr != nil {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		return nil
+	}
+	fileName := path.Base(dl.FileName)
+	mimeType := detectMimeType(fileName, dl.MimeType)
+
+	if r.Method == http.MethodHead {
+		_, _, preErr := s.streamFileResponse(
+			ctx, w, r, managed, f,
+			store.DeliveryProxyDecrypt, "", store.PurposeDownload, fileName, mimeType,
+			start, end, totalSize, isRange,
+		)
+		return preErr
+	}
+
+	var chargeBytes int64
+	if totalSize > 0 {
+		chargeBytes = end - start + 1
+	}
+	if err := s.DB.TryIncrementDirectLinkDownloads(ctx, dl.ID); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return fmt.Errorf("%w: 直链下载次数已达上限", ErrForbidden)
+		}
 		return err
 	}
-	return s.StreamTicket(ctx, plan.TicketID, ip, w, r)
+	guestP := Principal{IsGuest: true, IP: ip}
+	reserved, err := s.checkAndReserveTraffic(ctx, guestP, chargeBytes)
+	if err != nil {
+		_ = s.DB.DecrementDirectLinkDownloads(ctx, dl.ID)
+		return err
+	}
+
+	written, copyErr, preErr := s.streamFileResponse(
+		ctx, w, r, managed, f,
+		store.DeliveryProxyDecrypt, "", store.PurposeDownload, fileName, mimeType,
+		start, end, totalSize, isRange,
+	)
+	if preErr != nil {
+		s.refundTraffic(ctx, guestP, reserved)
+		_ = s.DB.DecrementDirectLinkDownloads(ctx, dl.ID)
+		return preErr
+	}
+	if copyErr == nil || written > 0 {
+		_ = s.DB.RecordTraffic(ctx, store.TrafficLog{
+			ActorType:    string(store.ActorGuest),
+			ActorID:      guestP.ActorID(),
+			OwnerUserID:  dl.UserID,
+			Purpose:      string(store.PurposeDownload),
+			Mode:         string(store.DeliveryProxyDecrypt),
+			FileChecksum: f.Checksum,
+			Bytes:        written,
+			IP:           ip,
+		})
+		if written > 0 {
+			_ = s.DB.AddDirectLinkBytesServed(ctx, dl.ID, written)
+		}
+	}
+	return nil
 }

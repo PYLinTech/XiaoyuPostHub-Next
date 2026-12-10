@@ -38,17 +38,6 @@ type ArchiveBatch struct {
 	PurgedAt    int64        `json:"purgedAt"`
 }
 
-// ArchiveNode 表示归档批次中的节点快照。
-type ArchiveNode struct {
-	ID           int64    `json:"id"`
-	BatchID      string   `json:"batchId"`
-	OriginalPath string   `json:"originalPath"`
-	Name         string   `json:"name"`
-	NodeType     NodeType `json:"nodeType"`
-	FileChecksum string   `json:"checksum,omitempty"`
-	SizePlain    int64    `json:"size"`
-}
-
 func scanFile(sc rowScanner) (File, error) {
 	var f File
 	err := sc.Scan(
@@ -76,45 +65,140 @@ func (db *DB) GetFile(ctx context.Context, checksum string) (File, error) {
 	return scanFile(db.read.QueryRowContext(ctx, `SELECT `+fileSelectCols+` FROM files WHERE checksum = ?`, checksum))
 }
 
-func (db *DB) InsertFile(ctx context.Context, f File) error {
+// UpsertFileForIngest 原子写入文件元数据；若同校验和记录曾被物理清理 (FilePurged) 则复用该行恢复为有效物理对象。
+func (db *DB) UpsertFileForIngest(ctx context.Context, f File) (File, bool, error) {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return File{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, err := scanFile(tx.QueryRowContext(ctx, `SELECT `+fileSelectCols+` FROM files WHERE checksum = ?`, f.Checksum))
+	if err == nil {
+		if existing.Status != FilePurged {
+			return existing, false, ErrConflict
+		}
+		now := time.Now().Unix()
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE files SET
+				storage_id = ?, object_key = ?, size_plain = ?, size_wire = ?,
+				enc_algo = ?, enc_chunk_log2 = ?, enc_nonce_prefix = ?, enc_salt = ?,
+				dek_envelope = ?, kek_key_id = ?, status = ?,
+				disable_reason = '', disabled_by = 0, disabled_at = 0,
+				ref_count = 0, archive_purge_at = 0, created_by = ?, updated_at = ?
+			WHERE checksum = ? AND status = ?`,
+			f.StorageID, f.ObjectKey, f.SizePlain, f.SizeWire,
+			f.EncAlgo, f.EncChunkLog2, f.EncNoncePrefix, f.EncSalt,
+			f.DEKEnvelope, f.KEKKeyID, f.Status, f.CreatedBy, now, f.Checksum, FilePurged,
+		); err != nil {
+			if isUniqueConstraint(err) {
+				return File{}, false, ErrConflict
+			}
+			return File{}, false, err
+		}
+		f.CreatedAt = existing.CreatedAt
+		f.UpdatedAt = now
+		f.DisableReason = ""
+		f.DisabledBy = 0
+		f.DisabledAt = 0
+		f.RefCount = 0
+		f.ArchivePurgeAt = 0
+		if err := tx.Commit(); err != nil {
+			return File{}, false, err
+		}
+		return f, true, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return File{}, false, err
+	}
+
 	now := time.Now().Unix()
 	if f.CreatedAt == 0 {
 		f.CreatedAt = now
 	}
 	f.UpdatedAt = now
-	_, err := db.write.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO files (`+fileSelectCols+`)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		f.Checksum, f.StorageID, f.ObjectKey, f.SizePlain, f.SizeWire,
 		f.EncAlgo, f.EncChunkLog2, f.EncNoncePrefix, f.EncSalt,
 		f.DEKEnvelope, f.KEKKeyID, f.Status, f.DisableReason, f.DisabledBy, f.DisabledAt,
 		f.RefCount, f.ArchivePurgeAt, f.CreatedBy, f.CreatedAt, f.UpdatedAt,
+	); err != nil {
+		if isUniqueConstraint(err) {
+			return File{}, false, ErrConflict
+		}
+		return File{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return File{}, false, err
+	}
+	return f, true, nil
+}
+
+// ClaimFileForPurge 在单事务内原子校验 ref_count == 0 并抢占标记为 FilePurged，防止并发上传或恢复导致线上对象被误删。
+func (db *DB) ClaimFileForPurge(ctx context.Context, checksum string, requireArchive bool) (File, error) {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return File{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	f, err := scanFile(tx.QueryRowContext(ctx, `SELECT `+fileSelectCols+` FROM files WHERE checksum = ?`, checksum))
+	if err != nil {
+		return File{}, err
+	}
+	if f.Status == FilePurged {
+		return File{}, ErrNotFound
+	}
+	if f.RefCount > 0 || (requireArchive && f.Status != FileArchive) {
+		return File{}, ErrConflict
+	}
+	now := time.Now().Unix()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE files SET status = ?, archive_purge_at = 0, updated_at = ?
+		WHERE checksum = ? AND ref_count <= 0 AND status != ?`,
+		FilePurged, now, checksum, FilePurged,
 	)
 	if err != nil {
-		if isUniqueConstraint(err) {
-			return ErrConflict
-		}
-		return err
+		return File{}, err
 	}
-	return nil
+	if n, _ := res.RowsAffected(); n == 0 {
+		return File{}, ErrConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return File{}, err
+	}
+	return f, nil
+}
+
+// RevertClaimedPurge 在物理对象删除失败时回滚已抢占的 FilePurged 状态，避免孤儿物理对象永久泄漏。
+func (db *DB) RevertClaimedPurge(ctx context.Context, checksum string, prevStatus FileStatus, prevPurgeAt int64) error {
+	now := time.Now().Unix()
+	_, err := db.write.ExecContext(ctx, `
+		UPDATE files SET status = ?, archive_purge_at = ?, updated_at = ?
+		WHERE checksum = ? AND status = ?`,
+		prevStatus, prevPurgeAt, now, checksum, FilePurged,
+	)
+	return err
 }
 
 func (db *DB) ListFiles(ctx context.Context, storageID string, status int, query string, limit, offset int) ([]File, int64, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	like := "%" + strings.TrimSpace(query) + "%"
+	like := escapeLike(query)
 	var total int64
 	if err := db.read.QueryRowContext(ctx, `
 		SELECT COUNT(1) FROM files
-		WHERE (? = '' OR storage_id = ?) AND (? < 0 OR status = ?) AND (? = '%%' OR checksum LIKE ? OR object_key LIKE ?)`,
+		WHERE (? = '' OR storage_id = ?) AND (? < 0 OR status = ?) AND (? = '' OR checksum LIKE ? ESCAPE '\' OR object_key LIKE ? ESCAPE '\')`,
 		storageID, storageID, status, status, like, like, like,
 	).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	rows, err := db.read.QueryContext(ctx, `
 		SELECT `+fileSelectCols+` FROM files
-		WHERE (? = '' OR storage_id = ?) AND (? < 0 OR status = ?) AND (? = '%%' OR checksum LIKE ? OR object_key LIKE ?)
+		WHERE (? = '' OR storage_id = ?) AND (? < 0 OR status = ?) AND (? = '' OR checksum LIKE ? ESCAPE '\' OR object_key LIKE ? ESCAPE '\')
 		ORDER BY created_at DESC LIMIT ? OFFSET ?`,
 		storageID, storageID, status, status, like, like, like, limit, offset,
 	)
@@ -134,49 +218,50 @@ func (db *DB) ListFiles(ctx context.Context, storageID string, status int, query
 }
 
 func (db *DB) UpdateFileStatus(ctx context.Context, checksum string, status FileStatus, reason string, by int64) error {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curStatus FileStatus
+	var refCount, archivePurgeAt int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT status, ref_count, archive_purge_at FROM files WHERE checksum = ?`, checksum,
+	).Scan(&curStatus, &refCount, &archivePurgeAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if curStatus == FilePurged || curStatus == FileUploading {
+		return ErrConflict
+	}
+
 	now := time.Now().Unix()
-	disabledAt := int64(0)
+	nextStatus := status
+	nextPurgeAt := archivePurgeAt
+	var disabledBy, disabledAt int64
+	disableReason := ""
 	if status == FileDisabled {
+		disabledBy = by
 		disabledAt = now
+		disableReason = reason
+	} else if status == FileNormal && curStatus == FileDisabled && refCount <= 0 {
+		nextStatus = FileArchive
+		if nextPurgeAt == 0 {
+			nextPurgeAt = now
+		}
 	}
-	res, err := db.write.ExecContext(ctx, `
-		UPDATE files SET status = ?, disable_reason = ?, disabled_by = ?, disabled_at = ?, updated_at = ?
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE files SET status = ?, disable_reason = ?, disabled_by = ?, disabled_at = ?, archive_purge_at = ?, updated_at = ?
 		WHERE checksum = ?`,
-		status, reason, by, disabledAt, now, checksum,
-	)
-	if err != nil {
+		nextStatus, disableReason, disabledBy, disabledAt, nextPurgeAt, now, checksum,
+	); err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-func (db *DB) UpdateFileStorageLocation(ctx context.Context, checksum, storageID, objectKey string) error {
-	now := time.Now().Unix()
-	res, err := db.write.ExecContext(ctx, `
-		UPDATE files SET storage_id = ?, object_key = ?, updated_at = ? WHERE checksum = ?`,
-		storageID, objectKey, now, checksum,
-	)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-func (db *DB) DeleteFileRow(ctx context.Context, checksum string) error {
-	res, err := db.write.ExecContext(ctx, `DELETE FROM files WHERE checksum = ?`, checksum)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return tx.Commit()
 }
 
 // ListPurgeDueFiles 返回到期的归档文件列表（不再被用户节点或邮件部件引用）。
@@ -251,11 +336,11 @@ func (db *DB) ListTreeNodes(ctx context.Context, userID int64, rootPath string) 
 			SELECT user_id, logical_path, node_type, file_checksum, name, parent_path, size_plain, mtime, created_at
 			FROM user_nodes WHERE user_id = ? ORDER BY logical_path ASC`, userID)
 	} else {
-		prefix := rootPath + "/%"
+		lo, hi := vpath.PrefixBounds(rootPath)
 		rows, err = db.read.QueryContext(ctx, `
 			SELECT user_id, logical_path, node_type, file_checksum, name, parent_path, size_plain, mtime, created_at
-			FROM user_nodes WHERE user_id = ? AND (logical_path = ? OR logical_path LIKE ?)
-			ORDER BY logical_path ASC`, userID, rootPath, prefix)
+			FROM user_nodes WHERE user_id = ? AND (logical_path = ? OR (logical_path >= ? AND logical_path < ?))
+			ORDER BY logical_path ASC`, userID, rootPath, lo, hi)
 	}
 	if err != nil {
 		return nil, err
@@ -272,12 +357,102 @@ func (db *DB) ListTreeNodes(ctx context.Context, userID int64, rootPath string) 
 	return out, rows.Err()
 }
 
+func (db *DB) SearchNodes(ctx context.Context, userID int64, rootPath, query string) ([]UserNode, error) {
+	like := escapeLike(query)
+	var rows *sql.Rows
+	var err error
+	if rootPath == "/" {
+		rows, err = db.read.QueryContext(ctx, `
+			SELECT user_id, logical_path, node_type, file_checksum, name, parent_path, size_plain, mtime, created_at
+			FROM user_nodes
+			WHERE user_id = ? AND (? = '' OR LOWER(name) LIKE LOWER(?) ESCAPE '\')
+			ORDER BY logical_path ASC`, userID, like, like)
+	} else {
+		lo, hi := vpath.PrefixBounds(rootPath)
+		rows, err = db.read.QueryContext(ctx, `
+			SELECT user_id, logical_path, node_type, file_checksum, name, parent_path, size_plain, mtime, created_at
+			FROM user_nodes
+			WHERE user_id = ? AND (logical_path = ? OR (logical_path >= ? AND logical_path < ?))
+				AND (? = '' OR LOWER(name) LIKE LOWER(?) ESCAPE '\')
+			ORDER BY logical_path ASC`, userID, rootPath, lo, hi, like, like)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UserNode
+	for rows.Next() {
+		n, err := scanUserNode(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// SubtreeStats 用单条聚合 SQL 统计目录及子孙的文件数、目录数和总明文大小。
+func (db *DB) SubtreeStats(ctx context.Context, userID int64, rootPath string) (files, folders, totalBytes int64, err error) {
+	if rootPath == "/" {
+		err = db.read.QueryRowContext(ctx, `
+			SELECT
+				COALESCE(SUM(CASE WHEN node_type = ? THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN node_type = ? THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN node_type = ? THEN size_plain ELSE 0 END), 0)
+			FROM user_nodes WHERE user_id = ?`,
+			NodeFile, NodeFolder, NodeFile, userID,
+		).Scan(&files, &folders, &totalBytes)
+		return files, folders, totalBytes, err
+	}
+	lo, hi := vpath.PrefixBounds(rootPath)
+	err = db.read.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN node_type = ? THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN node_type = ? THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN node_type = ? THEN size_plain ELSE 0 END), 0)
+		FROM user_nodes WHERE user_id = ? AND (logical_path = ? OR (logical_path >= ? AND logical_path < ?))`,
+		NodeFile, NodeFolder, NodeFile, userID, rootPath, lo, hi,
+	).Scan(&files, &folders, &totalBytes)
+	return files, folders, totalBytes, err
+}
+
 func (db *DB) UserStorageUsed(ctx context.Context, userID int64) (int64, error) {
 	var total int64
 	err := db.read.QueryRowContext(ctx, `
 		SELECT COALESCE(SUM(size_plain), 0) FROM user_nodes WHERE user_id = ? AND node_type = ?`,
 		userID, NodeFile).Scan(&total)
 	return total, err
+}
+
+// UsersStorageUsed 批量聚合一组用户的网盘已用空间，消除用户列表 N+1 查询。
+func (db *DB) UsersStorageUsed(ctx context.Context, userIDs []int64) (map[int64]int64, error) {
+	out := make(map[int64]int64, len(userIDs))
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, len(userIDs))
+	args := make([]any, 0, len(userIDs)+1)
+	args = append(args, NodeFile)
+	for i, id := range userIDs {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	rows, err := db.read.QueryContext(ctx, `
+		SELECT user_id, COALESCE(SUM(size_plain), 0)
+		FROM user_nodes WHERE node_type = ? AND user_id IN (`+strings.Join(placeholders, ",")+`)
+		GROUP BY user_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uid, used int64
+		if err := rows.Scan(&uid, &used); err != nil {
+			return nil, err
+		}
+		out[uid] = used
+	}
+	return out, rows.Err()
 }
 
 func (db *DB) CreateFolder(ctx context.Context, userID int64, folderPath string) (UserNode, error) {
@@ -423,29 +598,16 @@ func (db *DB) MoveNode(ctx context.Context, userID int64, srcPath, dstPath strin
 	}
 
 	if nodeType == NodeFolder {
-		rows, err := tx.QueryContext(ctx, `SELECT logical_path FROM user_nodes WHERE user_id = ? AND logical_path LIKE ?`, userID, src+"/%")
-		if err != nil {
+		lo, hi := vpath.PrefixBounds(src)
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE user_nodes
+			SET logical_path = ? || SUBSTR(logical_path, LENGTH(?) + 1),
+			    parent_path  = ? || SUBSTR(parent_path, LENGTH(?) + 1),
+			    mtime        = ?
+			WHERE user_id = ? AND logical_path >= ? AND logical_path < ?`,
+			dst, src, dst, src, now, userID, lo, hi,
+		); err != nil {
 			return err
-		}
-		var children []string
-		for rows.Next() {
-			var p string
-			if err := rows.Scan(&p); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			children = append(children, p)
-		}
-		_ = rows.Close()
-		for _, oldChild := range children {
-			newChild := dst + strings.TrimPrefix(oldChild, src)
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE user_nodes SET logical_path = ?, parent_path = ?, mtime = ?
-				WHERE user_id = ? AND logical_path = ?`,
-				newChild, vpath.Parent(newChild), now, userID, oldChild,
-			); err != nil {
-				return err
-			}
 		}
 	}
 	return tx.Commit()
@@ -474,9 +636,12 @@ func (db *DB) ArchiveAndDeleteNode(ctx context.Context, userID int64, userAccoun
 	var nodes []UserNode
 	nodes = append(nodes, root)
 	if root.NodeType == NodeFolder {
+		lo, hi := vpath.PrefixBounds(norm)
 		rows, err := tx.QueryContext(ctx, `
 			SELECT user_id, logical_path, node_type, file_checksum, name, parent_path, size_plain, mtime, created_at
-			FROM user_nodes WHERE user_id = ? AND logical_path LIKE ? ORDER BY logical_path ASC`, userID, norm+"/%")
+			FROM user_nodes
+			WHERE user_id = ? AND logical_path >= ? AND logical_path < ?
+			ORDER BY logical_path ASC`, userID, lo, hi)
 		if err != nil {
 			return ArchiveBatch{}, err
 		}
@@ -487,6 +652,10 @@ func (db *DB) ArchiveAndDeleteNode(ctx context.Context, userID int64, userAccoun
 				return ArchiveBatch{}, err
 			}
 			nodes = append(nodes, n)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return ArchiveBatch{}, rerr
 		}
 		_ = rows.Close()
 	}
@@ -541,7 +710,11 @@ func (db *DB) ArchiveAndDeleteNode(ctx context.Context, userID int64, userAccoun
 	}
 
 	if root.NodeType == NodeFolder {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM user_nodes WHERE user_id = ? AND (logical_path = ? OR logical_path LIKE ?)`, userID, norm, norm+"/%"); err != nil {
+		lo, hi := vpath.PrefixBounds(norm)
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM user_nodes
+			WHERE user_id = ? AND (logical_path = ? OR (logical_path >= ? AND logical_path < ?))`,
+			userID, norm, lo, hi); err != nil {
 			return ArchiveBatch{}, err
 		}
 	} else {
@@ -577,6 +750,21 @@ func (db *DB) ListArchiveBatches(ctx context.Context, userID int64, state Archiv
 	return out, rows.Err()
 }
 
+func (db *DB) GetArchiveBatch(ctx context.Context, batchID string) (ArchiveBatch, error) {
+	var b ArchiveBatch
+	err := db.read.QueryRowContext(ctx, `
+		SELECT id, user_id, user_account, root_name, root_path, node_type, size_total, deleted_at, state, purge_at, purged_at
+		FROM archive_batches WHERE id = ?`, batchID,
+	).Scan(&b.ID, &b.UserID, &b.UserAccount, &b.RootName, &b.RootPath, &b.NodeType, &b.SizeTotal, &b.DeletedAt, &b.State, &b.PurgeAt, &b.PurgedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ArchiveBatch{}, ErrNotFound
+		}
+		return ArchiveBatch{}, err
+	}
+	return b, nil
+}
+
 func (db *DB) RestoreArchiveBatch(ctx context.Context, userID int64, batchID string, allowAdmin bool) error {
 	tx, err := db.write.BeginTx(ctx, nil)
 	if err != nil {
@@ -603,9 +791,16 @@ func (db *DB) RestoreArchiveBatch(ctx context.Context, userID int64, batchID str
 	if err != nil {
 		return err
 	}
-	var items []ArchiveNode
+	type restoreNode struct {
+		OriginalPath string
+		Name         string
+		NodeType     NodeType
+		FileChecksum string
+		SizePlain    int64
+	}
+	var items []restoreNode
 	for rows.Next() {
-		var it ArchiveNode
+		var it restoreNode
 		var cs sql.NullString
 		if err := rows.Scan(&it.OriginalPath, &it.Name, &it.NodeType, &cs, &it.SizePlain); err != nil {
 			_ = rows.Close()
@@ -613,6 +808,10 @@ func (db *DB) RestoreArchiveBatch(ctx context.Context, userID int64, batchID str
 		}
 		it.FileChecksum = cs.String
 		items = append(items, it)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		_ = rows.Close()
+		return rerr
 	}
 	_ = rows.Close()
 
@@ -624,7 +823,10 @@ func (db *DB) RestoreArchiveBatch(ctx context.Context, userID int64, batchID str
 		if it.NodeType == NodeFile {
 			var fStatus FileStatus
 			if err := tx.QueryRowContext(ctx, `SELECT status FROM files WHERE checksum = ?`, it.FileChecksum).Scan(&fStatus); err != nil {
-				return ErrNotFound
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrNotFound
+				}
+				return err
 			}
 			if fStatus == FilePurged {
 				return ErrConflict
@@ -634,7 +836,10 @@ func (db *DB) RestoreArchiveBatch(ctx context.Context, userID int64, batchID str
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				ownerID, it.OriginalPath, NodeFile, it.FileChecksum, it.Name, vpath.Parent(it.OriginalPath), it.SizePlain, now, now,
 			); err != nil {
-				return ErrConflict
+				if isUniqueConstraint(err) {
+					return ErrConflict
+				}
+				return err
 			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE files SET ref_count = ref_count + 1, status = CASE WHEN status = ? THEN ? ELSE status END, archive_purge_at = 0, updated_at = ?
@@ -642,11 +847,22 @@ func (db *DB) RestoreArchiveBatch(ctx context.Context, userID int64, batchID str
 				return err
 			}
 		} else {
-			_, _ = tx.ExecContext(ctx, `
-				INSERT OR IGNORE INTO user_nodes (user_id, logical_path, node_type, file_checksum, name, parent_path, size_plain, mtime, created_at)
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO user_nodes (user_id, logical_path, node_type, file_checksum, name, parent_path, size_plain, mtime, created_at)
 				VALUES (?, ?, ?, NULL, ?, ?, 0, ?, ?)`,
 				ownerID, it.OriginalPath, NodeFolder, it.Name, vpath.Parent(it.OriginalPath), now, now,
-			)
+			); err != nil {
+				if !isUniqueConstraint(err) {
+					return err
+				}
+				var existingType NodeType
+				if qerr := tx.QueryRowContext(ctx, `SELECT node_type FROM user_nodes WHERE user_id = ? AND logical_path = ?`, ownerID, it.OriginalPath).Scan(&existingType); qerr != nil {
+					return qerr
+				}
+				if existingType != NodeFolder {
+					return ErrConflict
+				}
+			}
 		}
 	}
 
@@ -656,8 +872,13 @@ func (db *DB) RestoreArchiveBatch(ctx context.Context, userID int64, batchID str
 	return tx.Commit()
 }
 
-func (db *DB) MarkArchiveBatchState(ctx context.Context, batchID string, state ArchiveState, now int64) error {
-	res, err := db.write.ExecContext(ctx, `UPDATE archive_batches SET state = ?, purged_at = ? WHERE id = ?`, state, now, batchID)
+// ClearArchiveBatch 将当前用户暂存中的归档批次标记为已清除（ArchiveDeleted）。
+func (db *DB) ClearArchiveBatch(ctx context.Context, userID int64, batchID string) error {
+	now := time.Now().Unix()
+	res, err := db.write.ExecContext(ctx, `
+		UPDATE archive_batches SET state = ?, purged_at = ?
+		WHERE id = ? AND user_id = ? AND state = ?`,
+		ArchiveDeleted, now, batchID, userID, ArchiveStaged)
 	if err != nil {
 		return err
 	}
@@ -665,6 +886,45 @@ func (db *DB) MarkArchiveBatchState(ctx context.Context, batchID string, state A
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ClearAllArchiveBatches 将当前用户所有暂存中的归档批次标记为已清除（ArchiveDeleted）。
+func (db *DB) ClearAllArchiveBatches(ctx context.Context, userID int64) (int64, error) {
+	now := time.Now().Unix()
+	res, err := db.write.ExecContext(ctx, `
+		UPDATE archive_batches SET state = ?, purged_at = ?
+		WHERE user_id = ? AND state = ?`,
+		ArchiveDeleted, now, userID, ArchiveStaged)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// PurgeExpiredArchiveBatches 推进到期的暂存归档批次进入 ArchiveDeleted，并物理清理陈旧已删除批次（级联 archive_nodes）。
+func (db *DB) PurgeExpiredArchiveBatches(ctx context.Context, now int64) (int64, error) {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE archive_batches SET state = ?, purged_at = ?
+		WHERE state = ? AND purge_at > 0 AND purge_at <= ?`,
+		ArchiveDeleted, now, ArchiveStaged, now,
+	); err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, `
+		DELETE FROM archive_batches WHERE state = ? AND purged_at > 0 AND purged_at <= ?`,
+		ArchiveDeleted, now-7*86400,
+	)
+	if err != nil {
+		return 0, err
+	}
+	deleted, _ := res.RowsAffected()
+	return deleted, tx.Commit()
 }
 
 func ensureParentDirsTx(ctx context.Context, tx *sql.Tx, userID int64, parent string) error {
@@ -721,4 +981,68 @@ func decrFileRefTx(ctx context.Context, tx *sql.Tx, checksum string, retentionDa
 		FileNormal, FileArchive, FileNormal, purgeAt, now, checksum,
 	)
 	return err
+}
+
+// CountFilesAndUploadsByKEK 统计每个 KEK 密钥 ID 当前关联的未物理清理文件数与进行中上传任务数。
+func (db *DB) CountFilesAndUploadsByKEK(ctx context.Context) (fileCounts map[int64]int64, uploadCounts map[int64]int64, err error) {
+	fileCounts = make(map[int64]int64)
+	uploadCounts = make(map[int64]int64)
+
+	fRows, err := db.read.QueryContext(ctx, `
+		SELECT kek_key_id, COUNT(1)
+		FROM files
+		WHERE status != ?
+		GROUP BY kek_key_id`, FilePurged)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer fRows.Close()
+	for fRows.Next() {
+		var kid int64
+		var cnt int64
+		if err := fRows.Scan(&kid, &cnt); err != nil {
+			return nil, nil, err
+		}
+		fileCounts[kid] = cnt
+	}
+	if err := fRows.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	uRows, err := db.read.QueryContext(ctx, `
+		SELECT kek_key_id, COUNT(1)
+		FROM upload_tasks
+		WHERE state IN ('receiving', 'finalizing')
+		GROUP BY kek_key_id`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer uRows.Close()
+	for uRows.Next() {
+		var kid int64
+		var cnt int64
+		if err := uRows.Scan(&kid, &cnt); err != nil {
+			return nil, nil, err
+		}
+		uploadCounts[kid] = cnt
+	}
+	if err := uRows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return fileCounts, uploadCounts, nil
+}
+
+// MaxKEKIDInUse 返回 files（含已物理清理记录）与 upload_tasks 中曾使用过的最大密钥 ID。
+func (db *DB) MaxKEKIDInUse(ctx context.Context) (int64, error) {
+	var maxFileID, maxUploadID int64
+	if err := db.read.QueryRowContext(ctx, `SELECT COALESCE(MAX(kek_key_id), 0) FROM files`).Scan(&maxFileID); err != nil {
+		return 0, err
+	}
+	if err := db.read.QueryRowContext(ctx, `SELECT COALESCE(MAX(kek_key_id), 0) FROM upload_tasks`).Scan(&maxUploadID); err != nil {
+		return 0, err
+	}
+	if maxUploadID > maxFileID {
+		return maxUploadID, nil
+	}
+	return maxFileID, nil
 }

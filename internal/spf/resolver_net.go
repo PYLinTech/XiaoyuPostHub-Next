@@ -5,13 +5,25 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"time"
 )
+
+const defaultDNSTimeout = 10 * time.Second
+
+func withDNSTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultDNSTimeout)
+}
 
 // netResolver 把标准库 net.Resolver 适配为 SPF 求值所需的最小接口。
 type netResolver struct{}
 
 func (netResolver) LookupTXT(ctx context.Context, domain string) ([]string, error) {
-	txts, err := net.DefaultResolver.LookupTXT(ctx, domain)
+	qCtx, cancel := withDNSTimeout(ctx)
+	defer cancel()
+	txts, err := net.DefaultResolver.LookupTXT(qCtx, domain)
 	if err != nil {
 		return nil, mapDNSError(err)
 	}
@@ -19,8 +31,10 @@ func (netResolver) LookupTXT(ctx context.Context, domain string) ([]string, erro
 }
 
 func (netResolver) LookupIP(ctx context.Context, host string) ([]net.IP, error) {
+	qCtx, cancel := withDNSTimeout(ctx)
+	defer cancel()
 	// "udp" 同时取 A 与 AAAA。
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	addrs, err := net.DefaultResolver.LookupIPAddr(qCtx, host)
 	if err != nil {
 		return nil, mapDNSError(err)
 	}
@@ -32,7 +46,9 @@ func (netResolver) LookupIP(ctx context.Context, host string) ([]net.IP, error) 
 }
 
 func (netResolver) LookupMXHosts(ctx context.Context, domain string) ([]string, error) {
-	mxs, err := net.DefaultResolver.LookupMX(ctx, domain)
+	qCtx, cancel := withDNSTimeout(ctx)
+	defer cancel()
+	mxs, err := net.DefaultResolver.LookupMX(qCtx, domain)
 	if err != nil {
 		return nil, mapDNSError(err)
 	}

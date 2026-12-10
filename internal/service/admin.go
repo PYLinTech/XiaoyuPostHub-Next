@@ -4,24 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
+	"log"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/auth"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/perm"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/smtpd"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/storage"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/store"
-	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/xph"
 )
-
-func xphSeekWhole(ctx context.Context, managed *storage.ManagedStore, key string, hdr xph.Header, dek []byte, sizePlain int64) (io.ReadCloser, error) {
-	return xph.DecryptSeek(ctx, func(octx context.Context, off, ln int64) (io.ReadCloser, error) {
-		rc, _, e := managed.Store.OpenRange(octx, key, off, ln)
-		return rc, e
-	}, hdr, dek, 0, sizePlain)
-}
 
 func (s *Service) ReconcileSMTP(ctx context.Context, listenAddr string) error {
 	if s.SMTP == nil {
@@ -35,15 +28,21 @@ func (s *Service) ReconcileSMTP(ctx context.Context, listenAddr string) error {
 	})
 }
 
-func (s *Service) CreateAPIKey(ctx context.Context, p Principal, name string, scopes []string, workspace string, ttlSec int64) (store.APIKey, string, error) {
+func (s *Service) CreateAPIKey(ctx context.Context, p Principal, name string, scopes []string, workspace string, ttlSec *int64) (store.APIKey, string, error) {
 	if p.IsGuest {
 		return store.APIKey{}, "", ErrUnauthorized
+	}
+	if p.APIKeyID != "" {
+		return store.APIKey{}, "", ErrForbidden
 	}
 	if err := p.requirePerm(perm.API); err != nil {
 		return store.APIKey{}, "", err
 	}
 	if !s.Settings.Runtime(ctx).Site.APIEnabled {
 		return store.APIKey{}, "", ErrDisabled
+	}
+	if ttlSec != nil && *ttlSec <= 0 {
+		return store.APIKey{}, "", fmt.Errorf("%w: ttlSec 必须大于 0（永不过期请留空）", ErrBadRequest)
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -60,9 +59,9 @@ func (s *Service) CreateAPIKey(ctx context.Context, p Principal, name string, sc
 	if err != nil {
 		return store.APIKey{}, "", err
 	}
-	exp := int64(0)
-	if ttlSec > 0 {
-		exp = time.Now().Unix() + ttlSec
+	var exp *int64
+	if ttlSec != nil {
+		exp = store.Int64Ptr(time.Now().Unix() + *ttlSec)
 	}
 	normScopes, err := auth.NormalizeScopes(scopes)
 	if err != nil {
@@ -72,7 +71,63 @@ func (s *Service) CreateAPIKey(ctx context.Context, p Principal, name string, sc
 		UserID: p.User.ID, Name: name, KeyPrefix: prefix, KeyHash: hash,
 		Scopes: normScopes, Workspace: wsNorm, ExpiresAt: exp,
 	})
-	return k, raw, err
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return store.APIKey{}, "", ErrConflict
+		}
+		return store.APIKey{}, "", err
+	}
+	return k, raw, nil
+}
+
+func (s *Service) UpdateAPIKey(ctx context.Context, p Principal, id string, name *string, scopes *[]string) (store.APIKey, error) {
+	if p.IsGuest {
+		return store.APIKey{}, ErrUnauthorized
+	}
+	if p.APIKeyID != "" {
+		return store.APIKey{}, ErrForbidden
+	}
+	if err := p.requirePerm(perm.API); err != nil {
+		return store.APIKey{}, err
+	}
+	if !s.Settings.Runtime(ctx).Site.APIEnabled {
+		return store.APIKey{}, ErrDisabled
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return store.APIKey{}, ErrNotFound
+	}
+	cur, err := s.DB.GetAPIKeyByID(ctx, p.User.ID, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.APIKey{}, ErrNotFound
+		}
+		return store.APIKey{}, err
+	}
+	nextName := cur.Name
+	if name != nil {
+		trimmed := strings.TrimSpace(*name)
+		if trimmed == "" {
+			return store.APIKey{}, fmt.Errorf("%w: API Key 名称不能为空", ErrBadRequest)
+		}
+		nextName = trimmed
+	}
+	nextScopes := cur.Scopes
+	if scopes != nil {
+		normScopes, err := auth.NormalizeScopes(*scopes)
+		if err != nil {
+			return store.APIKey{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
+		}
+		nextScopes = normScopes
+	}
+	updated, err := s.DB.UpdateAPIKey(ctx, p.User.ID, id, nextName, nextScopes)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.APIKey{}, ErrNotFound
+		}
+		return store.APIKey{}, err
+	}
+	return updated, nil
 }
 
 func (s *Service) AdminCreateUser(ctx context.Context, admin Principal, account, password, displayName, groupName string) (PublicUserView, error) {
@@ -80,13 +135,24 @@ func (s *Service) AdminCreateUser(ctx context.Context, admin Principal, account,
 		return PublicUserView{}, err
 	}
 	account = strings.TrimSpace(account)
-	if !validAccountRe.MatchString(account) || len(password) < 8 {
-		return PublicUserView{}, ErrBadRequest
+	if err := validateAccount(account); err != nil {
+		return PublicUserView{}, err
 	}
 	if groupName == "" {
 		groupName = perm.GroupNormal
 	}
-	hash, err := auth.HashPassword(password)
+	g, err := s.DB.GetUserGroup(ctx, groupName)
+	if err != nil {
+		return PublicUserView{}, fmt.Errorf("%w: 用户组不存在", ErrBadRequest)
+	}
+	if (admin.Group.Permissions & g.Permissions) != g.Permissions {
+		return PublicUserView{}, fmt.Errorf("%w: 不能分配高于自身权限的用户组", ErrForbidden)
+	}
+	displayName = strings.TrimSpace(displayName)
+	if displayName == "" {
+		displayName = account
+	}
+	hash, err := hashUserPassword(password)
 	if err != nil {
 		return PublicUserView{}, err
 	}
@@ -115,33 +181,56 @@ func (s *Service) AdminUpdateUser(ctx context.Context, admin Principal, userID i
 	if err != nil {
 		return PublicUserView{}, ErrNotFound
 	}
+	curGroup, err := s.DB.GetUserGroup(ctx, u.GroupName)
+	if err != nil {
+		return PublicUserView{}, err
+	}
+	if (admin.Group.Permissions & curGroup.Permissions) != curGroup.Permissions {
+		return PublicUserView{}, fmt.Errorf("%w: 无权修改高于自身权限的用户", ErrForbidden)
+	}
 	if displayName != nil {
-		u.DisplayName = strings.TrimSpace(*displayName)
+		dn := strings.TrimSpace(*displayName)
+		if dn == "" || utf8.RuneCountInString(dn) > 64 {
+			return PublicUserView{}, fmt.Errorf("%w: 昵称长度需为 1~64", ErrBadRequest)
+		}
+		u.DisplayName = dn
 	}
 	if groupName != nil && *groupName != "" {
-		if _, err := s.DB.GetUserGroup(ctx, *groupName); err != nil {
+		targetGroup, err := s.DB.GetUserGroup(ctx, *groupName)
+		if err != nil {
 			return PublicUserView{}, ErrBadRequest
+		}
+		if (admin.Group.Permissions & targetGroup.Permissions) != targetGroup.Permissions {
+			return PublicUserView{}, fmt.Errorf("%w: 不能分配高于自身权限的用户组", ErrForbidden)
 		}
 		u.GroupName = *groupName
 	}
+	var shouldRevokeSessions bool
 	if status != nil {
+		if *status != store.UserEnabled && *status != store.UserDisabled {
+			return PublicUserView{}, fmt.Errorf("%w: 非法用户状态", ErrBadRequest)
+		}
 		u.Status = *status
 		if *status == store.UserDisabled {
-			_ = s.DB.DeleteUserSessions(ctx, u.ID)
+			shouldRevokeSessions = true
 		}
 	}
 	if newPassword != nil && *newPassword != "" {
-		if len(*newPassword) < 8 {
-			return PublicUserView{}, ErrBadRequest
-		}
-		hash, err := auth.HashPassword(*newPassword)
+		hash, err := hashUserPassword(*newPassword)
 		if err != nil {
 			return PublicUserView{}, err
 		}
 		u.PasswordHash = hash
+		shouldRevokeSessions = true
 	}
 	if err := s.DB.UpdateUser(ctx, u); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return PublicUserView{}, ErrNotFound
+		}
 		return PublicUserView{}, err
+	}
+	if shouldRevokeSessions {
+		_ = s.DB.DeleteUserSessions(ctx, u.ID)
 	}
 	s.DB.WriteAuditLog(ctx, store.AuditLog{
 		ActorID: admin.User.ID, ActorName: admin.User.Account,
@@ -152,7 +241,7 @@ func (s *Service) AdminUpdateUser(ctx context.Context, admin Principal, userID i
 
 type GroupWithQuotas struct {
 	store.UserGroup
-	Quotas map[string]int64 `json:"quotas"`
+	Quotas map[string]*int64 `json:"quotas"`
 }
 
 func (s *Service) AdminListGroups(ctx context.Context) ([]GroupWithQuotas, error) {
@@ -160,9 +249,16 @@ func (s *Service) AdminListGroups(ctx context.Context) ([]GroupWithQuotas, error
 	if err != nil {
 		return nil, err
 	}
+	quotasByGroup, err := s.DB.ListAllGroupQuotas(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]GroupWithQuotas, 0, len(gs))
 	for _, g := range gs {
-		q, _ := s.DB.GetGroupQuotas(ctx, g.Name)
+		q := quotasByGroup[g.Name]
+		if q == nil {
+			q = map[string]*int64{}
+		}
 		out = append(out, GroupWithQuotas{UserGroup: g, Quotas: q})
 	}
 	return out, nil
@@ -172,25 +268,82 @@ func (s *Service) AdminUpsertGroup(ctx context.Context, admin Principal, req Gro
 	if err := admin.requirePerm(perm.AdminGroups); err != nil {
 		return err
 	}
-	if strings.TrimSpace(req.Name) == "" {
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" || len(req.Name) > 64 {
 		return ErrBadRequest
+	}
+	req.DisplayName = strings.TrimSpace(req.DisplayName)
+	if req.DisplayName == "" {
+		req.DisplayName = req.Name
+	}
+	if utf8.RuneCountInString(req.DisplayName) > 64 {
+		return fmt.Errorf("%w: 显示名称不能超过 64 个字符", ErrBadRequest)
+	}
+	if (admin.Group.Permissions & req.Permissions) != req.Permissions {
+		return fmt.Errorf("%w: 不能授予高于自身权限的用户组权限", ErrForbidden)
+	}
+	if existing, err := s.DB.GetUserGroup(ctx, req.Name); err == nil {
+		if (admin.Group.Permissions & existing.Permissions) != existing.Permissions {
+			return fmt.Errorf("%w: 无权修改高于自身权限的用户组", ErrForbidden)
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	for metric, limit := range req.Quotas {
+		switch metric {
+		case "storage", "traffic_daily", "traffic_monthly", "mail_storage":
+		default:
+			return fmt.Errorf("%w: 不支持的配额项 %q", ErrBadRequest, metric)
+		}
+		if limit != nil && *limit < 0 {
+			return fmt.Errorf("%w: 配额 %s 不能为负数（不限制请传 null）", ErrBadRequest, metric)
+		}
 	}
 	if req.DefaultStorageID != "" {
 		if _, err := s.Storage.Get(req.DefaultStorageID); err != nil {
 			return fmt.Errorf("%w: 指定的默认存储池不存在", ErrBadRequest)
 		}
 	}
-	if err := s.DB.UpsertUserGroup(ctx, req.UserGroup); err != nil {
+	if err := s.DB.UpsertUserGroupWithQuotas(ctx, req.UserGroup, req.Quotas); err != nil {
 		return err
-	}
-	if len(req.Quotas) > 0 {
-		if err := s.DB.SetGroupQuotas(ctx, req.Name, req.Quotas); err != nil {
-			return err
-		}
 	}
 	s.DB.WriteAuditLog(ctx, store.AuditLog{
 		ActorID: admin.User.ID, ActorName: admin.User.Account,
 		Action: "admin.group.upsert", Target: req.Name, IP: admin.IP,
+	})
+	return nil
+}
+
+func (s *Service) AdminDeleteGroup(ctx context.Context, admin Principal, name string) error {
+	if err := admin.requirePerm(perm.AdminGroups); err != nil {
+		return err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ErrBadRequest
+	}
+	if perm.IsBuiltinGroup(name) {
+		return ErrConflict
+	}
+	existing, err := s.DB.GetUserGroup(ctx, name)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if (admin.Group.Permissions & existing.Permissions) != existing.Permissions {
+		return fmt.Errorf("%w: 无权删除高于自身权限的用户组", ErrForbidden)
+	}
+	if err := s.DB.DeleteUserGroup(ctx, name); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return ErrConflict
+		}
+		return err
+	}
+	s.DB.WriteAuditLog(ctx, store.AuditLog{
+		ActorID: admin.User.ID, ActorName: admin.User.Account,
+		Action: "admin.group.delete", Target: name, IP: admin.IP,
 	})
 	return nil
 }
@@ -200,18 +353,24 @@ func (s *Service) AdminPurgePhysicalFile(ctx context.Context, admin Principal, c
 	if err := admin.requirePerm(perm.AdminFiles); err != nil {
 		return err
 	}
-	f, err := s.DB.GetFile(ctx, checksum)
+	f, err := s.DB.ClaimFileForPurge(ctx, checksum, false)
 	if err != nil {
-		return ErrNotFound
-	}
-	if f.RefCount > 0 {
-		return fmt.Errorf("%w: 文件仍有活动引用 (%d)", ErrConflict, f.RefCount)
-	}
-	if managed, err := s.Storage.Get(f.StorageID); err == nil {
-		_ = managed.Store.Delete(ctx, f.ObjectKey)
-	}
-	if err := s.DB.UpdateFileStatus(ctx, f.Checksum, store.FilePurged, "admin purged", admin.User.ID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrNotFound
+		}
+		if errors.Is(err, store.ErrConflict) {
+			return fmt.Errorf("%w: 文件仍有活动引用", ErrConflict)
+		}
 		return err
+	}
+	managed, err := s.Storage.Get(f.StorageID)
+	if err != nil {
+		_ = s.DB.RevertClaimedPurge(ctx, f.Checksum, f.Status, f.ArchivePurgeAt)
+		return ErrNoStorage
+	}
+	if derr := managed.Store.Delete(ctx, f.ObjectKey); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
+		_ = s.DB.RevertClaimedPurge(ctx, f.Checksum, f.Status, f.ArchivePurgeAt)
+		return derr
 	}
 	s.DB.WriteAuditLog(ctx, store.AuditLog{
 		ActorID: admin.User.ID, ActorName: admin.User.Account,
@@ -227,16 +386,37 @@ func (s *Service) RunMaintenanceTick(ctx context.Context) {
 
 	_, _ = s.DB.PurgeExpiredSessions(ctx, now)
 	_, _ = s.DB.PurgeExpiredTickets(ctx, now)
+	_, _ = s.DB.PurgeFinishedUploadTasks(ctx, now-86400, 500)
+	_, _ = s.DB.PurgeExpiredArchiveBatches(ctx, now)
 
-	if expiredUps, err := s.DB.ListExpiredUploadTasks(ctx, now, 50); err == nil {
+	var activePoolIDs []string
+	for _, cfg := range s.Storage.List() {
+		if cfg.Status != storage.StatusDisabled {
+			activePoolIDs = append(activePoolIDs, cfg.ID)
+		}
+	}
+	if expiredUps, err := s.DB.ListExpiredUploadTasks(ctx, now, activePoolIDs, 50); err == nil {
 		for _, up := range expiredUps {
-			if m, e := s.Storage.Get(up.StorageID); e == nil {
-				if up.UploadID != "" {
-					_ = m.Store.AbortMultipart(ctx, up.ObjectKey, up.UploadID)
-				}
-				_ = m.Store.Delete(ctx, up.ObjectKey)
+			m, e := s.Storage.Get(up.StorageID)
+			if e != nil {
+				continue
 			}
-			_ = s.DB.DeleteUploadTask(ctx, up.ID)
+			claimed, cerr := s.DB.ClaimExpiredUploadTask(ctx, up.ID)
+			if cerr != nil {
+				continue
+			}
+			cleanOK := true
+			if claimed.UploadID != "" {
+				if aerr := m.Store.AbortMultipart(ctx, claimed.ObjectKey, claimed.UploadID); aerr != nil && !errors.Is(aerr, storage.ErrNotFound) {
+					cleanOK = false
+				}
+			}
+			if derr := m.Store.Delete(ctx, claimed.ObjectKey); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
+				cleanOK = false
+			}
+			if cleanOK {
+				_ = s.DB.DeleteUploadTask(ctx, claimed.ID)
+			}
 		}
 	}
 
@@ -244,10 +424,19 @@ func (s *Service) RunMaintenanceTick(ctx context.Context) {
 
 	if dueFiles, err := s.DB.ListPurgeDueFiles(ctx, now, 100); err == nil {
 		for _, f := range dueFiles {
-			if m, e := s.Storage.Get(f.StorageID); e == nil {
-				_ = m.Store.Delete(ctx, f.ObjectKey)
+			claimed, cerr := s.DB.ClaimFileForPurge(ctx, f.Checksum, true)
+			if cerr != nil {
+				continue
 			}
-			_ = s.DB.UpdateFileStatus(ctx, f.Checksum, store.FilePurged, "archive expired", 0)
+			m, e := s.Storage.Get(claimed.StorageID)
+			if e != nil {
+				_ = s.DB.RevertClaimedPurge(ctx, claimed.Checksum, claimed.Status, claimed.ArchivePurgeAt)
+				continue
+			}
+			if derr := m.Store.Delete(ctx, claimed.ObjectKey); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
+				log.Printf("[WARN] 清理物理对象 %s 失败: %v", claimed.ObjectKey, derr)
+				_ = s.DB.RevertClaimedPurge(ctx, claimed.Checksum, claimed.Status, claimed.ArchivePurgeAt)
+			}
 		}
 	}
 }

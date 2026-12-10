@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/storage"
@@ -17,6 +18,18 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func parseLimitFlag(name, raw string) *int64 {
+	v := strings.TrimSpace(raw)
+	if v == "" || strings.EqualFold(v, "unlimited") {
+		return nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		log.Fatalf("参数 --%s=%q 无效：不限制请填 unlimited，限制时必须为正整数", name, raw)
+	}
+	return &n
 }
 
 func main() {
@@ -33,9 +46,9 @@ func main() {
 
 		storageID   = flag.String("storage-id", "stg_default_main", "目标初始存储池 ID")
 		storageName = flag.String("storage-name", "主存储池", "目标初始存储池名称")
-		driver      = flag.String("driver", "local", "目标存储驱动: local | cos")
-		quotaBytes  = flag.Int64("quota-bytes", 0, "存储池容量上限字节数（0 为不限）")
-		maxFileB    = flag.Int64("max-file-bytes", 0, "单文件上限字节数（0 为不限）")
+		driver      = flag.String("driver", "local", "目标存储驱动: local | object")
+		quotaBytes  = flag.String("quota-bytes", "unlimited", "存储池容量上限字节数（unlimited 为不限制，限制时填正整数）")
+		maxFileB    = flag.String("max-file-bytes", "unlimited", "单文件上限字节数（unlimited 为不限制，限制时填正整数）")
 		chunkBytes  = flag.Int64("chunk-bytes", storage.DefaultUploadChunkBytes, "分片大小字节数")
 		upConc      = flag.Int("upload-concurrency", storage.DefaultUploadConcurrency, "上传并发数")
 		dnConc      = flag.Int("download-concurrency", storage.DefaultDownloadConcurrency, "下载并发数")
@@ -44,15 +57,16 @@ func main() {
 		localRoot   = flag.String("local-root", "", "local 驱动根目录（默认 <dst-dir>/objects）")
 		localAtomic = flag.Bool("local-atomic", true, "local 驱动是否启用原子写")
 
-		cosSID     = flag.String("cos-secret-id", envOr("COS_SECRET_ID", ""), "COS SecretId")
-		cosSKey    = flag.String("cos-secret-key", envOr("COS_SECRET_KEY", ""), "COS SecretKey")
-		cosBucket  = flag.String("cos-bucket", "", "COS Bucket")
-		cosRegion  = flag.String("cos-region", "ap-shanghai", "COS Region")
-		cosPrefix  = flag.String("cos-prefix", "", "COS 对象前缀（可选）")
-		cosInt     = flag.String("cos-endpoint-internal", "", "COS 内网端点")
-		cosPub     = flag.String("cos-endpoint-public", "", "COS 公网端点")
-		cosFetch   = flag.String("cos-fetch-mode", "internal", "COS 服务端取回模式: internal | public")
-		cosDirect  = flag.Bool("cos-direct-download", false, "COS 是否允许前端预签名直连下载")
+		objProvider = flag.String("object-provider", string(storage.ProviderCOS), "对象存储实现: cos")
+		objAK       = flag.String("object-ak", envOr("COS_SECRET_ID", ""), "对象存储 AccessKeyID")
+		objSK       = flag.String("object-sk", envOr("COS_SECRET_KEY", ""), "对象存储 AccessKeySecret")
+		objBucket   = flag.String("object-bucket", "", "对象存储 Bucket")
+		objRegion   = flag.String("object-region", "ap-shanghai", "对象存储 Region")
+		objPrefix   = flag.String("object-prefix", "", "对象前缀（可选）")
+		objInt      = flag.String("object-endpoint-internal", "", "对象存储内网端点")
+		objPub      = flag.String("object-endpoint-public", "", "对象存储公网端点")
+		objFetch    = flag.String("object-fetch-mode", "internal", "服务端取回模式: internal | public")
+		objDirect   = flag.Bool("object-direct-download", false, "是否允许前端预签名直连下载")
 	)
 	flag.Parse()
 
@@ -68,8 +82,8 @@ func main() {
 		Status:              storage.StatusActive,
 		IsDefault:           true,
 		Priority:            10,
-		QuotaBytes:          *quotaBytes,
-		MaxFileBytes:        *maxFileB,
+		QuotaBytes:          parseLimitFlag("quota-bytes", *quotaBytes),
+		MaxFileBytes:        parseLimitFlag("max-file-bytes", *maxFileB),
 		UploadChunkBytes:    *chunkBytes,
 		UploadConcurrency:   *upConc,
 		DownloadConcurrency: *dnConc,
@@ -81,17 +95,18 @@ func main() {
 			root = *dstDir + "/objects"
 		}
 		stCfg.Local = &storage.LocalConfig{RootDir: root, AtomicWrite: *localAtomic}
-	} else if stCfg.Driver == storage.DriverCOS {
-		stCfg.COS = &storage.COSConfig{
-			SecretID:              *cosSID,
-			SecretKey:             *cosSKey,
-			Bucket:                *cosBucket,
-			Region:                *cosRegion,
-			Prefix:                *cosPrefix,
-			EndpointInternal:      *cosInt,
-			EndpointPublic:        *cosPub,
-			ServerFetchMode:       storage.ServerFetchMode(*cosFetch),
-			DirectDownloadEnabled: *cosDirect,
+	} else if stCfg.Driver == storage.DriverObject {
+		stCfg.Object = &storage.ObjectConfig{
+			Provider:              storage.ObjectProvider(*objProvider),
+			AccessKeyID:           *objAK,
+			AccessKeySecret:       *objSK,
+			Bucket:                *objBucket,
+			Region:                *objRegion,
+			Prefix:                *objPrefix,
+			EndpointInternal:      *objInt,
+			EndpointPublic:        *objPub,
+			ServerFetchMode:       storage.ServerFetchMode(*objFetch),
+			DirectDownloadEnabled: *objDirect,
 		}
 	}
 

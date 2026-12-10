@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>后端请求得到地址后，前端直接去拿</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    body { margin: 0; background: #e8e8e8; color: #202020; }
+    main { max-width: 680px; margin: 8vh auto; padding: 32px; background: #f5f5f5; border: 1px solid #d0d0d0; border-radius: 14px; }
+    h1 { margin: 0 0 12px; font-size: 24px; }
+    p { line-height: 1.7; }
+    .muted { color: #666; font-size: 14px; }
+    form { display: grid; gap: 12px; margin: 24px 0; }
+    label { display: grid; gap: 6px; font-size: 14px; }
+    input { padding: 10px 12px; border: 1px solid #c8c8c8; border-radius: 8px; background: #fff; font: inherit; }
+    button { justify-self: start; padding: 10px 18px; border: 0; border-radius: 8px; background: #333; color: #fff; font: inherit; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: wait; }
+    #status { min-height: 1.5em; white-space: pre-wrap; }
+    #status.error { color: #a12b2b; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>后端请求得到地址后，前端直接去拿</h1>
+  <p>浏览器只向后端要一份交付计划，再拿计划里的存储池直出地址直接取密文，并在浏览器本地解密、校验后保存。API Key 只保存在后端，文件字节不经过站点，也不经过你的后端。</p>
+  <form id="delivery-form">
+    <label>工作区路径
+      <input id="path" value="/docs/report.pdf" autocomplete="off">
+    </label>
+    <button type="submit">获取计划并下载</button>
+  </form>
+  <p id="status" class="muted">等待操作。</p>
+  <p class="muted">本地解密需要 HTTPS 或 localhost，并依赖 WebCrypto。示例后端没有登录校验，部署到公网前请补上自己的鉴权与访问控制。直连交付的票据按访客网段绑定：示例后端已代传你的真实 IP。若示例后端在反向代理后，用 TRUSTED_PROXIES（逗号分隔的 IP 或 CIDR）声明代理网段，示例会从 X-Forwarded-For 右侧跳过受信代理取真实访客；默认不信任该头，直接使用 TCP 对端地址。站点侧「可信代理」只作用于站点自身的入站请求，不会替示例后端判断转发头。</p>
+</main>
+<script type="module">
+  import {
+    createClientKeyPair,
+    encryptionSupported,
+    receiveDelivery,
+    reportSettlement,
+    requestDeliveryPlan,
+    saveDelivery,
+  } from "./browser-delivery.mjs";
+
+  const form = document.querySelector("#delivery-form");
+  const input = document.querySelector("#path");
+  const status = document.querySelector("#status");
+  const button = form.querySelector("button");
+
+  function show(text, isError = false) {
+    status.textContent = text;
+    status.classList.toggle("error", isError);
+  }
+
+  function progressText(event) {
+    if (!event || !event.bytesTotal) return event?.message || "处理中…";
+    const percent = Math.min(100, Math.floor((event.bytesDone / event.bytesTotal) * 100));
+    return `${event.message} ${percent}%（${event.bytesDone.toLocaleString("zh-CN")} / ${event.bytesTotal.toLocaleString("zh-CN")} 字节）`;
+  }
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const path = input.value.trim();
+    if (!path) {
+      show("请填写工作区路径。", true);
+      return;
+    }
+    if (!encryptionSupported()) {
+      show("当前环境不支持本地解密：请通过 HTTPS（或 localhost）打开本页。", true);
+      return;
+    }
+
+    button.disabled = true;
+    try {
+      show("正在生成临时密钥并申请交付计划…");
+      const pair = await createClientKeyPair();
+      const plan = await requestDeliveryPlan("/api/delivery/plan", path, pair);
+
+      show("正在直接从对象存储直出地址取密文并本地解密…");
+      const result = await receiveDelivery(plan, pair, {
+        onProgress: (progress) => show(progressText(progress)),
+      });
+
+      const settled = await reportSettlement("/api/delivery/settle", plan, result.bytes);
+      saveDelivery(result);
+      const saved = result.savedAs ? `已保存为 ${result.savedAs}` : "已交给浏览器下载";
+      show(
+        `${result.fileName || path} 下载完成，共 ${result.bytes.toLocaleString("zh-CN")} 字节，` +
+          `SHA-256 ${result.checksum}；${saved}。` +
+          (settled ? "" : "\n交付票据回执失败，站点可能稍后按超时处理。"),
+      );
+    } catch (err) {
+      // 失败或取消时不回执：密文票据一旦回执即按预扣全额结算，不回执则到期退款。
+      const message = err?.name === "AbortError" ? "已取消。" : err?.message || "请求失败";
+      show(message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>
