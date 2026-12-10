@@ -643,9 +643,19 @@ func (s *Service) buildUploadCacheStatus(ctx context.Context) (UploadCacheStatus
 	return view, nil
 }
 
+func requireUploadCacheAdmin(admin Principal) error {
+	if admin.IsGuest {
+		return ErrUnauthorized
+	}
+	if admin.HasPerm(perm.AdminSystem) || admin.HasPerm(perm.AdminStorage) {
+		return nil
+	}
+	return ErrForbidden
+}
+
 // AdminGetUploadCacheStatus 查询本地上传缓存配置、目录健康度、空间占用及异步同步队列状态。
 func (s *Service) AdminGetUploadCacheStatus(ctx context.Context, admin Principal) (UploadCacheStatusView, error) {
-	if err := admin.requirePerm(perm.AdminStorage); err != nil {
+	if err := requireUploadCacheAdmin(admin); err != nil {
 		return UploadCacheStatusView{}, err
 	}
 	return s.buildUploadCacheStatus(ctx)
@@ -653,7 +663,7 @@ func (s *Service) AdminGetUploadCacheStatus(ctx context.Context, admin Principal
 
 // AdminUpdateUploadCache 更新本地上传缓存开关、目录和容量上限。
 func (s *Service) AdminUpdateUploadCache(ctx context.Context, admin Principal, enabled bool, dir string, maxBytes int64) (UploadCacheStatusView, error) {
-	if err := admin.requirePerm(perm.AdminStorage); err != nil {
+	if err := requireUploadCacheAdmin(admin); err != nil {
 		return UploadCacheStatusView{}, err
 	}
 	cleanDir := strings.TrimSpace(dir)
@@ -698,7 +708,7 @@ func (s *Service) AdminUpdateUploadCache(ctx context.Context, admin Principal, e
 
 // AdminRetryUploadCacheSync 立即重试全部失败的本地缓存异步同步任务。
 func (s *Service) AdminRetryUploadCacheSync(ctx context.Context, admin Principal) (int64, UploadCacheStatusView, error) {
-	if err := admin.requirePerm(perm.AdminStorage); err != nil {
+	if err := requireUploadCacheAdmin(admin); err != nil {
 		return 0, UploadCacheStatusView{}, err
 	}
 	n, err := s.DB.RetryFailedSyncJobs(ctx)

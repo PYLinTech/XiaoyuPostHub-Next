@@ -6,7 +6,6 @@ import type {
   ObjectProviderInfo,
   StoragePoolView,
   StorageProbeResult,
-  UploadCacheStatusView,
 } from '@/api/types'
 import AppButton from '@/components/ui/AppButton.vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
@@ -16,7 +15,6 @@ import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import FormField from '@/components/ui/FormField.vue'
 import NumberStepperInput from '@/components/ui/NumberStepperInput.vue'
 import OverlayScrollTrack from '@/components/ui/OverlayScrollTrack.vue'
-import SizeUnitInput, { type UnitOption } from '@/components/ui/SizeUnitInput.vue'
 import { useContextMenu } from '@/composables/useContextMenu'
 import { createRequestGate, describeError, logError } from '@/lib/async'
 import { formatBytes } from '@/lib/format'
@@ -33,115 +31,6 @@ const pools = ref<StoragePoolView[]>([])
 const providers = ref<ObjectProviderInfo[]>([])
 const loading = ref(false)
 const keyword = ref('')
-
-// ---------------------------------------------------------------- 本地上传缓存配置
-
-const cacheUnitOptions: UnitOption[] = [
-  { value: 'MB', label: 'MB' },
-  { value: 'GB', label: 'GB' },
-  { value: 'TB', label: 'TB' },
-]
-
-const UNIT_FACTOR: Record<string, number> = {
-  MB: 1024 * 1024,
-  GB: 1024 * 1024 * 1024,
-  TB: 1024 * 1024 * 1024 * 1024,
-}
-
-const uploadCacheStatus = ref<UploadCacheStatusView | null>(null)
-const cacheSaving = ref(false)
-const cacheRetrying = ref(false)
-const cacheForm = reactive({
-  enabled: false,
-  dir: '',
-  maxAmount: '10',
-  maxUnit: 'GB',
-})
-
-function applyUploadCacheStatus(st: UploadCacheStatusView): void {
-  uploadCacheStatus.value = st
-  cacheForm.enabled = st.enabled
-  cacheForm.dir = st.dir
-  const bytes = st.maxBytes
-  if (bytes <= 0) {
-    cacheForm.maxAmount = '10'
-    cacheForm.maxUnit = 'GB'
-  } else if (bytes >= UNIT_FACTOR.TB && bytes % UNIT_FACTOR.TB === 0) {
-    cacheForm.maxAmount = String(bytes / UNIT_FACTOR.TB)
-    cacheForm.maxUnit = 'TB'
-  } else if (bytes >= UNIT_FACTOR.GB && bytes % UNIT_FACTOR.GB === 0) {
-    cacheForm.maxAmount = String(bytes / UNIT_FACTOR.GB)
-    cacheForm.maxUnit = 'GB'
-  } else if (bytes % UNIT_FACTOR.MB === 0) {
-    cacheForm.maxAmount = String(bytes / UNIT_FACTOR.MB)
-    cacheForm.maxUnit = 'MB'
-  } else if (bytes >= UNIT_FACTOR.GB) {
-    cacheForm.maxAmount = Number((bytes / UNIT_FACTOR.GB).toFixed(2)).toString()
-    cacheForm.maxUnit = 'GB'
-  } else {
-    cacheForm.maxAmount = Number((bytes / UNIT_FACTOR.MB).toFixed(2)).toString()
-    cacheForm.maxUnit = 'MB'
-  }
-}
-
-const cacheUsagePct = computed(() => {
-  const st = uploadCacheStatus.value
-  if (!st || st.maxBytes <= 0) return 0
-  return Math.min(100, Math.round((st.usedBytes / st.maxBytes) * 100))
-})
-
-const cacheBadge = computed(() => {
-  const st = uploadCacheStatus.value
-  if (!st) return { label: '加载中', cls: '' }
-  if (!st.enabled) return { label: '未启用', cls: '' }
-  if (!st.healthy) return { label: '目录异常', cls: 'badge--danger' }
-  return { label: '已启用', cls: 'badge--success' }
-})
-
-const cacheRecentFailures = computed(() =>
-  (uploadCacheStatus.value?.queue.recentJobs ?? []).filter((j) => j.state === 'failed'),
-)
-
-async function saveUploadCache(): Promise<void> {
-  if (cacheSaving.value) return
-  const factor = UNIT_FACTOR[cacheForm.maxUnit] ?? UNIT_FACTOR.GB
-  const rawNum = Number.parseFloat(cacheForm.maxAmount.trim())
-  const maxBytes = Number.isFinite(rawNum) && rawNum > 0 ? Math.round(rawNum * factor) : 0
-  if (cacheForm.enabled && (!cacheForm.dir.trim() || maxBytes < UNIT_FACTOR.MB)) {
-    toasts.error('参数不完整', '启用本地上传缓存需填写目录并设置至少 1 MB 容量上限')
-    return
-  }
-  cacheSaving.value = true
-  try {
-    const st = await api.put<UploadCacheStatusView>('/api/admin/upload-cache', {
-      enabled: cacheForm.enabled,
-      dir: cacheForm.dir.trim(),
-      maxBytes,
-    })
-    applyUploadCacheStatus(st)
-    toasts.success('上传缓存配置已保存')
-  } catch (err) {
-    toasts.error('保存上传缓存配置失败', describeError(err))
-  } finally {
-    cacheSaving.value = false
-  }
-}
-
-async function retryUploadCacheSync(): Promise<void> {
-  if (cacheRetrying.value) return
-  cacheRetrying.value = true
-  try {
-    const res = await api.post<{ retried: number; status: UploadCacheStatusView }>(
-      '/api/admin/upload-cache/retry',
-    )
-    applyUploadCacheStatus(res.status)
-    toasts.success(res.retried > 0 ? `已重新唤醒 ${res.retried} 个同步任务` : '当前没有待重试任务')
-  } catch (err) {
-    toasts.error('重试失败', describeError(err))
-  } finally {
-    cacheRetrying.value = false
-  }
-}
 
 const filteredPools = computed(() => {
   const q = keyword.value.trim().toLowerCase()
@@ -194,15 +83,13 @@ async function loadAll(): Promise<void> {
   const token = gate.next()
   loading.value = true
   try {
-    const [pList, provList, cacheRes] = await Promise.all([
+    const [pList, provList] = await Promise.all([
       api.get<StoragePoolView[] | null>('/api/admin/storages'),
       api.get<ObjectProviderInfo[] | null>('/api/admin/storages/providers'),
-      api.get<UploadCacheStatusView>('/api/admin/upload-cache').catch(() => null),
     ])
     if (!gate.isLatest(token)) return
     pools.value = Array.isArray(pList) ? pList : []
     providers.value = Array.isArray(provList) ? provList : []
-    if (cacheRes) applyUploadCacheStatus(cacheRes)
   } catch (err) {
     if (!gate.isLatest(token)) return
     logError('admin.storages.list', err)
@@ -616,126 +503,6 @@ const scrollHandlers = useOverlayScroll(listEl, 'y')
 
     <section class="ac-stage ovscroll-layer ovscroll-layer--y">
       <div ref="listEl" class="ac-scroll ovscroll">
-        <section class="uc-card" aria-label="本地上传缓存">
-          <div class="uc-head">
-            <div class="uc-title-wrap">
-              <span class="uc-emblem">
-                <AppIcon name="hardDrive" :size="16" />
-              </span>
-              <div>
-                <div class="uc-title-row">
-                  <strong class="uc-title">本地上传缓存</strong>
-                  <span class="badge" :class="cacheBadge.cls">{{ cacheBadge.label }}</span>
-                </div>
-                <p class="uc-desc">
-                  上传至对象存储时先在本地落盘、合并校验并立即交付，随后由后台异步同步至目标存储池并自动清理缓存；缓存未启用或满额时自动直写目标存储。
-                </p>
-              </div>
-            </div>
-
-            <div class="uc-actions">
-              <div class="uc-switch-wrap">
-                <span class="uc-switch-label">启用</span>
-                <button
-                  type="button"
-                  role="switch"
-                  class="ac-switch"
-                  :class="{ 'ac-switch--on': cacheForm.enabled }"
-                  :aria-checked="cacheForm.enabled"
-                  aria-label="启用本地上传缓存"
-                  :disabled="cacheSaving"
-                  @click="cacheForm.enabled = !cacheForm.enabled"
-                >
-                  <span class="ac-switch__thumb" />
-                </button>
-              </div>
-              <AppButton size="sm" variant="primary" :loading="cacheSaving" @click="saveUploadCache">
-                保存配置
-              </AppButton>
-            </div>
-          </div>
-
-          <div class="uc-fields">
-            <FormField label="缓存目录" hint="服务端本地独立绝对路径，不可与本地存储池目录重叠">
-              <input
-                v-model="cacheForm.dir"
-                type="text"
-                class="input mono"
-                placeholder="/data/upload-cache"
-                :disabled="cacheSaving"
-              />
-            </FormField>
-
-            <FormField label="缓存容量上限" hint="达到上限时新上传将自动直写目标存储池">
-              <SizeUnitInput
-                v-model:amount="cacheForm.maxAmount"
-                v-model:unit="cacheForm.maxUnit"
-                :options="cacheUnitOptions"
-                placeholder="10"
-                :disabled="cacheSaving"
-              />
-            </FormField>
-          </div>
-
-          <div v-if="uploadCacheStatus" class="uc-stats">
-            <div class="uc-stat-block">
-              <div class="uc-stat-row">
-                <span>缓存占用</span>
-                <span class="mono">
-                  {{ formatBytes(uploadCacheStatus.usedBytes) }}
-                  <template v-if="uploadCacheStatus.maxBytes > 0">
-                    / {{ formatBytes(uploadCacheStatus.maxBytes) }} ({{ cacheUsagePct }}%)
-                  </template>
-                </span>
-              </div>
-              <div class="meter meter--slim">
-                <div
-                  class="meter__fill"
-                  :class="cacheUsagePct >= 90 ? 'meter__fill--danger' : cacheUsagePct >= 75 ? 'meter__fill--warn' : ''"
-                  :style="{ width: `${cacheUsagePct}%` }"
-                />
-              </div>
-              <div class="uc-stat-sub">
-                暂存 {{ formatBytes(uploadCacheStatus.stagingBytes) }} · 待同步 {{ formatBytes(uploadCacheStatus.pendingSyncBytes) }}
-                <template v-if="uploadCacheStatus.diskFreeBytes !== null">
-                  · 磁盘剩余 {{ formatBytes(uploadCacheStatus.diskFreeBytes) }}
-                </template>
-              </div>
-            </div>
-
-            <div class="uc-queue">
-              <div class="uc-queue-counts">
-                <span class="badge">待同步 {{ uploadCacheStatus.queue.pending }}</span>
-                <span class="badge" :class="uploadCacheStatus.queue.syncing > 0 ? 'badge--accent' : ''">
-                  同步中 {{ uploadCacheStatus.queue.syncing }}
-                </span>
-                <span class="badge" :class="uploadCacheStatus.queue.failed > 0 ? 'badge--danger' : ''">
-                  失败 {{ uploadCacheStatus.queue.failed }}
-                </span>
-              </div>
-              <AppButton
-                v-if="uploadCacheStatus.queue.failed > 0"
-                size="sm"
-                :loading="cacheRetrying"
-                @click="retryUploadCacheSync"
-              >
-                立即重试
-              </AppButton>
-            </div>
-          </div>
-
-          <p v-if="uploadCacheStatus?.healthNote" class="uc-alert">
-            {{ uploadCacheStatus.healthNote }}
-          </p>
-
-          <div v-if="cacheRecentFailures.length > 0" class="uc-failures">
-            <div v-for="job in cacheRecentFailures.slice(0, 3)" :key="job.checksum" class="uc-failure-item">
-              <code class="mono truncate">{{ job.objectKey }}</code>
-              <span class="uc-failure-err truncate">{{ job.lastError || '同步失败' }}（重试 {{ job.attempts }} 次）</span>
-            </div>
-          </div>
-        </section>
-
         <div v-if="loading && pools.length === 0" class="ac-empty">
           <span class="spinner" />
           <p class="faint">正在加载存储池…</p>
@@ -1228,171 +995,6 @@ const scrollHandlers = useOverlayScroll(listEl, 'y')
 </template>
 
 <style scoped>
-.uc-card {
-  margin: var(--sp-3) var(--sp-4) 0;
-  padding: var(--sp-4);
-  border: 1px solid var(--c-border);
-  border-radius: var(--r-md);
-  background: var(--c-surface);
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-3);
-}
-
-.uc-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--sp-3);
-  flex-wrap: wrap;
-}
-
-.uc-title-wrap {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--sp-3);
-  flex: 1;
-  min-width: 240px;
-}
-
-.uc-emblem {
-  width: 34px;
-  height: 34px;
-  border-radius: var(--r-sm);
-  background: var(--c-accent-weak);
-  color: var(--c-accent);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-}
-
-.uc-title-row {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-}
-
-.uc-title {
-  font-size: var(--fs-md);
-  font-weight: 600;
-  color: var(--c-text);
-}
-
-.uc-desc {
-  margin: 4px 0 0;
-  font-size: var(--fs-xs);
-  color: var(--c-text-muted);
-  line-height: 1.45;
-}
-
-.uc-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  flex: none;
-}
-
-.uc-switch-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-2);
-}
-
-.uc-switch-label {
-  font-size: var(--fs-xs);
-  color: var(--c-text-muted);
-}
-
-.uc-fields {
-  display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(220px, 1fr);
-  gap: var(--sp-3);
-}
-
-@media (max-width: 760px) {
-  .uc-fields {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.uc-stats {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-4);
-  flex-wrap: wrap;
-  padding: var(--sp-3);
-  border-radius: var(--r-sm);
-  background: var(--c-surface-2);
-  border: 1px solid var(--c-border);
-}
-
-.uc-stat-block {
-  flex: 1;
-  min-width: 240px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.uc-stat-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: var(--fs-xs);
-  color: var(--c-text);
-}
-
-.uc-stat-sub {
-  font-size: 11px;
-  color: var(--c-text-faint);
-}
-
-.uc-queue {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
-}
-
-.uc-queue-counts {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-1);
-}
-
-.uc-alert {
-  margin: 0;
-  padding: var(--sp-2) var(--sp-3);
-  border-radius: var(--r-sm);
-  background: var(--c-danger-weak);
-  color: var(--c-danger);
-  font-size: var(--fs-xs);
-}
-
-.uc-failures {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: var(--sp-2) var(--sp-3);
-  border-radius: var(--r-sm);
-  background: var(--c-surface-2);
-  border: 1px solid var(--c-border);
-  font-size: var(--fs-xs);
-}
-
-.uc-failure-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-3);
-}
-
-.uc-failure-err {
-  color: var(--c-danger);
-}
-
 .st-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) 104px 80px 168px 96px 68px;

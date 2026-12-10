@@ -172,7 +172,7 @@ func (s *Server) handleAdminProbeStorage(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleAdminGetUploadCache(w http.ResponseWriter, r *http.Request) {
-	p, ok := s.requireAdminPerm(w, r, perm.AdminStorage)
+	p, ok := s.requireAnyAdminPerm(w, r, perm.AdminSystem, perm.AdminStorage)
 	if !ok {
 		return
 	}
@@ -185,7 +185,7 @@ func (s *Server) handleAdminGetUploadCache(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleAdminUpdateUploadCache(w http.ResponseWriter, r *http.Request) {
-	p, ok := s.requireAdminPerm(w, r, perm.AdminStorage)
+	p, ok := s.requireAnyAdminPerm(w, r, perm.AdminSystem, perm.AdminStorage)
 	if !ok {
 		return
 	}
@@ -207,7 +207,7 @@ func (s *Server) handleAdminUpdateUploadCache(w http.ResponseWriter, r *http.Req
 }
 
 func (s *Server) handleAdminRetryUploadCache(w http.ResponseWriter, r *http.Request) {
-	p, ok := s.requireAdminPerm(w, r, perm.AdminStorage)
+	p, ok := s.requireAnyAdminPerm(w, r, perm.AdminSystem, perm.AdminStorage)
 	if !ok {
 		return
 	}
@@ -1138,6 +1138,11 @@ func (s *Server) handleAdminSetSettings(w http.ResponseWriter, r *http.Request) 
 	for k := range req {
 		if settings.IsSecretKey(k) {
 			writeErr(w, fmt.Errorf("%w: 密钥类配置禁止通过此接口修改", service.ErrForbidden))
+			return
+		}
+		switch k {
+		case settings.KeyUploadCacheEnabled, settings.KeyUploadCacheDir, settings.KeyUploadCacheMaxBytes:
+			writeErr(w, fmt.Errorf("%w: 本地上传缓存配置请通过上传缓存专用接口修改", service.ErrBadRequest))
 			return
 		}
 	}

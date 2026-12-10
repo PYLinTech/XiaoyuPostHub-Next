@@ -390,6 +390,14 @@ func TestUploadCacheEndToEndAndFallbacks(t *testing.T) {
 		t.Fatalf("admin retry endpoint failed: %d %+v", code, res.Error)
 	}
 
+	// Verify /api/admin/settings rejects bare mutation of upload.cache_* keys
+	code, _ = doReq(t, "PUT", appSrv.URL+"/api/admin/settings", adminTok, map[string]any{
+		"upload.cache_dir": "/tmp",
+	})
+	if code != 400 {
+		t.Fatalf("expected 400 when trying to bypass upload cache endpoint via /api/admin/settings, got %d", code)
+	}
+
 	zipBytes, err := sdkasset.Zip()
 	if err != nil {
 		t.Fatal(err)
