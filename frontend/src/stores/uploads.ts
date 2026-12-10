@@ -32,6 +32,9 @@ const activeAborts = new Map<string, Set<() => void>>()
 const listeners = new Set<CompletionListener>()
 const MAX_SHA256_BYTES = 64 * 1024 * 1024
 const MAX_CONCURRENT_FILES = 2
+const CHUNK_RETRY_DELAYS_MS = [1000, 2000, 4000]
+const CHUNK_STALL_TIMEOUT_MS = 90_000
+const CHUNK_RESPONSE_TIMEOUT_MS = 120_000
 let runningFiles = 0
 
 function notifyComplete(parentPath: string): void {
@@ -88,6 +91,42 @@ function registerAbort(id: string, abortFn: () => void): () => void {
   }
 }
 
+function defaultUploadErrorMessage(status: number): string {
+  if (status === 408) return '上传分片超时（408），请重试'
+  if (status === 413) return '上传体积超出服务端限制（413）'
+  if (status === 429) return '请求过于频繁（429），请稍后重试'
+  if (status === 502 || status === 503 || status === 504) return `服务端网关暂时不可用（${status}）`
+  return status > 0 ? `上传失败（HTTP ${status}）` : '上传失败'
+}
+
+function isRetryableChunkError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    (err.status === 0 ||
+      err.status === 408 ||
+      err.status === 429 ||
+      err.status === 502 ||
+      err.status === 503 ||
+      err.status === 504)
+  )
+}
+
+function sleepWithAbort(itemId: string, ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    let unregister = () => {}
+    const timer = window.setTimeout(() => {
+      unregister()
+      resolve()
+    }, ms)
+    unregister = registerAbort(itemId, () => {
+      window.clearTimeout(timer)
+      unregister()
+      reject(new DOMException('上传已取消', 'AbortError'))
+    })
+  })
+}
+
 function xhrSend(
   itemId: string,
   method: string,
@@ -95,6 +134,7 @@ function xhrSend(
   body: Blob,
   headers: Record<string, string>,
   onProgress?: (loaded: number) => void,
+  enableWatchdog = false,
 ): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
@@ -106,23 +146,59 @@ function xhrSend(
     for (const [k, v] of Object.entries(headers)) {
       xhr.setRequestHeader(k, v)
     }
+
+    let stallTimer: number | undefined
+    let timedOut = false
+    const clearWatchdog = () => {
+      if (stallTimer !== undefined) {
+        window.clearTimeout(stallTimer)
+        stallTimer = undefined
+      }
+    }
+    const armWatchdog = (ms: number) => {
+      if (!enableWatchdog) return
+      clearWatchdog()
+      stallTimer = window.setTimeout(() => {
+        timedOut = true
+        xhr.abort()
+      }, ms)
+    }
+
     if (onProgress) {
       xhr.upload.onprogress = (event) => {
+        armWatchdog(CHUNK_STALL_TIMEOUT_MS)
         if (event.lengthComputable) {
           onProgress(event.loaded)
         }
       }
+    } else if (enableWatchdog) {
+      xhr.upload.onprogress = () => {
+        armWatchdog(CHUNK_STALL_TIMEOUT_MS)
+      }
     }
+    if (enableWatchdog) {
+      xhr.upload.onload = () => {
+        armWatchdog(CHUNK_RESPONSE_TIMEOUT_MS)
+      }
+    }
+
     const unregister = registerAbort(itemId, () => xhr.abort())
     xhr.onabort = () => {
+      clearWatchdog()
       unregister()
+      if (timedOut) {
+        reject(new ApiError(408, '分片上传连接无响应，准备重试'))
+        return
+      }
       reject(new DOMException('上传已取消', 'AbortError'))
     }
     xhr.onerror = () => {
+      clearWatchdog()
       unregister()
       reject(new ApiError(0, '网络连接失败，请检查网络后重试'))
     }
     xhr.onload = () => {
+      clearWatchdog()
       unregister()
       let payload: { error?: { message?: string; detail?: string }; data?: unknown } | null = null
       if (xhr.responseText) {
@@ -142,13 +218,46 @@ function xhrSend(
       reject(
         new ApiError(
           xhr.status,
-          payload?.error?.message ?? '上传失败',
+          payload?.error?.message ?? defaultUploadErrorMessage(xhr.status),
           payload?.error?.detail,
         ),
       )
     }
+    armWatchdog(CHUNK_STALL_TIMEOUT_MS)
     xhr.send(body)
   })
+}
+
+async function uploadChunkWithRetry(
+  item: UploadItem,
+  sessionId: string,
+  idx: number,
+  slice: Blob,
+  isStopped: () => boolean,
+  onAttemptProgress: (loaded: number) => void,
+  onRetryReset: () => void,
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    if (isStopped()) return
+    try {
+      await xhrSend(
+        item.id,
+        'PUT',
+        `/api/upload/${encodeURIComponent(sessionId)}/chunk/${idx}`,
+        slice,
+        { 'Content-Type': 'application/octet-stream' },
+        onAttemptProgress,
+        true,
+      )
+      return
+    } catch (err) {
+      if (isStopped() || !isRetryableChunkError(err) || attempt >= CHUNK_RETRY_DELAYS_MS.length) {
+        throw err
+      }
+      onRetryReset()
+      await sleepWithAbort(item.id, CHUNK_RETRY_DELAYS_MS[attempt])
+    }
+  }
 }
 
 async function runOne(item: UploadItem): Promise<void> {
@@ -238,7 +347,10 @@ async function runOne(item: UploadItem): Promise<void> {
     syncBytes()
 
     let nextIndex = 0
-    const worker = async () => {
+    const worker = async (workerIdx: number) => {
+      if (workerIdx > 0) {
+        await sleepWithAbort(item.id, workerIdx * 150)
+      }
       while (true) {
         if (isStopped()) return
         const idx = nextIndex++
@@ -247,24 +359,29 @@ async function runOne(item: UploadItem): Promise<void> {
 
         const start = idx * chunkSize
         const end = Math.min(item.file.size, start + chunkSize)
+        const chunkLen = end - start
         const slice = item.file.slice(start, end)
-        await xhrSend(
-          item.id,
-          'PUT',
-          `/api/upload/${encodeURIComponent(sessionId)}/chunk/${idx}`,
+        await uploadChunkWithRetry(
+          item,
+          sessionId,
+          idx,
           slice,
-          { 'Content-Type': 'application/octet-stream' },
+          isStopped,
           (loaded) => {
-            chunkProgress[idx] = Math.min(end - start, loaded)
+            chunkProgress[idx] = Math.min(Math.floor(chunkLen * 0.95), loaded)
+            syncBytes()
+          },
+          () => {
+            chunkProgress[idx] = 0
             syncBytes()
           },
         )
-        chunkProgress[idx] = end - start
+        chunkProgress[idx] = chunkLen
         syncBytes()
       }
     }
 
-    await Promise.all(Array.from({ length: workerCount }, () => worker()))
+    await Promise.all(Array.from({ length: workerCount }, (_, workerIdx) => worker(workerIdx)))
     if (isStopped()) return
 
     item.phase = 'finishing'
