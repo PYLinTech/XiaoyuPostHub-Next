@@ -171,6 +171,57 @@ func (s *Server) handleAdminProbeStorage(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleAdminGetUploadCache(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdminPerm(w, r, perm.AdminStorage)
+	if !ok {
+		return
+	}
+	view, err := s.svc.AdminGetUploadCacheStatus(r.Context(), p)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handleAdminUpdateUploadCache(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdminPerm(w, r, perm.AdminStorage)
+	if !ok {
+		return
+	}
+	var req struct {
+		Enabled  bool   `json:"enabled"`
+		Dir      string `json:"dir"`
+		MaxBytes int64  `json:"maxBytes"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	view, err := s.svc.AdminUpdateUploadCache(r.Context(), p, req.Enabled, req.Dir, req.MaxBytes)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handleAdminRetryUploadCache(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdminPerm(w, r, perm.AdminStorage)
+	if !ok {
+		return
+	}
+	retried, status, err := s.svc.AdminRetryUploadCacheSync(r.Context(), p)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"retried": retried,
+		"status":  status,
+	})
+}
+
 // Overview / Users / Groups / Files / Archive / Invites / Announcements / Mail / Traffic / Audit / Settings / DB
 
 func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {

@@ -133,6 +133,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/admin/storages/{id}", s.handleAdminDeleteStorage)
 	s.mux.HandleFunc("POST /api/admin/storages/{id}/probe", s.handleAdminProbeStorage)
 	s.mux.HandleFunc("POST /api/admin/storages/probe", s.handleAdminProbeStorage)
+	s.mux.HandleFunc("GET /api/admin/upload-cache", s.handleAdminGetUploadCache)
+	s.mux.HandleFunc("PUT /api/admin/upload-cache", s.handleAdminUpdateUploadCache)
+	s.mux.HandleFunc("POST /api/admin/upload-cache/retry", s.handleAdminRetryUploadCache)
 
 	// Admin: Overview / Users / Groups / Files / Invites / Announcements / Mail / Traffic / Audit / Settings / DB
 	s.mux.HandleFunc("GET /api/admin/overview", s.handleAdminOverview)

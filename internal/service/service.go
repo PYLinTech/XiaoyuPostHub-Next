@@ -53,6 +53,11 @@ type Service struct {
 
 	setupMu    sync.Mutex
 	setupToken string
+
+	cacheAdmitMu           sync.Mutex
+	cachePendingAdmitBytes int64
+	cacheReserveFree       int64
+	syncWake               chan struct{}
 }
 
 // Options 配置 Service 初始化参数。
@@ -87,6 +92,7 @@ func NewService(ctx context.Context, db *store.DB, st *settings.Store, box *secr
 		TempDir:  tempDir,
 		keks:     make(map[int64][]byte),
 		nameKeys: make(map[int64][]byte),
+		syncWake: make(chan struct{}, 1),
 	}
 
 	userCount, err := db.CountUsers(ctx)

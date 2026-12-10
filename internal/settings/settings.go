@@ -46,6 +46,9 @@ const (
 
 	KeyUploadMaxFileBytes   Key = "upload.max_file_bytes"
 	KeyUploadSessionTTL     Key = "upload.session_ttl"
+	KeyUploadCacheEnabled   Key = "upload.cache_enabled"
+	KeyUploadCacheDir       Key = "upload.cache_dir"
+	KeyUploadCacheMaxBytes  Key = "upload.cache_max_bytes"
 
 	KeyArchiveRetentionDays Key = "archive.retention_days"
 
@@ -125,8 +128,11 @@ type Runtime struct {
 		TicketMaxUses int
 	}
 	Upload struct {
-		MaxFileBytes *int64
-		SessionTTL   time.Duration
+		MaxFileBytes  *int64
+		SessionTTL    time.Duration
+		CacheEnabled  bool
+		CacheDir      string
+		CacheMaxBytes int64
 	}
 	Archive struct {
 		RetentionDays int
@@ -175,8 +181,11 @@ var registry = map[Key]Descriptor{
 	KeyDeliveryTicketTTL:     {Key: KeyDeliveryTicketTTL, Type: TypeDuration, Default: "15m", Validator: validateDurationPos},
 	KeyDeliveryTicketMaxUses: {Key: KeyDeliveryTicketMaxUses, Type: TypeInt, Default: "4096", Validator: validateIntRange(1, 1000000)},
 
-	KeyUploadMaxFileBytes: {Key: KeyUploadMaxFileBytes, Type: TypeInt, Default: Unlimited, Validator: validateIntRangeOrUnlimited(1, 1<<45)},
-	KeyUploadSessionTTL:   {Key: KeyUploadSessionTTL, Type: TypeDuration, Default: "24h", Validator: validateDurationPos},
+	KeyUploadMaxFileBytes:  {Key: KeyUploadMaxFileBytes, Type: TypeInt, Default: Unlimited, Validator: validateIntRangeOrUnlimited(1, 1<<45)},
+	KeyUploadSessionTTL:    {Key: KeyUploadSessionTTL, Type: TypeDuration, Default: "24h", Validator: validateDurationPos},
+	KeyUploadCacheEnabled:  {Key: KeyUploadCacheEnabled, Type: TypeBool, Default: "false", Validator: validateBool},
+	KeyUploadCacheDir:      {Key: KeyUploadCacheDir, Type: TypeString, Default: ""},
+	KeyUploadCacheMaxBytes: {Key: KeyUploadCacheMaxBytes, Type: TypeInt, Default: "0", Validator: validateIntRange(0, 1<<45)},
 
 	KeyArchiveRetentionDays: {Key: KeyArchiveRetentionDays, Type: TypeInt, Default: "7", Validator: validateIntRange(0, 3650)},
 
@@ -472,6 +481,9 @@ func buildRuntime(m map[Key]string) Runtime {
 
 	rt.Upload.MaxFileBytes = parsePositiveInt64Ptr(m[KeyUploadMaxFileBytes])
 	rt.Upload.SessionTTL = parseDuration(m[KeyUploadSessionTTL], 24*time.Hour)
+	rt.Upload.CacheEnabled = parseBool(m[KeyUploadCacheEnabled], false)
+	rt.Upload.CacheDir = strings.TrimSpace(m[KeyUploadCacheDir])
+	rt.Upload.CacheMaxBytes = parseInt64(m[KeyUploadCacheMaxBytes], 0)
 
 	rt.Archive.RetentionDays = parseInt(m[KeyArchiveRetentionDays], 7)
 
@@ -494,6 +506,14 @@ func parseBool(s string, def bool) bool {
 
 func parseInt(s string, def int) int {
 	v, err := strconv.Atoi(s)
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+func parseInt64(s string, def int64) int64 {
+	v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 	if err != nil {
 		return def
 	}

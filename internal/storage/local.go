@@ -177,34 +177,41 @@ func (s *LocalStore) UploadPart(ctx context.Context, key, uploadID string, partN
 		return UploadedPart{}, err
 	}
 	partPath := filepath.Join(dir, fmt.Sprintf("part-%05d", partNo))
-	var rnd [6]byte
-	_, _ = rand.Read(rnd[:])
-	tmpPart := partPath + ".tmp." + hex.EncodeToString(rnd[:])
-	f, err := os.OpenFile(tmpPart, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	writeTo := partPath
+	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if s.cfg.AtomicWrite {
+		var rnd [6]byte
+		_, _ = rand.Read(rnd[:])
+		writeTo = partPath + ".tmp." + hex.EncodeToString(rnd[:])
+		flags = os.O_CREATE | os.O_EXCL | os.O_WRONLY
+	}
+	f, err := os.OpenFile(writeTo, flags, 0o600)
 	if err != nil {
 		return UploadedPart{}, err
 	}
 	h := md5.New()
 	written, copyErr := copyWithContext(ctx, io.MultiWriter(f, h), r)
-	if copyErr == nil {
+	if copyErr == nil && s.cfg.AtomicWrite {
 		copyErr = f.Sync()
 	}
 	closeErr := f.Close()
 	if copyErr != nil {
-		_ = os.Remove(tmpPart)
+		_ = os.Remove(writeTo)
 		return UploadedPart{}, copyErr
 	}
 	if closeErr != nil {
-		_ = os.Remove(tmpPart)
+		_ = os.Remove(writeTo)
 		return UploadedPart{}, closeErr
 	}
 	if size >= 0 && written != size {
-		_ = os.Remove(tmpPart)
+		_ = os.Remove(writeTo)
 		return UploadedPart{}, fmt.Errorf("分片长度不匹配: got=%d want=%d", written, size)
 	}
-	if err := os.Rename(tmpPart, partPath); err != nil {
-		_ = os.Remove(tmpPart)
-		return UploadedPart{}, err
+	if s.cfg.AtomicWrite {
+		if err := os.Rename(writeTo, partPath); err != nil {
+			_ = os.Remove(writeTo)
+			return UploadedPart{}, err
+		}
 	}
 	return UploadedPart{
 		PartNumber: partNo,

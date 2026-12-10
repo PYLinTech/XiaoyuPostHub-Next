@@ -42,7 +42,9 @@ func main() {
 		copyMode   = flag.String("copy-mode", "upload", "对象处理方式: upload | verify-only | hardlink")
 		verifyDec  = flag.Bool("verify-decrypt", true, "逐个校验证明 XPHCRPT1 头、DEK 信封及第 0 块可解密")
 		workers    = flag.Int("workers", 4, "对象并发处理协程数")
-		reportJSON = flag.String("report-json", "", "输出结构化 JSON 核对报告路径（可选）")
+		reportJSON      = flag.String("report-json", "", "输出结构化 JSON 核对报告路径（可选）")
+		trustedProxies  = flag.String("trusted-proxies", "", "可选：写入 auth.trusted_proxies 的可信反代网段（逗号分隔）")
+		objectsManifest = flag.String("objects-manifest", "", "可选：导出有效迁移对象相对路径清单路径（供 rsync 使用）")
 
 		storageID   = flag.String("storage-id", "stg_default_main", "目标初始存储池 ID")
 		storageName = flag.String("storage-name", "主存储池", "目标初始存储池名称")
@@ -119,6 +121,8 @@ func main() {
 		CopyMode:         CopyMode(*copyMode),
 		VerifyDecrypt:    *verifyDec,
 		Workers:          *workers,
+		TrustedProxies:   *trustedProxies,
+		ObjectsManifest:  *objectsManifest,
 		Storage:          stCfg,
 	})
 	if err != nil {

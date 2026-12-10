@@ -195,7 +195,7 @@ func (s *Service) PrepareDelivery(ctx context.Context, p Principal, req Delivery
 
 	hasClientKey := strings.TrimSpace(req.ClientPublicKey) != ""
 	policy := managed.Config.EffectiveDeliveryPolicy()
-	canDirect := managed.Config.CanPresign()
+	canDirect := managed.Config.CanPresign() && req.File.SyncState != store.FileSyncCached
 
 	var mode store.DeliveryMode
 	switch {
@@ -392,7 +392,7 @@ func (s *Service) streamFileResponse(
 
 	var body io.ReadCloser
 	if mode == store.DeliveryProxy {
-		body, _, err = managed.Store.OpenRange(ctx, f.ObjectKey, start, length)
+		body, _, err = s.openFileRange(ctx, managed, f, start, length)
 	} else {
 		dek, derr := s.decryptFileDEK(f)
 		if derr != nil {
@@ -400,7 +400,7 @@ func (s *Service) streamFileResponse(
 		}
 		hdr := buildFileHeader(f)
 		body, err = xph.DecryptSeek(ctx, func(octx context.Context, off, ln int64) (io.ReadCloser, error) {
-			rc, _, e := managed.Store.OpenRange(octx, f.ObjectKey, off, ln)
+			rc, _, e := s.openFileRange(octx, managed, f, off, ln)
 			return rc, e
 		}, hdr, dek, start, length)
 	}

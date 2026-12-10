@@ -130,14 +130,28 @@ func TestMigrateV1UploadAndBootV2(t *testing.T) {
 	mustExec(`INSERT INTO api_keys (id, user_id, name, key_hash, prefix, workspace_path, scopes, created_at) VALUES ('key_1', 5, 'legacy-sdk', ?, 'xph_test_leg', '/docs', 11, ?)`, legacyKeyHash, now)
 	mustExec(`INSERT INTO files VALUES (?, ?, '', ?, ?, 'AES-256-GCM', 20, ?, ?, ?, 'primary', 1, '', 0, 0, 2, 0, 5, ?, ?)`, checksum, len(plainFile), objRel, len(cipherBytes), int64(hdr.NoncePrefix), hdr.FileSalt[:], env, now, now)
 	mustExec(`INSERT INTO files VALUES ('purged_dead', 100, '', 'gone/dead.xph', 180, 'AES-256-GCM', 20, 1, x'01', x'02', 'primary', 4, '', 0, 0, 0, 0, 5, ?, ?)`, now, now)
+	mustExec(`INSERT INTO files VALUES ('released_mail_file', 50, '', 'gone/mail3.xph', 130, 'AES-256-GCM', 20, 1, x'01', x'02', 'primary', 3, '', 0, 0, 0, ?, 5, ?, ?)`, now+3600, now, now)
 	mustExec(`INSERT INTO user_nodes VALUES (5, '/docs', 1, NULL, 'docs', '/', 0, ?, ?)`, now, now)
 	mustExec(`INSERT INTO user_nodes VALUES (5, '/docs/readme.txt', 0, ?, 'readme.txt', '/docs', ?, ?, ?)`, checksum, len(plainFile), now, now)
+	mustExec(`INSERT INTO archive_batches VALUES ('arc_live', 5, 'pylin', 'live.txt', '/live.txt', 0, ?, ?, 1, 0, 0)`, len(plainFile), now)
+	mustExec(`INSERT INTO archive_nodes (batch_id, original_path, name, node_type, file_checksum, size_plain) VALUES ('arc_live', '/live.txt', 'live.txt', 0, ?, ?)`, checksum, len(plainFile))
+	mustExec(`INSERT INTO archive_batches VALUES ('arc_purged', 5, 'pylin', 'old.txt', '/old.txt', 0, 10, ?, 3, 0, ?)`, now, now)
+	mustExec(`INSERT INTO archive_nodes (batch_id, original_path, name, node_type, file_checksum, size_plain) VALUES ('arc_purged', '/old.txt', 'old.txt', 0, 'purged_dead', 10)`)
+	mustExec(`INSERT INTO shares (id, owner_id, root_path, kind, access_mode, disabled, created_at, updated_at) VALUES ('sh_dead', 5, '/missing', 'folder', 'public', 1, ?, ?)`, now, now)
+	mustExec(`INSERT INTO shares (id, owner_id, root_path, kind, access_mode, disabled, created_at, updated_at) VALUES ('sh_live', 5, '/docs', 'folder', 'public', 0, ?, ?)`, now, now)
+	mustExec(`INSERT INTO pickup_codes VALUES ('PCUSED', 'sh_live', 1, 1, 0, 5, ?)`, now)
+	mustExec(`INSERT INTO pickup_codes VALUES ('PCLIVE', 'sh_live', 2, 0, 0, 5, ?)`, now)
 	mustExec(`INSERT INTO direct_links (id, owner_id, file_checksum, source_path, source_name, mime_type, size_plain, created_at, updated_at) VALUES ('dlv1tok', 5, ?, '/docs/readme.txt', 'readme.txt', 'text/plain', ?, ?, ?)`, checksum, len(plainFile), now, now)
+	mustExec(`INSERT INTO direct_links (id, owner_id, file_checksum, source_path, source_name, mime_type, size_plain, disabled, created_at, updated_at) VALUES ('dl_dead', 5, 'released_mail_file', '/x', 'x', 'text/plain', 50, 1, ?, ?)`, now, now)
 	mustExec(`INSERT INTO mail_domains VALUES ('pylin.cn', ?)`, now)
 	mustExec(`INSERT INTO mail_addresses VALUES ('hi@pylin.cn', 'hi', 'pylin.cn', 5, 'active', ?, ?)`, now, now)
 	mustExec(`INSERT INTO mail_messages VALUES ('mm_1', '<m1@ext>', 'Ext', 'ext@example.com', 'Hello', 'snippet', ?, ?, '', '', ?, 0, 'pass')`, now, now, len(plainFile))
 	mustExec(`INSERT INTO mail_parts (message_id, seq, kind, file_name, content_type, content_id, size_plain, file_checksum) VALUES ('mm_1', 0, 'body', 'body.txt', 'text/plain', '', ?, ?)`, len(plainFile), checksum)
 	mustExec(`INSERT INTO mailboxes (message_id, user_id, role, is_read, is_starred, status, charged_bytes, archived_at, purge_at, created_at) VALUES ('mm_1', 5, 'inbox', 0, 0, 'normal', ?, 0, 0, ?)`, len(plainFile), now)
+	mustExec(`INSERT INTO mail_messages VALUES ('mm_rel', '<m2@ext>', 'Ext', 'ext@example.com', 'Released', 'snippet', ?, ?, '', '', 50, 0, 'pass')`, now, now)
+	mustExec(`INSERT INTO mail_parts (message_id, seq, kind, file_name, content_type, content_id, size_plain, file_checksum) VALUES ('mm_rel', 0, 'body', 'body.json', 'application/json', '', 50, 'released_mail_file')`)
+	mustExec(`INSERT INTO mailboxes (message_id, user_id, role, is_read, is_starred, status, charged_bytes, archived_at, purge_at, created_at) VALUES ('mm_rel', 5, 'inbox', 0, 0, 'released', 50, 0, 0, ?)`, now)
+	mustExec(`INSERT INTO mail_unbind_requests (address, user_id, status, reason, note, reviewed_by, created_at, reviewed_at) VALUES ('hi@pylin.cn', 5, 'approved', '', '', 1, ?, ?)`, now, now)
 	_ = srcDB.Close()
 
 	rep, err := RunMigration(ctx, Config{
@@ -148,17 +162,18 @@ func TestMigrateV1UploadAndBootV2(t *testing.T) {
 		CopyMode:         CopyUpload,
 		VerifyDecrypt:    true,
 		Workers:          2,
+		TrustedProxies:   "172.19.0.0/16",
 		Storage: storage.BackendConfig{
 			ID:     "stg_test_local",
 			Name:   "测试迁移本地池",
 			Driver: storage.DriverLocal,
-			Local:  &storage.LocalConfig{RootDir: filepath.Join(dstDir, "objects"), AtomicWrite: true},
+			Local:  &storage.LocalConfig{RootDir: filepath.Join(dstDir, "objects"), AtomicWrite: false},
 		},
 	})
 	if err != nil {
 		t.Fatalf("RunMigration failed: %v", err)
 	}
-	if rep.FilesMigrated != 1 || rep.FilesSkippedGone != 1 || rep.ObjectsUploaded != 1 || rep.ObjectsVerified != 1 || rep.DBIntegrity != "ok" || rep.ForeignKeyErrors != 0 {
+	if rep.FilesMigrated != 1 || rep.FilesSkippedGone != 2 || rep.ArchiveBatches != 1 || rep.Shares != 1 || rep.PickupCodes != 1 || rep.DirectLinks != 1 || rep.MailMessages != 1 || rep.ObjectsUploaded != 1 || rep.ObjectsVerified != 1 || rep.DBIntegrity != "ok" || rep.ForeignKeyErrors != 0 {
 		t.Fatalf("unexpected migration report: %+v", rep)
 	}
 
@@ -175,6 +190,9 @@ func TestMigrateV1UploadAndBootV2(t *testing.T) {
 	defer v2DB.Close()
 
 	v2Settings := settings.NewStore(v2DB, v2Box)
+	if tp := v2Settings.Get(ctx, settings.KeyAuthTrustedProxies); tp != "172.19.0.0/16" {
+		t.Fatalf("expected trusted_proxies=172.19.0.0/16, got %q", tp)
+	}
 	rawCrypto := v2Settings.Get(ctx, settings.KeyCryptoKeys)
 	var v2Ring struct {
 		NextID int64 `json:"nextId"`

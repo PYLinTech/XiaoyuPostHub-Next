@@ -86,7 +86,52 @@ func Open(path string) (*DB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("初始化数据库结构失败: %w", err)
 	}
+	if err := ensureSchemaUpgrades(context.Background(), db.write); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("升级数据库结构失败: %w", err)
+	}
 	return db, nil
+}
+
+func ensureSchemaUpgrades(ctx context.Context, writeDB *sql.DB) error {
+	if err := ensureColumn(ctx, writeDB, "files", "sync_state",
+		`ALTER TABLE files ADD COLUMN sync_state INTEGER NOT NULL DEFAULT 0 CHECK (sync_state IN (0, 1))`); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, writeDB, "upload_tasks", "cache_dir",
+		`ALTER TABLE upload_tasks ADD COLUMN cache_dir TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensureColumn(ctx context.Context, writeDB *sql.DB, table, column, alterSQL string) error {
+	rows, err := writeDB.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = writeDB.ExecContext(ctx, alterSQL)
+	return err
 }
 
 // R 返回只读连接池。

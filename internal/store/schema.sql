@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS files (
     dek_envelope     BLOB NOT NULL,
     kek_key_id       INTEGER NOT NULL CHECK (kek_key_id > 0),
     status           INTEGER NOT NULL DEFAULT 0 CHECK (status IN (0, 1, 2, 3, 4)),
+    sync_state       INTEGER NOT NULL DEFAULT 0 CHECK (sync_state IN (0, 1)),
     disable_reason   TEXT NOT NULL DEFAULT '',
     disabled_by      INTEGER NOT NULL DEFAULT 0,
     disabled_at      INTEGER NOT NULL DEFAULT 0,
@@ -184,6 +185,7 @@ CREATE TABLE IF NOT EXISTS upload_tasks (
     storage_id         TEXT NOT NULL REFERENCES storage_backends(id),
     object_key         TEXT NOT NULL,
     upload_id          TEXT NOT NULL DEFAULT '',
+    cache_dir          TEXT NOT NULL DEFAULT '',
     checksum           TEXT NOT NULL,
     size_plain         INTEGER NOT NULL,
     size_wire          INTEGER NOT NULL,
@@ -495,3 +497,19 @@ CREATE TABLE IF NOT EXISTS system_config (
     updated_at INTEGER NOT NULL,
     updated_by INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS file_sync_jobs (
+    checksum      TEXT PRIMARY KEY REFERENCES files(checksum) ON DELETE CASCADE,
+    storage_id    TEXT NOT NULL,
+    object_key    TEXT NOT NULL,
+    local_path    TEXT NOT NULL,
+    size_wire     INTEGER NOT NULL,
+    state         TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'syncing', 'failed')),
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    next_retry_at INTEGER NOT NULL DEFAULT 0,
+    last_error    TEXT NOT NULL DEFAULT '',
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_file_sync_jobs_state_retry ON file_sync_jobs(state, next_retry_at);

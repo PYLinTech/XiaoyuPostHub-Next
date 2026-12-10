@@ -156,6 +156,9 @@ func (s *Service) CreateStoragePool(ctx context.Context, admin Principal, cfg st
 	if err := cfg.Validate(); err != nil {
 		return StoragePoolView{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
 	}
+	if err := s.validateLocalPoolDirNoCacheOverlap(ctx, cfg); err != nil {
+		return StoragePoolView{}, err
+	}
 	testStore, err := storage.NewStore(cfg)
 	if err != nil {
 		return StoragePoolView{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
@@ -272,6 +275,9 @@ func (s *Service) UpdateStoragePool(ctx context.Context, admin Principal, id str
 	patch.NormalizeDefaults()
 	if err := patch.Validate(); err != nil {
 		return StoragePoolView{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
+	}
+	if err := s.validateLocalPoolDirNoCacheOverlap(ctx, patch); err != nil {
+		return StoragePoolView{}, err
 	}
 	// 先校验新配置能成功构造存储驱动，避免写入坏配置导致 ReloadStorageRegistry 与重启失败。
 	if testStore, serr := storage.NewStore(patch); serr != nil {

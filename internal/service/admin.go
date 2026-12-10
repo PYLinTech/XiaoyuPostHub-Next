@@ -368,6 +368,7 @@ func (s *Service) AdminPurgePhysicalFile(ctx context.Context, admin Principal, c
 		_ = s.DB.RevertClaimedPurge(ctx, f.Checksum, f.Status, f.ArchivePurgeAt)
 		return ErrNoStorage
 	}
+	s.removeSyncLocalAndJob(ctx, f.Checksum)
 	if derr := managed.Store.Delete(ctx, f.ObjectKey); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
 		_ = s.DB.RevertClaimedPurge(ctx, f.Checksum, f.Status, f.ArchivePurgeAt)
 		return derr
@@ -406,13 +407,17 @@ func (s *Service) RunMaintenanceTick(ctx context.Context) {
 				continue
 			}
 			cleanOK := true
-			if claimed.UploadID != "" {
-				if aerr := m.Store.AbortMultipart(ctx, claimed.ObjectKey, claimed.UploadID); aerr != nil && !errors.Is(aerr, storage.ErrNotFound) {
+			if claimed.CacheDir != "" {
+				cleanupCacheStaging(claimed)
+			} else {
+				if claimed.UploadID != "" {
+					if aerr := m.Store.AbortMultipart(ctx, claimed.ObjectKey, claimed.UploadID); aerr != nil && !errors.Is(aerr, storage.ErrNotFound) {
+						cleanOK = false
+					}
+				}
+				if derr := m.Store.Delete(ctx, claimed.ObjectKey); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
 					cleanOK = false
 				}
-			}
-			if derr := m.Store.Delete(ctx, claimed.ObjectKey); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
-				cleanOK = false
 			}
 			if cleanOK {
 				_ = s.DB.DeleteUploadTask(ctx, claimed.ID)
@@ -433,6 +438,7 @@ func (s *Service) RunMaintenanceTick(ctx context.Context) {
 				_ = s.DB.RevertClaimedPurge(ctx, claimed.Checksum, claimed.Status, claimed.ArchivePurgeAt)
 				continue
 			}
+			s.removeSyncLocalAndJob(ctx, claimed.Checksum)
 			if derr := m.Store.Delete(ctx, claimed.ObjectKey); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
 				log.Printf("[WARN] 清理物理对象 %s 失败: %v", claimed.ObjectKey, derr)
 				_ = s.DB.RevertClaimedPurge(ctx, claimed.Checksum, claimed.Status, claimed.ArchivePurgeAt)

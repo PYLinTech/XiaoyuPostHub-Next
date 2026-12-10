@@ -19,6 +19,7 @@ type UploadTask struct {
 	StorageID        string                 `json:"storageId"`
 	ObjectKey        string                 `json:"objectKey"`
 	UploadID         string                 `json:"uploadId,omitempty"`
+	CacheDir         string                 `json:"cacheDir,omitempty"`
 	Checksum         string                 `json:"checksum"`
 	SizePlain        int64                  `json:"sizePlain"`
 	SizeWire         int64                  `json:"sizeWire"`
@@ -44,7 +45,7 @@ func scanUploadTask(sc rowScanner) (UploadTask, error) {
 	var t UploadTask
 	var partsJSON string
 	err := sc.Scan(
-		&t.ID, &t.UserID, &t.StorageID, &t.ObjectKey, &t.UploadID, &t.Checksum,
+		&t.ID, &t.UserID, &t.StorageID, &t.ObjectKey, &t.UploadID, &t.CacheDir, &t.Checksum,
 		&t.SizePlain, &t.SizeWire, &t.ChunkSize, &t.ChunkTotal, &t.ReceivedMask, &partsJSON,
 		&t.EncNoncePrefix, &t.EncSalt, &t.DEKEnvelope, &t.KEKKeyID,
 		&t.TargetParentPath, &t.TargetName, &t.ConflictAction, &t.State, &t.Error,
@@ -65,7 +66,7 @@ func scanUploadTask(sc rowScanner) (UploadTask, error) {
 }
 
 const uploadSelectCols = `
-	id, user_id, storage_id, object_key, upload_id, checksum,
+	id, user_id, storage_id, object_key, upload_id, cache_dir, checksum,
 	size_plain, size_wire, chunk_size, chunk_total, received_mask, parts_json,
 	enc_nonce_prefix, enc_salt, dek_envelope, kek_key_id,
 	target_parent_path, target_name, conflict_action, state, error,
@@ -98,8 +99,8 @@ func (db *DB) CreateUploadTask(ctx context.Context, t UploadTask) (UploadTask, e
 	}
 	_, err = db.write.ExecContext(ctx, `
 		INSERT INTO upload_tasks (`+uploadSelectCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.UserID, t.StorageID, t.ObjectKey, t.UploadID, t.Checksum,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.UserID, t.StorageID, t.ObjectKey, t.UploadID, t.CacheDir, t.Checksum,
 		t.SizePlain, t.SizeWire, t.ChunkSize, t.ChunkTotal, t.ReceivedMask, string(partsBytes),
 		t.EncNoncePrefix, t.EncSalt, t.DEKEnvelope, t.KEKKeyID,
 		t.TargetParentPath, t.TargetName, t.ConflictAction, t.State, t.Error,

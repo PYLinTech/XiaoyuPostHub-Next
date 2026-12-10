@@ -47,6 +47,8 @@ type Config struct {
 	CopyMode         CopyMode
 	VerifyDecrypt    bool
 	Workers          int
+	TrustedProxies   string
+	ObjectsManifest  string
 	Storage          storage.BackendConfig
 }
 
@@ -165,6 +167,11 @@ func RunMigration(ctx context.Context, cfg Config) (Report, error) {
 	if err != nil {
 		return report, err
 	}
+	if tp := strings.TrimSpace(cfg.TrustedProxies); tp != "" {
+		if err := stStore.Set(ctx, settings.KeyAuthTrustedProxies, tp, 0); err != nil {
+			return report, fmt.Errorf("写入 trusted_proxies 失败: %w", err)
+		}
+	}
 
 	if err := createTargetStorage(ctx, dstDB, box, cfg.Storage); err != nil {
 		return report, err
@@ -175,13 +182,31 @@ func RunMigration(ctx context.Context, cfg Config) (Report, error) {
 		return report, err
 	}
 
-	blobStore, err := storage.NewStore(cfg.Storage)
-	if err != nil {
-		return report, fmt.Errorf("构造目标存储驱动失败: %w", err)
+	var blobStore storage.BlobStore
+	if cfg.CopyMode != CopyVerifyOnly {
+		blobStore, err = storage.NewStore(cfg.Storage)
+		if err != nil {
+			return report, fmt.Errorf("构造目标存储驱动失败: %w", err)
+		}
 	}
 
 	if err := processObjects(ctx, cfg, blobStore, keks, fileJobs, &report); err != nil {
 		return report, err
+	}
+
+	if manifestPath := strings.TrimSpace(cfg.ObjectsManifest); manifestPath != "" {
+		keys := make([]string, 0, len(fileJobs))
+		for _, job := range fileJobs {
+			keys = append(keys, job.ObjectKey)
+		}
+		sort.Strings(keys)
+		var content string
+		if len(keys) > 0 {
+			content = strings.Join(keys, "\n") + "\n"
+		}
+		if err := os.WriteFile(manifestPath, []byte(content), 0o600); err != nil {
+			return report, fmt.Errorf("写出对象清单失败: %w", err)
+		}
 	}
 
 	if lines, err := dstDB.IntegrityCheck(ctx); err != nil {
@@ -562,17 +587,18 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 	// invite_codes in v1 only stored code_hash (unrecoverable plaintext); count for report.
 	_ = srcDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM invite_codes`).Scan(&report.InvitesSkipped)
 
-	// 4. files (status IN (1, 2, 3) active/disabled/archive)
-	_ = srcDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE status NOT IN (1, 2, 3)`).Scan(&report.FilesSkippedGone)
+	// 4. files (仅迁移正常/禁用文件 status IN (1, 2)；跳过 status=0 未完成、status=3 已释放邮件文件与 status=4 已清理记录)
+	_ = srcDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE status NOT IN (1, 2)`).Scan(&report.FilesSkippedGone)
 	fRows, err := srcDB.QueryContext(ctx, `
 		SELECT checksum, pan_object_name, size_plain, pan_size_wire, enc_algo, enc_chunk_log2,
 			enc_nonce_prefix, enc_salt, dek_envelope, kek_key_id, status, disable_reason,
 			disabled_by, disabled_at, ref_count, archive_purge_at, created_by, created_at, updated_at
-		FROM files WHERE status IN (1, 2, 3)`)
+		FROM files WHERE status IN (1, 2)`)
 	if err != nil {
 		return nil, err
 	}
 	var jobs []migratedFileJob
+	migratedFiles := make(map[string]struct{})
 	for fRows.Next() {
 		var cs, objKey, encAlgo, kekID, disReason string
 		var sizePlain, sizeWire, noncePfx, disBy, disAt, refCnt, purgeAt, createdBy, createdAt, updatedAt int64
@@ -610,6 +636,7 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 		report.FilesMigrated++
 		report.PlainBytesTotal += sizePlain
 		report.WireBytesTotal += sizeWire
+		migratedFiles[cs] = struct{}{}
 		jobs = append(jobs, migratedFileJob{
 			Checksum: cs, ObjectKey: objKey, SizePlain: sizePlain, SizeWire: sizeWire,
 			EncNoncePrefix: noncePfx, EncChunkLog2: chunkLog2, DEKEnvelope: env, KEKKeyID: newKEKID,
@@ -621,11 +648,12 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 	}
 	_ = fRows.Close()
 
-	// 5. user_nodes
+	// 5. user_nodes (跳过引用未迁移文件的孤立文件节点)
 	nRows, err := srcDB.QueryContext(ctx, `SELECT user_id, logical_path, node_type, file_checksum, name, parent_path, size_plain, mtime, created_at FROM user_nodes`)
 	if err != nil {
 		return nil, err
 	}
+	migratedNodes := make(map[string]struct{})
 	for nRows.Next() {
 		var uid, sizePlain, mtime, createdAt int64
 		var lPath, name, pPath string
@@ -635,6 +663,14 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 			_ = nRows.Close()
 			return nil, err
 		}
+		if nType == 0 {
+			if !cs.Valid {
+				continue
+			}
+			if _, ok := migratedFiles[cs.String]; !ok {
+				continue
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO user_nodes (user_id, logical_path, node_type, file_checksum, name, parent_path, size_plain, mtime, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -643,6 +679,7 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 			_ = nRows.Close()
 			return nil, err
 		}
+		migratedNodes[fmt.Sprintf("%d\x00%s", uid, lPath)] = struct{}{}
 		report.UserNodes++
 	}
 	if err := nRows.Err(); err != nil {
@@ -651,26 +688,52 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 	}
 	_ = nRows.Close()
 
-	// 6. archive_batches & archive_nodes
+	// 6. archive_batches & archive_nodes (仅迁移仍在回收站的 state=1 批次，丢弃历史 state=3 已清理垃圾)
 	if err := copyTable1to1(ctx, srcDB, tx, "archive_batches",
-		`SELECT id, user_id, user_account, root_name, root_path, node_type, size_total, deleted_at, state, purge_at, purged_at FROM archive_batches`,
+		`SELECT id, user_id, user_account, root_name, root_path, node_type, size_total, deleted_at, state, purge_at, purged_at FROM archive_batches WHERE state = 1`,
 		`INSERT INTO archive_batches (id, user_id, user_account, root_name, root_path, node_type, size_total, deleted_at, state, purge_at, purged_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		11, &report.ArchiveBatches); err != nil {
 		return nil, err
 	}
-	if err := copyTable1to1(ctx, srcDB, tx, "archive_nodes",
-		`SELECT batch_id, original_path, name, node_type, file_checksum, size_plain FROM archive_nodes`,
-		`INSERT INTO archive_nodes (batch_id, original_path, name, node_type, file_checksum, size_plain) VALUES (?, ?, ?, ?, ?, ?)`,
-		6, nil); err != nil {
+	if hasAN, err := srcTableExists(ctx, srcDB, "archive_nodes"); err != nil {
 		return nil, err
+	} else if hasAN {
+		anRows, err := srcDB.QueryContext(ctx, `
+			SELECT an.batch_id, an.original_path, an.name, an.node_type, an.file_checksum, an.size_plain
+			FROM archive_nodes an JOIN archive_batches ab ON ab.id = an.batch_id WHERE ab.state = 1`)
+		if err != nil {
+			return nil, err
+		}
+		for anRows.Next() {
+			var bid, opath, name string
+			var ntype int
+			var cs sql.NullString
+			var sz int64
+			if err := anRows.Scan(&bid, &opath, &name, &ntype, &cs, &sz); err != nil {
+				_ = anRows.Close()
+				return nil, err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO archive_nodes (batch_id, original_path, name, node_type, file_checksum, size_plain) VALUES (?, ?, ?, ?, ?, ?)`,
+				bid, opath, name, ntype, cs, sz,
+			); err != nil {
+				_ = anRows.Close()
+				return nil, err
+			}
+		}
+		if err := anRows.Err(); err != nil {
+			_ = anRows.Close()
+			return nil, err
+		}
+		_ = anRows.Close()
 	}
 
-	// 7. shares, pickup_codes, direct_links
+	// 7. shares, pickup_codes, direct_links (仅迁移启用且目标仍存在的有效分享/直链与可用取件码)
 	shareOwners := make(map[string]int64)
 	sRows, err := srcDB.QueryContext(ctx, `
 		SELECT id, owner_id, show_sharer_name, kind, root_path, access_mode, pwd_hash, custom_markdown,
 			visits, max_deliveries, delivery_count, disabled, expires_at, created_at, updated_at
-		FROM shares`)
+		FROM shares WHERE disabled = 0`)
 	if err != nil {
 		return nil, err
 	}
@@ -682,6 +745,11 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 			_ = sRows.Close()
 			return nil, err
 		}
+		if rootPath != "/" {
+			if _, ok := migratedNodes[fmt.Sprintf("%d\x00%s", ownerID, rootPath)]; !ok {
+				continue
+			}
+		}
 		sharerName := ""
 		if showSharer == 1 {
 			sharerName = userDisplay[ownerID]
@@ -690,17 +758,13 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 		if name == "/" || name == "." || name == "" {
 			name = "全部文件"
 		}
-		status := 1
-		if disabled != 0 {
-			status = 0
-		}
 		if updatedAt == 0 {
 			updatedAt = createdAt
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO shares (id, user_id, sharer_name, kind, root_path, name, access_mode, password_hash, markdown_body, max_views, views, max_downloads, downloads, status, expires_at, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
-			id, ownerID, sharerName, kind, rootPath, name, mode, pwdHash, md, visits, nullablePositiveInt64(maxDl), dlCnt, status, nullablePositiveInt64(exp), createdAt, updatedAt,
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1, ?, ?, ?)`,
+			id, ownerID, sharerName, kind, rootPath, name, mode, pwdHash, md, visits, nullablePositiveInt64(maxDl), dlCnt, nullablePositiveInt64(exp), createdAt, updatedAt,
 		); err != nil {
 			_ = sRows.Close()
 			return nil, err
@@ -717,7 +781,9 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 	if hasPC, err := srcTableExists(ctx, srcDB, "pickup_codes"); err != nil {
 		return nil, err
 	} else if hasPC {
-		pcRows, err := srcDB.QueryContext(ctx, `SELECT code, share_id, created_by, max_uses, used_count, created_at FROM pickup_codes WHERE disabled = 0`)
+		pcRows, err := srcDB.QueryContext(ctx, `
+			SELECT code, share_id, created_by, max_uses, used_count, created_at
+			FROM pickup_codes WHERE disabled = 0 AND (max_uses <= 0 OR used_count < max_uses)`)
 		if err != nil {
 			return nil, err
 		}
@@ -728,9 +794,13 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 				_ = pcRows.Close()
 				return nil, err
 			}
+			ownerID, ok := shareOwners[sid]
+			if !ok {
+				continue
+			}
 			uid := cby
 			if uid <= 0 {
-				uid = shareOwners[sid]
+				uid = ownerID
 			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO pickup_codes (code, share_id, user_id, max_uses, uses, expires_at, created_at)
@@ -751,7 +821,7 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 
 	dlRows, err := srcDB.QueryContext(ctx, `
 		SELECT id, owner_id, source_path, file_checksum, source_name, mime_type, max_hits, hits, disabled, expires_at, created_at, updated_at
-		FROM direct_links`)
+		FROM direct_links WHERE disabled = 0`)
 	if err != nil {
 		return nil, err
 	}
@@ -763,9 +833,8 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 			_ = dlRows.Close()
 			return nil, err
 		}
-		enabled := 1
-		if disabled != 0 {
-			enabled = 0
+		if _, ok := migratedFiles[cs]; !ok {
+			continue
 		}
 		if mimeType == "" {
 			mimeType = "application/octet-stream"
@@ -775,8 +844,8 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO direct_links (id, token, user_id, logical_path, file_checksum, file_name, mime_type, max_downloads, downloads, bytes_served, enabled, expires_at, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
-			id, id, ownerID, srcPath, cs, srcName, mimeType, nullablePositiveInt64(maxHits), hits, enabled, nullablePositiveInt64(exp), createdAt, updatedAt,
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?)`,
+			id, id, ownerID, srcPath, cs, srcName, mimeType, nullablePositiveInt64(maxHits), hits, nullablePositiveInt64(exp), createdAt, updatedAt,
 		); err != nil {
 			_ = dlRows.Close()
 			return nil, err
@@ -789,8 +858,8 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 	}
 	_ = dlRows.Close()
 
-	// 8. Mail tables (schema aligned 1:1)
-	if err := migrateMailTx(ctx, srcDB, tx, report); err != nil {
+	// 8. Mail tables (跳过已释放邮件与已审批历史解绑记录)
+	if err := migrateMailTx(ctx, srcDB, tx, migratedFiles, report); err != nil {
 		return nil, err
 	}
 
@@ -863,8 +932,8 @@ func copyTable1to1(ctx context.Context, srcDB *sql.DB, tx *sql.Tx, tableName, se
 	return rows.Err()
 }
 
-func migrateMailTx(ctx context.Context, srcDB *sql.DB, tx *sql.Tx, report *Report) error {
-	tables := []struct {
+func migrateMailTx(ctx context.Context, srcDB *sql.DB, tx *sql.Tx, migratedFiles map[string]struct{}, report *Report) error {
+	staticTables := []struct {
 		name      string
 		selectSQL string
 		insertSQL string
@@ -893,42 +962,137 @@ func migrateMailTx(ctx context.Context, srcDB *sql.DB, tx *sql.Tx, report *Repor
 		},
 		{
 			name:      "mail_unbind_requests",
-			selectSQL: `SELECT address, user_id, status, reason, note, reviewed_by, created_at, reviewed_at FROM mail_unbind_requests`,
+			selectSQL: `SELECT address, user_id, status, reason, note, reviewed_by, created_at, reviewed_at FROM mail_unbind_requests WHERE status = 'pending'`,
 			insertSQL: `INSERT INTO mail_unbind_requests (address, user_id, status, reason, note, reviewed_by, created_at, reviewed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			cols:      8,
 		},
-		{
-			name:      "mail_messages",
-			selectSQL: `SELECT id, message_id, from_name, from_address, subject, snippet, sent_at, created_at, thread_root, in_reply_to, size_plain, attachment_count, spf_result FROM mail_messages`,
-			insertSQL: `INSERT INTO mail_messages (id, message_id, from_name, from_address, subject, snippet, sent_at, created_at, thread_root, in_reply_to, size_plain, attachment_count, spf_result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			cols:      13,
-			count:     &report.MailMessages,
-		},
-		{
-			name:      "mail_message_recipients",
-			selectSQL: `SELECT message_id, kind, name, address, seq FROM mail_message_recipients`,
-			insertSQL: `INSERT INTO mail_message_recipients (message_id, kind, name, address, seq) VALUES (?, ?, ?, ?, ?)`,
-			cols:      5,
-		},
-		{
-			name:      "mail_parts",
-			selectSQL: `SELECT message_id, seq, kind, file_name, content_type, content_id, size_plain, file_checksum FROM mail_parts`,
-			insertSQL: `INSERT INTO mail_parts (message_id, seq, kind, file_name, content_type, content_id, size_plain, file_checksum) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			cols:      8,
-		},
-		{
-			name:      "mailboxes",
-			selectSQL: `SELECT message_id, user_id, role, is_read, is_starred, status, charged_bytes, archived_at, purge_at, created_at FROM mailboxes`,
-			insertSQL: `INSERT INTO mailboxes (message_id, user_id, role, is_read, is_starred, status, charged_bytes, archived_at, purge_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			cols:      10,
-		},
 	}
-	for _, t := range tables {
+	for _, t := range staticTables {
 		if err := copyTable1to1(ctx, srcDB, tx, t.name, t.selectSQL, t.insertSQL, t.cols, t.count); err != nil {
 			return err
 		}
 	}
-	return nil
+
+	hasMM, err := srcTableExists(ctx, srcDB, "mail_messages")
+	if err != nil || !hasMM {
+		return err
+	}
+	hasMB, err := srcTableExists(ctx, srcDB, "mailboxes")
+	if err != nil || !hasMB {
+		return err
+	}
+	hasMP, err := srcTableExists(ctx, srcDB, "mail_parts")
+	if err != nil {
+		return err
+	}
+
+	brokenMsg := make(map[string]bool)
+	if hasMP {
+		pRows, err := srcDB.QueryContext(ctx, `SELECT message_id, file_checksum FROM mail_parts`)
+		if err != nil {
+			return err
+		}
+		for pRows.Next() {
+			var mid, cs string
+			if err := pRows.Scan(&mid, &cs); err != nil {
+				_ = pRows.Close()
+				return err
+			}
+			if cs != "" {
+				if _, ok := migratedFiles[cs]; !ok {
+					brokenMsg[mid] = true
+				}
+			}
+		}
+		if err := pRows.Err(); err != nil {
+			_ = pRows.Close()
+			return err
+		}
+		_ = pRows.Close()
+	}
+
+	migratedMsgs := make(map[string]struct{})
+	mbLiveRows, err := srcDB.QueryContext(ctx, `SELECT DISTINCT message_id FROM mailboxes WHERE status != 'released'`)
+	if err != nil {
+		return err
+	}
+	for mbLiveRows.Next() {
+		var mid string
+		if err := mbLiveRows.Scan(&mid); err != nil {
+			_ = mbLiveRows.Close()
+			return err
+		}
+		if !brokenMsg[mid] {
+			migratedMsgs[mid] = struct{}{}
+		}
+	}
+	if err := mbLiveRows.Err(); err != nil {
+		_ = mbLiveRows.Close()
+		return err
+	}
+	_ = mbLiveRows.Close()
+	if len(migratedMsgs) == 0 {
+		return nil
+	}
+
+	if err := copyFilteredMsgTable(ctx, srcDB, tx, "mail_messages", migratedMsgs,
+		`SELECT id, message_id, from_name, from_address, subject, snippet, sent_at, created_at, thread_root, in_reply_to, size_plain, attachment_count, spf_result FROM mail_messages`,
+		`INSERT INTO mail_messages (id, message_id, from_name, from_address, subject, snippet, sent_at, created_at, thread_root, in_reply_to, size_plain, attachment_count, spf_result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		13, &report.MailMessages); err != nil {
+		return err
+	}
+	if err := copyFilteredMsgTable(ctx, srcDB, tx, "mail_message_recipients", migratedMsgs,
+		`SELECT message_id, kind, name, address, seq FROM mail_message_recipients`,
+		`INSERT INTO mail_message_recipients (message_id, kind, name, address, seq) VALUES (?, ?, ?, ?, ?)`,
+		5, nil); err != nil {
+		return err
+	}
+	if hasMP {
+		if err := copyFilteredMsgTable(ctx, srcDB, tx, "mail_parts", migratedMsgs,
+			`SELECT message_id, seq, kind, file_name, content_type, content_id, size_plain, file_checksum FROM mail_parts`,
+			`INSERT INTO mail_parts (message_id, seq, kind, file_name, content_type, content_id, size_plain, file_checksum) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			8, nil); err != nil {
+			return err
+		}
+	}
+	return copyFilteredMsgTable(ctx, srcDB, tx, "mailboxes", migratedMsgs,
+		`SELECT message_id, user_id, role, is_read, is_starred, status, charged_bytes, archived_at, purge_at, created_at FROM mailboxes WHERE status != 'released'`,
+		`INSERT INTO mailboxes (message_id, user_id, role, is_read, is_starred, status, charged_bytes, archived_at, purge_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		10, nil)
+}
+
+func copyFilteredMsgTable(ctx context.Context, srcDB *sql.DB, tx *sql.Tx, tableName string, keep map[string]struct{}, selectSQL, insertSQL string, cols int, count *int64) error {
+	has, err := srcTableExists(ctx, srcDB, tableName)
+	if err != nil || !has {
+		return err
+	}
+	rows, err := srcDB.QueryContext(ctx, selectSQL)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	vals := make([]any, cols)
+	ptrs := make([]any, cols)
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return err
+		}
+		mid, _ := vals[0].(string)
+		if _, ok := keep[mid]; !ok {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, insertSQL, vals...); err != nil {
+			return err
+		}
+		if count != nil {
+			*count++
+		}
+	}
+	return rows.Err()
 }
 
 func mapV1APIKeyScopes(mask int64) string {

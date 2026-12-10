@@ -493,7 +493,7 @@ func (s *Service) readDecryptedFileBytes(ctx context.Context, checksum string) (
 		limit = maxMailBodyReadBytes
 	}
 	rc, err := xph.DecryptSeek(ctx, func(octx context.Context, off, ln int64) (io.ReadCloser, error) {
-		orc, _, oerr := managed.Store.OpenRange(octx, f.ObjectKey, off, ln)
+		orc, _, oerr := s.openFileRange(octx, managed, f, off, ln)
 		return orc, oerr
 	}, hdr, dek, 0, limit)
 	if err != nil {

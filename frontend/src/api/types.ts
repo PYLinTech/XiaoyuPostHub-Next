@@ -665,3 +665,43 @@ export interface AdminConfigureCryptoKeyResult {
   encryptionKey?: string
   keyring: CryptoKeyringView
 }
+
+export interface UploadCacheJobItem {
+  checksum: string
+  storageId: string
+  objectKey: string
+  sizeWire: number
+  state: 'pending' | 'syncing' | 'failed'
+  attempts: number
+  nextRetryAt: number
+  lastError: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface UploadCacheSyncQueueStats {
+  pending: number
+  syncing: number
+  failed: number
+  pendingBytes: number
+  recentJobs: UploadCacheJobItem[]
+}
+
+export interface UploadCacheStatusView {
+  enabled: boolean
+  dir: string
+  maxBytes: number
+  healthy: boolean
+  healthNote?: string
+  diskFreeBytes: number | null
+  stagingBytes: number
+  pendingSyncBytes: number
+  usedBytes: number
+  queue: UploadCacheSyncQueueStats
+}
+
+export interface UploadCacheConfigRequest {
+  enabled: boolean
+  dir: string
+  maxBytes: number
+}

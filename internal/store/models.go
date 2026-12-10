@@ -49,6 +49,13 @@ const (
 	FilePurged    FileStatus = 4
 )
 
+type FileSyncState int
+
+const (
+	FileSyncSynced FileSyncState = 0
+	FileSyncCached FileSyncState = 1
+)
+
 type NodeType int
 
 const (
@@ -124,6 +131,7 @@ type File struct {
 	DEKEnvelope    []byte `json:"-"`
 	KEKKeyID       int64
 	Status         FileStatus
+	SyncState      FileSyncState
 	DisableReason  string
 	DisabledBy     int64
 	DisabledAt     int64

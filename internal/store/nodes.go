@@ -43,7 +43,7 @@ func scanFile(sc rowScanner) (File, error) {
 	err := sc.Scan(
 		&f.Checksum, &f.StorageID, &f.ObjectKey, &f.SizePlain, &f.SizeWire,
 		&f.EncAlgo, &f.EncChunkLog2, &f.EncNoncePrefix, &f.EncSalt,
-		&f.DEKEnvelope, &f.KEKKeyID, &f.Status, &f.DisableReason, &f.DisabledBy, &f.DisabledAt,
+		&f.DEKEnvelope, &f.KEKKeyID, &f.Status, &f.SyncState, &f.DisableReason, &f.DisabledBy, &f.DisabledAt,
 		&f.RefCount, &f.ArchivePurgeAt, &f.CreatedBy, &f.CreatedAt, &f.UpdatedAt,
 	)
 	if err != nil {
@@ -58,7 +58,7 @@ func scanFile(sc rowScanner) (File, error) {
 const fileSelectCols = `
 	checksum, storage_id, object_key, size_plain, size_wire,
 	enc_algo, enc_chunk_log2, enc_nonce_prefix, enc_salt,
-	dek_envelope, kek_key_id, status, disable_reason, disabled_by, disabled_at,
+	dek_envelope, kek_key_id, status, sync_state, disable_reason, disabled_by, disabled_at,
 	ref_count, archive_purge_at, created_by, created_at, updated_at`
 
 func (db *DB) GetFile(ctx context.Context, checksum string) (File, error) {
@@ -67,12 +67,46 @@ func (db *DB) GetFile(ctx context.Context, checksum string) (File, error) {
 
 // UpsertFileForIngest 原子写入文件元数据；若同校验和记录曾被物理清理 (FilePurged) 则复用该行恢复为有效物理对象。
 func (db *DB) UpsertFileForIngest(ctx context.Context, f File) (File, bool, error) {
+	return db.UpsertFileWithSyncJob(ctx, f, nil)
+}
+
+// UpsertFileWithSyncJob 在单事务内原子写入 files 行与可选的异步上传同步任务，避免文件可见与同步队列脱节。
+func (db *DB) UpsertFileWithSyncJob(ctx context.Context, f File, job *FileSyncJob) (File, bool, error) {
 	tx, err := db.write.BeginTx(ctx, nil)
 	if err != nil {
 		return File{}, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if job != nil {
+		f.SyncState = FileSyncCached
+	}
+	stored, created, err := upsertFileTx(ctx, tx, f)
+	if err != nil {
+		return stored, created, err
+	}
+	if job != nil {
+		now := stored.UpdatedAt
+		if now == 0 {
+			now = time.Now().Unix()
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR REPLACE INTO file_sync_jobs (
+				checksum, storage_id, object_key, local_path, size_wire,
+				state, attempts, next_retry_at, last_error, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, '', ?, ?)`,
+			job.Checksum, job.StorageID, job.ObjectKey, job.LocalPath, job.SizeWire, now, now,
+		); err != nil {
+			return File{}, false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return File{}, false, err
+	}
+	return stored, created, nil
+}
+
+func upsertFileTx(ctx context.Context, tx *sql.Tx, f File) (File, bool, error) {
 	existing, err := scanFile(tx.QueryRowContext(ctx, `SELECT `+fileSelectCols+` FROM files WHERE checksum = ?`, f.Checksum))
 	if err == nil {
 		if existing.Status != FilePurged {
@@ -83,13 +117,13 @@ func (db *DB) UpsertFileForIngest(ctx context.Context, f File) (File, bool, erro
 			UPDATE files SET
 				storage_id = ?, object_key = ?, size_plain = ?, size_wire = ?,
 				enc_algo = ?, enc_chunk_log2 = ?, enc_nonce_prefix = ?, enc_salt = ?,
-				dek_envelope = ?, kek_key_id = ?, status = ?,
+				dek_envelope = ?, kek_key_id = ?, status = ?, sync_state = ?,
 				disable_reason = '', disabled_by = 0, disabled_at = 0,
 				ref_count = 0, archive_purge_at = 0, created_by = ?, updated_at = ?
 			WHERE checksum = ? AND status = ?`,
 			f.StorageID, f.ObjectKey, f.SizePlain, f.SizeWire,
 			f.EncAlgo, f.EncChunkLog2, f.EncNoncePrefix, f.EncSalt,
-			f.DEKEnvelope, f.KEKKeyID, f.Status, f.CreatedBy, now, f.Checksum, FilePurged,
+			f.DEKEnvelope, f.KEKKeyID, f.Status, f.SyncState, f.CreatedBy, now, f.Checksum, FilePurged,
 		); err != nil {
 			if isUniqueConstraint(err) {
 				return File{}, false, ErrConflict
@@ -103,9 +137,6 @@ func (db *DB) UpsertFileForIngest(ctx context.Context, f File) (File, bool, erro
 		f.DisabledAt = 0
 		f.RefCount = 0
 		f.ArchivePurgeAt = 0
-		if err := tx.Commit(); err != nil {
-			return File{}, false, err
-		}
 		return f, true, nil
 	}
 	if !errors.Is(err, ErrNotFound) {
@@ -119,18 +150,15 @@ func (db *DB) UpsertFileForIngest(ctx context.Context, f File) (File, bool, erro
 	f.UpdatedAt = now
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO files (`+fileSelectCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		f.Checksum, f.StorageID, f.ObjectKey, f.SizePlain, f.SizeWire,
 		f.EncAlgo, f.EncChunkLog2, f.EncNoncePrefix, f.EncSalt,
-		f.DEKEnvelope, f.KEKKeyID, f.Status, f.DisableReason, f.DisabledBy, f.DisabledAt,
+		f.DEKEnvelope, f.KEKKeyID, f.Status, f.SyncState, f.DisableReason, f.DisabledBy, f.DisabledAt,
 		f.RefCount, f.ArchivePurgeAt, f.CreatedBy, f.CreatedAt, f.UpdatedAt,
 	); err != nil {
 		if isUniqueConstraint(err) {
 			return File{}, false, ErrConflict
 		}
-		return File{}, false, err
-	}
-	if err := tx.Commit(); err != nil {
 		return File{}, false, err
 	}
 	return f, true, nil

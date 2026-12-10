@@ -146,6 +146,12 @@ func main() {
 	defer stop()
 
 	var wg sync.WaitGroup
+	waitSync := svc.StartUploadCacheSyncer(stopCtx)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		waitSync()
+	}()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
