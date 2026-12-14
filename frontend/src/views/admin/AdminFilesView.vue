@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { api } from '@/api/client'
-import type { AdminFileRecord, ArchiveBatch } from '@/api/types'
+import type { AdminFileRecord } from '@/api/types'
 import AppButton from '@/components/ui/AppButton.vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import AppModal from '@/components/ui/AppModal.vue'
 import AppSelect, { type SelectOption } from '@/components/ui/AppSelect.vue'
 import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
-import FileKindIcon from '@/components/ui/FileKindIcon.vue'
 import FormField from '@/components/ui/FormField.vue'
 import OverlayScrollTrack from '@/components/ui/OverlayScrollTrack.vue'
 import { copyWithToast, createRequestGate, describeError, logError } from '@/lib/async'
@@ -18,8 +18,23 @@ import { useToasts } from '@/stores/toast'
 
 type Tab = 'files' | 'archive'
 
+interface SystemArchiveListResp {
+  items: AdminFileRecord[] | null
+  total: number
+  totalPlainBytes: number
+  totalWireBytes: number
+}
+
+interface PurgeAllResp {
+  purged: number
+  failed: number
+  freedPlainBytes: number
+  freedWireBytes: number
+}
+
+const route = useRoute()
 const toasts = useToasts()
-const tab = ref<Tab>('files')
+const tab = ref<Tab>(route.query.tab === 'archive' ? 'archive' : 'files')
 
 // ---------------------------------------------------------------- 物理文件池
 
@@ -36,7 +51,7 @@ const fileStatusFilterOptions: SelectOption[] = [
   { value: '', label: '全部状态' },
   { value: '1', label: '正常' },
   { value: '2', label: '已封禁' },
-  { value: '3', label: '归档保留' },
+  { value: '3', label: '系统回收站' },
   { value: '0', label: '上传中' },
   { value: '4', label: '已清理' },
 ]
@@ -49,7 +64,7 @@ const fileStatusEditOptions: SelectOption[] = [
 function fileStatusInfo(status: number): { label: string; dotCls: string } {
   if (status === 1) return { label: '正常', dotCls: 'ac-dot--success' }
   if (status === 2) return { label: '已封禁', dotCls: 'ac-dot--danger' }
-  if (status === 3) return { label: '归档', dotCls: 'ac-dot--warn' }
+  if (status === 3) return { label: '系统回收站', dotCls: 'ac-dot--warn' }
   if (status === 4) return { label: '已清理', dotCls: '' }
   return { label: '上传中', dotCls: '' }
 }
@@ -120,8 +135,19 @@ const statusTarget = ref<AdminFileRecord | null>(null)
 const statusBusy = ref(false)
 const statusForm = reactive({ status: '2', reason: '' })
 
+function canEditFileStatus(f: AdminFileRecord): boolean {
+  return f.Status === 1 || f.Status === 2
+}
+
+function statusBtnTitle(f: AdminFileRecord): string {
+  if (f.Status === 3) return '系统回收站中的文件仅支持彻底删除，不可修改状态'
+  if (f.Status === 4) return '物理对象已清理'
+  if (f.Status === 0) return '文件上传中，不可修改状态'
+  return '修改状态 / 封禁'
+}
+
 function openStatusModal(f: AdminFileRecord): void {
-  if (statusBusy.value) return
+  if (statusBusy.value || !canEditFileStatus(f)) return
   statusTarget.value = f
   statusForm.status = String(f.Status === 1 ? 2 : 1)
   statusForm.reason = f.DisableReason || ''
@@ -140,6 +166,7 @@ async function submitFileStatus(): Promise<void> {
     statusOpen.value = false
     toasts.success('物理文件状态已更新')
     void loadFiles()
+    void loadArchive()
   } catch (err) {
     logError('admin.files.status', err)
     toasts.error('更新文件状态失败', describeError(err))
@@ -153,7 +180,7 @@ const purgeTarget = ref<AdminFileRecord | null>(null)
 const purgeBusy = ref(false)
 
 function openPurge(f: AdminFileRecord): void {
-  if (purgeBusy.value) return
+  if (purgeBusy.value || purgeAllBusy.value) return
   purgeTarget.value = f
   purgeOpen.value = true
 }
@@ -166,51 +193,123 @@ async function doPurge(): Promise<void> {
     await api.del(`/api/admin/files/${encodeURIComponent(target.Checksum)}`)
     purgeOpen.value = false
     purgeTarget.value = null
-    toasts.success('物理文件已彻底清理')
+    toasts.success('物理文件已彻底删除')
     void loadFiles()
+    void loadArchive()
   } catch (err) {
     logError('admin.files.purge', err)
-    toasts.error('物理清理失败', describeError(err))
+    toasts.error('彻底删除失败', describeError(err))
   } finally {
     purgeBusy.value = false
   }
 }
 
-// ---------------------------------------------------------------- 全局归档
+// ---------------------------------------------------------------- 系统回收站
 
 const archiveGate = createRequestGate()
-const archives = ref<ArchiveBatch[]>([])
+const archives = ref<AdminFileRecord[]>([])
+const archiveTotal = ref(0)
+const archivePlainBytes = ref(0)
+const archiveWireBytes = ref(0)
 const archiveLoading = ref(false)
-const restoringId = ref<string | null>(null)
+const archiveQuery = ref('')
+const archiveOffset = ref(0)
+const archiveLimit = 50
+const nowSec = ref(Math.floor(Date.now() / 1000))
+
+let archiveSearchTimer: number | null = null
+function clearArchiveSearchTimer(): void {
+  if (archiveSearchTimer) {
+    window.clearTimeout(archiveSearchTimer)
+    archiveSearchTimer = null
+  }
+}
+
+function isUrgentPurge(purgeAt: number): boolean {
+  if (!purgeAt) return false
+  return purgeAt - nowSec.value < 86400
+}
+
+function formatAutoPurgeRemaining(purgeAt: number): string {
+  if (!purgeAt) return '等待定时清理'
+  const diff = purgeAt - nowSec.value
+  if (diff <= 0) return '即将自动彻底删除'
+  if (diff <= 3600) return '1 小时内自动删除'
+  if (diff < 86400) return `约 ${Math.floor(diff / 3600)} 小时后删除`
+  return `约 ${Math.floor(diff / 86400)} 天后删除`
+}
 
 async function loadArchive(): Promise<void> {
   const token = archiveGate.next()
   archiveLoading.value = true
   try {
-    const res = await api.get<ArchiveBatch[] | null>('/api/admin/archive')
+    const params = new URLSearchParams({
+      q: archiveQuery.value.trim(),
+      limit: String(archiveLimit),
+      offset: String(archiveOffset.value),
+    })
+    const res = await api.get<SystemArchiveListResp>(`/api/admin/archive?${params.toString()}`)
     if (!archiveGate.isLatest(token)) return
-    archives.value = Array.isArray(res) ? res : []
+    nowSec.value = Math.floor(Date.now() / 1000)
+    const items = Array.isArray(res?.items) ? res.items : []
+    const total = res?.total || 0
+    if (archiveOffset.value > 0 && items.length === 0 && total > 0) {
+      archiveOffset.value = Math.max(0, Math.floor((total - 1) / archiveLimit) * archiveLimit)
+      await loadArchive()
+      return
+    }
+    archives.value = items
+    archiveTotal.value = total
+    archivePlainBytes.value = res?.totalPlainBytes || 0
+    archiveWireBytes.value = res?.totalWireBytes || 0
   } catch (err) {
     if (!archiveGate.isLatest(token)) return
     logError('admin.archive.list', err)
-    toasts.error('读取全局归档失败', describeError(err))
+    toasts.error('读取系统回收站失败', describeError(err))
   } finally {
     if (archiveGate.isLatest(token)) archiveLoading.value = false
   }
 }
 
-async function restoreBatch(b: ArchiveBatch): Promise<void> {
-  if (restoringId.value) return
-  restoringId.value = b.id
+watch(archiveQuery, () => {
+  archiveOffset.value = 0
+  clearArchiveSearchTimer()
+  archiveSearchTimer = window.setTimeout(() => void loadArchive(), 220)
+})
+
+const purgeAllOpen = ref(false)
+const purgeAllBusy = ref(false)
+
+function openPurgeAll(): void {
+  if (purgeAllBusy.value || purgeBusy.value || archiveTotal.value === 0) return
+  purgeAllOpen.value = true
+}
+
+async function doPurgeAll(): Promise<void> {
+  if (purgeAllBusy.value) return
+  purgeAllBusy.value = true
   try {
-    await api.post(`/api/admin/archive/${encodeURIComponent(b.id)}/restore`)
-    toasts.success(`已恢复「${b.rootName}」到用户原目录`)
+    const res = await api.post<PurgeAllResp>('/api/admin/archive/purge-all')
+    purgeAllOpen.value = false
+    if (res.failed > 0) {
+      toasts.error(
+        `已彻底删除 ${res.purged} 个文件，另有 ${res.failed} 个删除失败`,
+        '请检查存储池状态后重试',
+      )
+    } else {
+      toasts.success(
+        `已清空系统回收站（彻底删除 ${res.purged} 个文件）`,
+        `释放密文空间 ${formatBytes(res.freedWireBytes)}`,
+      )
+    }
+    archiveOffset.value = 0
     void loadArchive()
+    void loadFiles()
   } catch (err) {
-    logError('admin.archive.restore', err)
-    toasts.error('管理员恢复失败', describeError(err))
+    logError('admin.archive.purgeAll', err)
+    toasts.error('清空系统回收站失败', describeError(err))
   } finally {
-    restoringId.value = null
+    purgeAllBusy.value = false
   }
 }
 
@@ -219,18 +318,27 @@ function reloadCurrent(): void {
   else void loadArchive()
 }
 
+watch(
+  () => route.query.tab,
+  (next) => {
+    if (next === 'archive') tab.value = 'archive'
+    else if (next === 'files') tab.value = 'files'
+  },
+)
+
 watch(tab, (next) => {
-  if (next === 'archive' && archives.value.length === 0) {
-    void loadArchive()
-  }
+  if (next === 'archive') void loadArchive()
+  else void loadFiles()
 })
 
 onMounted(() => {
   void loadFiles()
+  void loadArchive()
 })
 
 onBeforeUnmount(() => {
   clearSearchTimer()
+  clearArchiveSearchTimer()
   filesGate.next()
   archiveGate.next()
 })
@@ -247,7 +355,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
           <AppIcon name="menu" :size="18" />
         </button>
 
-        <h1 class="ac-topbar__title">文件池与归档</h1>
+        <h1 class="ac-topbar__title">文件池与系统回收站</h1>
 
         <div v-if="tab === 'files'" class="af-filters">
           <div class="ac-search">
@@ -273,9 +381,42 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
             <AppSelect v-model="fileStatusFilter" size="sm" :options="fileStatusFilterOptions" />
           </div>
         </div>
+
+        <div v-else class="af-filters">
+          <div class="ac-search">
+            <AppIcon name="search" :size="15" class="ac-search__icon" />
+            <input
+              v-model="archiveQuery"
+              type="text"
+              class="ac-search__input"
+              placeholder="搜索系统回收站校验值或对象键…"
+              aria-label="搜索系统回收站"
+            />
+            <button
+              v-if="archiveQuery"
+              type="button"
+              class="ac-search__clear"
+              aria-label="清空"
+              @click="archiveQuery = ''"
+            >
+              <AppIcon name="close" :size="14" />
+            </button>
+          </div>
+        </div>
       </div>
 
       <div class="ac-topbar__right">
+        <AppButton
+          v-if="tab === 'archive'"
+          size="sm"
+          variant="danger"
+          icon="trash"
+          :disabled="archiveTotal === 0 || purgeAllBusy || purgeBusy"
+          :loading="purgeAllBusy"
+          @click="openPurgeAll"
+        >
+          清空系统回收站
+        </AppButton>
         <button type="button" class="ac-iconbtn" title="刷新" aria-label="刷新" @click="reloadCurrent">
           <AppIcon
             name="refresh"
@@ -307,14 +448,15 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
           :aria-selected="tab === 'archive'"
           @click="tab = 'archive'"
         >
-          <span>全局归档回收站</span>
+          <span>系统回收站</span>
+          <span class="ac-tab__count">{{ archiveTotal }}</span>
         </button>
       </div>
     </div>
 
     <section class="ac-stage ovscroll-layer ovscroll-layer--y">
       <div ref="scrollEl" class="ac-scroll ovscroll">
-        <!-- Tab 1: 物理文件 -->
+        <!-- Tab 1: 物理文件池 -->
         <template v-if="tab === 'files'">
           <div v-if="filesLoading && files.length === 0" class="ac-empty">
             <span class="spinner" />
@@ -368,7 +510,8 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
                 <button
                   type="button"
                   class="ac-row-btn"
-                  title="修改状态 / 封禁"
+                  :disabled="!canEditFileStatus(f)"
+                  :title="statusBtnTitle(f)"
                   @click="openStatusModal(f)"
                 >
                   <AppIcon name="shield" :size="15" />
@@ -377,7 +520,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
                   type="button"
                   class="ac-row-btn ac-row-btn--danger"
                   :disabled="f.RefCount > 0 || f.Status === 4 || f.Status === 0"
-                  :title="f.Status === 4 ? '物理对象已清理' : f.Status === 0 ? '文件上传中，不可物理删除' : f.RefCount > 0 ? '仍有用户或邮件引用，不可物理删除' : '彻底物理清理'"
+                  :title="f.Status === 4 ? '物理对象已清理' : f.Status === 0 ? '文件上传中，不可彻底删除' : f.RefCount > 0 ? '仍有用户（含个人回收站）或邮件引用，不可彻底删除' : '彻底删除'"
                   @click="openPurge(f)"
                 >
                   <AppIcon name="trash" :size="15" />
@@ -387,55 +530,68 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
           </div>
         </template>
 
-        <!-- Tab 2: 全局归档 -->
+        <!-- Tab 2: 系统回收站（仅支持彻底删除，或等待系统定时彻底删除） -->
         <template v-else>
           <div v-if="archiveLoading && archives.length === 0" class="ac-empty">
             <span class="spinner" />
-            <p class="faint">正在加载全局归档…</p>
+            <p class="faint">正在加载系统回收站…</p>
           </div>
           <div v-else-if="archives.length === 0" class="ac-empty">
             <div class="ac-empty__emblem">
               <AppIcon name="trash" :size="26" />
             </div>
-            <p class="ac-empty__title">暂无归档批次</p>
+            <p class="ac-empty__title">{{ archiveQuery ? '暂无匹配的系统回收站文件' : '系统回收站为空' }}</p>
+            <p class="faint">当用户从个人回收站删除/清空文件且全站无其他引用后，物理文件将进入此处等待彻底删除。</p>
           </div>
           <div v-else class="ac-table">
             <div class="ac-thead a-grid">
-              <span>归档条目</span>
-              <span class="a-col-user">所属用户</span>
-              <span class="a-col-size">体积</span>
-              <span class="a-col-time">删除 / 自动清理时间</span>
+              <span>文件校验与对象键</span>
+              <span class="a-col-stg">存储池</span>
+              <span class="a-col-size">体积（原文 / 密文）</span>
+              <span class="a-col-time">自动彻底删除时间</span>
               <span class="ac-cell ac-cell--right" aria-hidden="true" />
             </div>
 
-            <div v-for="b in archives" :key="b.id" class="ac-trow a-grid">
-              <div class="ac-cell a-main">
-                <FileKindIcon :name="b.rootName" :is-folder="b.nodeType === 1" :size="20" />
-                <div class="a-text">
-                  <strong class="truncate">{{ b.rootName }}</strong>
-                  <code class="mono truncate f-sub">{{ b.rootPath }}</code>
+            <div v-for="f in archives" :key="f.Checksum" class="ac-trow a-grid">
+              <div class="ac-cell f-main">
+                <div class="f-hash-row">
+                  <code class="mono f-hash" :title="f.Checksum">{{ shortHash(f.Checksum) }}</code>
+                  <button
+                    type="button"
+                    class="ac-row-btn"
+                    title="复制完整 Checksum"
+                    @click="copyHash(f.Checksum)"
+                  >
+                    <AppIcon name="copy" :size="13" />
+                  </button>
                 </div>
+                <code class="mono truncate f-sub">{{ f.ObjectKey }}</code>
               </div>
-              <div class="ac-cell a-col-user">
-                <span class="badge">{{ b.userAccount }} (#{{ b.userId }})</span>
+              <div class="ac-cell a-col-stg">
+                <span class="badge mono">{{ f.StorageID }}</span>
               </div>
-              <div class="ac-cell a-col-size mono f-num">{{ formatBytes(b.sizeTotal) }}</div>
-              <div class="ac-cell a-col-time f-sub f-num">
-                {{ formatTime(b.deletedAt) }} · {{ formatTime(b.purgeAt) }}
+              <div class="ac-cell a-col-size mono f-num">
+                {{ formatBytes(f.SizePlain) }} / {{ formatBytes(f.SizeWire) }}
+              </div>
+              <div class="ac-cell a-col-time a-purge-cell">
+                <span class="f-num">{{ f.ArchivePurgeAt ? formatTime(f.ArchivePurgeAt) : '—' }}</span>
+                <span
+                  class="badge"
+                  :class="isUrgentPurge(f.ArchivePurgeAt) ? 'badge--warn' : ''"
+                >
+                  {{ formatAutoPurgeRemaining(f.ArchivePurgeAt) }}
+                </span>
               </div>
               <div class="ac-cell ac-cell--right">
                 <AppButton
-                  v-if="b.state === 1"
                   size="sm"
-                  variant="ghost"
-                  icon="ri-arrow-go-back-line"
-                  :loading="restoringId === b.id"
-                  :disabled="restoringId !== null"
-                  @click="restoreBatch(b)"
+                  variant="danger"
+                  icon="trash"
+                  :disabled="purgeBusy || purgeAllBusy"
+                  @click="openPurge(f)"
                 >
-                  恢复
+                  彻底删除
                 </AppButton>
-                <span v-else class="badge">已清理</span>
               </div>
             </div>
           </div>
@@ -468,10 +624,33 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
           </AppButton>
         </div>
       </template>
-      <span v-else>共 {{ archives.length }} 项全站归档批次</span>
+      <template v-else>
+        <span>
+          共 {{ archiveTotal }} 个系统回收站文件 · 占用 {{ formatBytes(archivePlainBytes) }} / 密文 {{ formatBytes(archiveWireBytes) }}
+        </span>
+        <div v-if="archiveTotal > archiveLimit" class="ac-pager">
+          <AppButton
+            size="sm"
+            :disabled="archiveOffset === 0 || archiveLoading"
+            @click="archiveOffset = Math.max(0, archiveOffset - archiveLimit); loadArchive()"
+          >
+            上一页
+          </AppButton>
+          <span>
+            {{ archiveOffset + 1 }}–{{ Math.min(archiveTotal, archiveOffset + archives.length) }}
+          </span>
+          <AppButton
+            size="sm"
+            :disabled="archiveOffset + archiveLimit >= archiveTotal || archiveLoading"
+            @click="archiveOffset += archiveLimit; loadArchive()"
+          >
+            下一页
+          </AppButton>
+        </div>
+      </template>
     </footer>
 
-    <!-- 状态修改弹层 -->
+    <!-- 状态修改弹层（仅正常 / 已封禁文件） -->
     <AppModal
       :open="statusOpen"
       title="修改物理文件状态"
@@ -507,14 +686,26 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
 
     <ConfirmDialog
       :open="purgeOpen"
-      title="彻底清理物理文件"
+      title="彻底删除物理文件"
       :message="`确定从存储池彻底删除物理对象「${purgeTarget?.Checksum?.slice(0, 12) || ''}…」吗？`"
-      detail="此操作不可逆，将删除底层密文对象并移除所有关联引用。"
-      confirm-text="彻底删除文件"
+      detail="此操作不可逆，将立即删除底层存储池密文对象与本地同步缓存。"
+      confirm-text="彻底删除"
       danger
       :busy="purgeBusy"
       @close="purgeOpen = false"
       @confirm="doPurge"
+    />
+
+    <ConfirmDialog
+      :open="purgeAllOpen"
+      title="清空系统回收站"
+      :message="`确定彻底删除系统回收站中的全部 ${archiveTotal} 个物理文件（密文 ${formatBytes(archiveWireBytes)}）吗？`"
+      detail="此操作不可逆，将立即销毁所有已无引用的系统回收站密文对象并释放存储池空间。"
+      confirm-text="清空系统回收站"
+      danger
+      :busy="purgeAllBusy"
+      @close="purgeAllOpen = false"
+      @confirm="doPurgeAll"
     />
   </div>
 </template>
@@ -541,7 +732,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
 
 .f-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) 118px 140px 56px 80px 72px;
+  grid-template-columns: minmax(0, 1.4fr) 118px 140px 56px 96px 72px;
   align-items: center;
   gap: var(--sp-3);
   width: 100%;
@@ -552,7 +743,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
 
 .a-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.3fr) 140px 90px 228px 88px;
+  grid-template-columns: minmax(0, 1.3fr) 118px 140px 236px 96px;
   align-items: center;
   gap: var(--sp-3);
   width: 100%;
@@ -593,27 +784,15 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
   font-variant-numeric: tabular-nums;
 }
 
-.a-main {
-  gap: var(--sp-2);
-  overflow: hidden;
-}
-
-.a-text {
-  flex: 1;
-  min-width: 0;
-  display: flex;
+.a-purge-cell {
   flex-direction: column;
-  gap: 2px;
-}
-
-.a-text strong {
-  font-size: var(--fs-sm);
-  font-weight: 550;
+  align-items: flex-start;
+  gap: 3px;
 }
 
 @media (max-width: 880px) {
   .f-grid {
-    grid-template-columns: minmax(0, 1fr) 80px 72px;
+    grid-template-columns: minmax(0, 1fr) 92px 72px;
   }
 
   .f-col-stg,
@@ -623,10 +802,10 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
   }
 
   .a-grid {
-    grid-template-columns: minmax(0, 1fr) 90px 88px;
+    grid-template-columns: minmax(0, 1fr) 120px 96px;
   }
 
-  .a-col-user,
+  .a-col-stg,
   .a-col-time {
     display: none;
   }

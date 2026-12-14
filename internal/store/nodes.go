@@ -179,7 +179,7 @@ func (db *DB) ClaimFileForPurge(ctx context.Context, checksum string, requireArc
 	if f.Status == FilePurged {
 		return File{}, ErrNotFound
 	}
-	if f.RefCount > 0 || (requireArchive && f.Status != FileArchive) {
+	if f.Status == FileUploading || f.RefCount > 0 || (requireArchive && f.Status != FileArchive) {
 		return File{}, ErrConflict
 	}
 	now := time.Now().Unix()
@@ -224,10 +224,14 @@ func (db *DB) ListFiles(ctx context.Context, storageID string, status int, query
 	).Scan(&total); err != nil {
 		return nil, 0, err
 	}
+	orderClause := `ORDER BY created_at DESC`
+	if status == int(FileArchive) {
+		orderClause = `ORDER BY archive_purge_at ASC, updated_at DESC`
+	}
 	rows, err := db.read.QueryContext(ctx, `
 		SELECT `+fileSelectCols+` FROM files
 		WHERE (? = '' OR storage_id = ?) AND (? < 0 OR status = ?) AND (? = '' OR checksum LIKE ? ESCAPE '\' OR object_key LIKE ? ESCAPE '\')
-		ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+		`+orderClause+` LIMIT ? OFFSET ?`,
 		storageID, storageID, status, status, like, like, like, limit, offset,
 	)
 	if err != nil {
@@ -245,7 +249,72 @@ func (db *DB) ListFiles(ctx context.Context, storageID string, status int, query
 	return out, total, rows.Err()
 }
 
-func (db *DB) UpdateFileStatus(ctx context.Context, checksum string, status FileStatus, reason string, by int64) error {
+// ListSystemArchiveFiles 分页查询进入系统级回收站（FileArchive）的物理文件及累计体积。
+func (db *DB) ListSystemArchiveFiles(ctx context.Context, query string, limit, offset int) ([]File, int64, int64, int64, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	like := escapeLike(query)
+	var total, totalPlain, totalWire int64
+	if err := db.read.QueryRowContext(ctx, `
+		SELECT COUNT(1), COALESCE(SUM(size_plain), 0), COALESCE(SUM(size_wire), 0)
+		FROM files
+		WHERE status = ? AND (? = '' OR checksum LIKE ? ESCAPE '\' OR object_key LIKE ? ESCAPE '\')`,
+		FileArchive, like, like, like,
+	).Scan(&total, &totalPlain, &totalWire); err != nil {
+		return nil, 0, 0, 0, err
+	}
+	rows, err := db.read.QueryContext(ctx, `
+		SELECT `+fileSelectCols+` FROM files
+		WHERE status = ? AND (? = '' OR checksum LIKE ? ESCAPE '\' OR object_key LIKE ? ESCAPE '\')
+		ORDER BY archive_purge_at ASC, updated_at DESC
+		LIMIT ? OFFSET ?`,
+		FileArchive, like, like, like, limit, offset,
+	)
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+	defer rows.Close()
+	var out []File
+	for rows.Next() {
+		f, err := scanFile(rows)
+		if err != nil {
+			return nil, 0, 0, 0, err
+		}
+		out = append(out, f)
+	}
+	return out, total, totalPlain, totalWire, rows.Err()
+}
+
+// ListSystemArchiveFilesForPurge 返回处于系统级回收站且无引用的待彻底删除物理文件列表。
+func (db *DB) ListSystemArchiveFilesForPurge(ctx context.Context, limit, offset int) ([]File, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := db.read.QueryContext(ctx, `
+		SELECT `+fileSelectCols+` FROM files
+		WHERE status = ? AND ref_count <= 0
+		ORDER BY archive_purge_at ASC, checksum ASC
+		LIMIT ? OFFSET ?`, FileArchive, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []File
+	for rows.Next() {
+		f, err := scanFile(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (db *DB) UpdateFileStatus(ctx context.Context, checksum string, status FileStatus, reason string, by int64, systemPurgeDays int) error {
 	tx, err := db.write.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -262,7 +331,7 @@ func (db *DB) UpdateFileStatus(ctx context.Context, checksum string, status File
 		}
 		return err
 	}
-	if curStatus == FilePurged || curStatus == FileUploading {
+	if curStatus == FilePurged || curStatus == FileUploading || curStatus == FileArchive {
 		return ErrConflict
 	}
 
@@ -278,7 +347,10 @@ func (db *DB) UpdateFileStatus(ctx context.Context, checksum string, status File
 	} else if status == FileNormal && curStatus == FileDisabled && refCount <= 0 {
 		nextStatus = FileArchive
 		if nextPurgeAt == 0 {
-			nextPurgeAt = now
+			nextPurgeAt = now + int64(systemPurgeDays)*86400
+			if systemPurgeDays <= 0 {
+				nextPurgeAt = now
+			}
 		}
 	}
 
@@ -444,31 +516,39 @@ func (db *DB) SubtreeStats(ctx context.Context, userID int64, rootPath string) (
 	return files, folders, totalBytes, err
 }
 
+// UserStorageUsed 返回用户当前占用的网盘存储配额（含网盘活动文件 + 个人回收站暂存文件）。
 func (db *DB) UserStorageUsed(ctx context.Context, userID int64) (int64, error) {
 	var total int64
 	err := db.read.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(size_plain), 0) FROM user_nodes WHERE user_id = ? AND node_type = ?`,
-		userID, NodeFile).Scan(&total)
+		SELECT
+			COALESCE((SELECT SUM(size_plain) FROM user_nodes WHERE user_id = ? AND node_type = ?), 0)
+			+ COALESCE((SELECT SUM(size_total) FROM archive_batches WHERE user_id = ? AND state = ?), 0)`,
+		userID, NodeFile, userID, ArchiveStaged).Scan(&total)
 	return total, err
 }
 
-// UsersStorageUsed 批量聚合一组用户的网盘已用空间，消除用户列表 N+1 查询。
+// UsersStorageUsed 批量聚合一组用户的网盘已用空间（含活动文件 + 个人回收站暂存文件），消除用户列表 N+1 查询。
 func (db *DB) UsersStorageUsed(ctx context.Context, userIDs []int64) (map[int64]int64, error) {
 	out := make(map[int64]int64, len(userIDs))
 	if len(userIDs) == 0 {
 		return out, nil
 	}
 	placeholders := make([]string, len(userIDs))
-	args := make([]any, 0, len(userIDs)+1)
-	args = append(args, NodeFile)
+	nodeArgs := make([]any, 0, len(userIDs)+1)
+	nodeArgs = append(nodeArgs, NodeFile)
+	archArgs := make([]any, 0, len(userIDs)+1)
+	archArgs = append(archArgs, ArchiveStaged)
 	for i, id := range userIDs {
 		placeholders[i] = "?"
-		args = append(args, id)
+		nodeArgs = append(nodeArgs, id)
+		archArgs = append(archArgs, id)
 	}
+	inClause := strings.Join(placeholders, ",")
+
 	rows, err := db.read.QueryContext(ctx, `
 		SELECT user_id, COALESCE(SUM(size_plain), 0)
-		FROM user_nodes WHERE node_type = ? AND user_id IN (`+strings.Join(placeholders, ",")+`)
-		GROUP BY user_id`, args...)
+		FROM user_nodes WHERE node_type = ? AND user_id IN (`+inClause+`)
+		GROUP BY user_id`, nodeArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -478,9 +558,28 @@ func (db *DB) UsersStorageUsed(ctx context.Context, userIDs []int64) (map[int64]
 		if err := rows.Scan(&uid, &used); err != nil {
 			return nil, err
 		}
-		out[uid] = used
+		out[uid] += used
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	archRows, err := db.read.QueryContext(ctx, `
+		SELECT user_id, COALESCE(SUM(size_total), 0)
+		FROM archive_batches WHERE state = ? AND user_id IN (`+inClause+`)
+		GROUP BY user_id`, archArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer archRows.Close()
+	for archRows.Next() {
+		var uid, used int64
+		if err := archRows.Scan(&uid, &used); err != nil {
+			return nil, err
+		}
+		out[uid] += used
+	}
+	return out, archRows.Err()
 }
 
 func (db *DB) CreateFolder(ctx context.Context, userID int64, folderPath string) (UserNode, error) {
@@ -641,8 +740,10 @@ func (db *DB) MoveNode(ctx context.Context, userID int64, srcPath, dstPath strin
 	return tx.Commit()
 }
 
-// ArchiveAndDeleteNode 将文件或文件夹移入归档批次，减少引用计数并在归零时置为 archive 状态。
-func (db *DB) ArchiveAndDeleteNode(ctx context.Context, userID int64, userAccount, targetPath string, retentionDays int) (ArchiveBatch, error) {
+// ArchiveAndDeleteNode 将文件或文件夹移入用户回收站（archive_batches.state=ArchiveStaged）。
+// 文件停留在用户回收站期间仍持有底层物理文件引用（不扣减 ref_count），并继续占用用户存储配额；
+// 直到用户从回收站删除/清空或保留期届满时才释放引用，引用归零后进入系统级回收站（FileArchive）。
+func (db *DB) ArchiveAndDeleteNode(ctx context.Context, userID int64, userAccount, targetPath string, userRetentionDays int) (ArchiveBatch, error) {
 	norm, err := vpath.Normalize(targetPath)
 	if err != nil || norm == "/" {
 		return ArchiveBatch{}, ErrNotFound
@@ -689,8 +790,8 @@ func (db *DB) ArchiveAndDeleteNode(ctx context.Context, userID int64, userAccoun
 	}
 
 	now := time.Now().Unix()
-	purgeAt := now + int64(retentionDays)*86400
-	if retentionDays <= 0 {
+	purgeAt := now + int64(userRetentionDays)*86400
+	if userRetentionDays <= 0 {
 		purgeAt = now
 	}
 	var sizeTotal int64
@@ -724,9 +825,6 @@ func (db *DB) ArchiveAndDeleteNode(ctx context.Context, userID int64, userAccoun
 		var cs any
 		if n.NodeType == NodeFile {
 			cs = n.FileChecksum
-			if err := decrFileRefTx(ctx, tx, n.FileChecksum, retentionDays); err != nil {
-				return ArchiveBatch{}, err
-			}
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO archive_nodes (batch_id, original_path, name, node_type, file_checksum, size_plain)
@@ -793,7 +891,9 @@ func (db *DB) GetArchiveBatch(ctx context.Context, batchID string) (ArchiveBatch
 	return b, nil
 }
 
-func (db *DB) RestoreArchiveBatch(ctx context.Context, userID int64, batchID string, allowAdmin bool) error {
+// RestoreArchiveBatch 仅允许批次所属用户将暂存中的回收站批次还原回原路径。
+// 暂存期间物理文件引用计数未曾扣减，因此还原时不再重复递增 ref_count。
+func (db *DB) RestoreArchiveBatch(ctx context.Context, userID int64, batchID string) error {
 	tx, err := db.write.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -808,7 +908,7 @@ func (db *DB) RestoreArchiveBatch(ctx context.Context, userID int64, batchID str
 		}
 		return err
 	}
-	if !allowAdmin && ownerID != userID {
+	if ownerID != userID {
 		return ErrNotFound
 	}
 	if state != ArchiveStaged {
@@ -869,10 +969,12 @@ func (db *DB) RestoreArchiveBatch(ctx context.Context, userID int64, batchID str
 				}
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE files SET ref_count = ref_count + 1, status = CASE WHEN status = ? THEN ? ELSE status END, archive_purge_at = 0, updated_at = ?
-				WHERE checksum = ?`, FileArchive, FileNormal, now, it.FileChecksum); err != nil {
-				return err
+			if fStatus == FileArchive {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE files SET status = ?, archive_purge_at = 0, updated_at = ?
+					WHERE checksum = ? AND status = ?`, FileNormal, now, it.FileChecksum, FileArchive); err != nil {
+					return err
+				}
 			}
 		} else {
 			if _, err := tx.ExecContext(ctx, `
@@ -900,10 +1002,37 @@ func (db *DB) RestoreArchiveBatch(ctx context.Context, userID int64, batchID str
 	return tx.Commit()
 }
 
-// ClearArchiveBatch 将当前用户暂存中的归档批次标记为已清除（ArchiveDeleted）。
-func (db *DB) ClearArchiveBatch(ctx context.Context, userID int64, batchID string) error {
+// ClearArchiveBatch 将当前用户回收站中的指定暂存批次清除（ArchiveDeleted），释放物理文件引用；
+// 引用归零的物理文件正式进入系统级回收站（FileArchive）并开始系统自动清理倒计时。
+func (db *DB) ClearArchiveBatch(ctx context.Context, userID int64, batchID string, systemPurgeDays int) error {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM archive_batches WHERE id = ? AND user_id = ? AND state = ?`,
+		batchID, userID, ArchiveStaged,
+	).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		return ErrNotFound
+	}
+
+	checksums, err := collectBatchFileChecksumsTx(ctx, tx, `
+		SELECT file_checksum FROM archive_nodes
+		WHERE batch_id = ? AND node_type = ? AND file_checksum IS NOT NULL AND file_checksum != ''`,
+		batchID, NodeFile,
+	)
+	if err != nil {
+		return err
+	}
+
 	now := time.Now().Unix()
-	res, err := db.write.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE archive_batches SET state = ?, purged_at = ?
 		WHERE id = ? AND user_id = ? AND state = ?`,
 		ArchiveDeleted, now, batchID, userID, ArchiveStaged)
@@ -913,29 +1042,71 @@ func (db *DB) ClearArchiveBatch(ctx context.Context, userID int64, batchID strin
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	for _, cs := range checksums {
+		if err := decrFileRefTx(ctx, tx, cs, systemPurgeDays); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
-// ClearAllArchiveBatches 将当前用户所有暂存中的归档批次标记为已清除（ArchiveDeleted）。
-func (db *DB) ClearAllArchiveBatches(ctx context.Context, userID int64) (int64, error) {
+// ClearAllArchiveBatches 清空当前用户回收站中的全部暂存批次，批量释放物理文件引用；
+// 引用归零的物理文件进入系统级回收站（FileArchive）。
+func (db *DB) ClearAllArchiveBatches(ctx context.Context, userID int64, systemPurgeDays int) (int64, error) {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	checksums, err := collectBatchFileChecksumsTx(ctx, tx, `
+		SELECT an.file_checksum
+		FROM archive_nodes an
+		JOIN archive_batches ab ON ab.id = an.batch_id
+		WHERE ab.user_id = ? AND ab.state = ? AND an.node_type = ? AND an.file_checksum IS NOT NULL AND an.file_checksum != ''`,
+		userID, ArchiveStaged, NodeFile,
+	)
+	if err != nil {
+		return 0, err
+	}
+
 	now := time.Now().Unix()
-	res, err := db.write.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE archive_batches SET state = ?, purged_at = ?
 		WHERE user_id = ? AND state = ?`,
 		ArchiveDeleted, now, userID, ArchiveStaged)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	cleared, _ := res.RowsAffected()
+	for _, cs := range checksums {
+		if err := decrFileRefTx(ctx, tx, cs, systemPurgeDays); err != nil {
+			return 0, err
+		}
+	}
+	return cleared, tx.Commit()
 }
 
-// PurgeExpiredArchiveBatches 推进到期的暂存归档批次进入 ArchiveDeleted，并物理清理陈旧已删除批次（级联 archive_nodes）。
-func (db *DB) PurgeExpiredArchiveBatches(ctx context.Context, now int64) (int64, error) {
+// PurgeExpiredArchiveBatches 将已超过用户回收站保留期的暂存批次移出用户回收站、释放引用（归零进入系统级回收站），
+// 并物理清理陈旧的已清除批次记录（级联 archive_nodes）。
+func (db *DB) PurgeExpiredArchiveBatches(ctx context.Context, now int64, systemPurgeDays int) (int64, error) {
 	tx, err := db.write.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	checksums, err := collectBatchFileChecksumsTx(ctx, tx, `
+		SELECT an.file_checksum
+		FROM archive_nodes an
+		JOIN archive_batches ab ON ab.id = an.batch_id
+		WHERE ab.state = ? AND ab.purge_at > 0 AND ab.purge_at <= ?
+			AND an.node_type = ? AND an.file_checksum IS NOT NULL AND an.file_checksum != ''`,
+		ArchiveStaged, now, NodeFile,
+	)
+	if err != nil {
+		return 0, err
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE archive_batches SET state = ?, purged_at = ?
@@ -944,6 +1115,12 @@ func (db *DB) PurgeExpiredArchiveBatches(ctx context.Context, now int64) (int64,
 	); err != nil {
 		return 0, err
 	}
+	for _, cs := range checksums {
+		if err := decrFileRefTx(ctx, tx, cs, systemPurgeDays); err != nil {
+			return 0, err
+		}
+	}
+
 	res, err := tx.ExecContext(ctx, `
 		DELETE FROM archive_batches WHERE state = ? AND purged_at > 0 AND purged_at <= ?`,
 		ArchiveDeleted, now-7*86400,
@@ -953,6 +1130,23 @@ func (db *DB) PurgeExpiredArchiveBatches(ctx context.Context, now int64) (int64,
 	}
 	deleted, _ := res.RowsAffected()
 	return deleted, tx.Commit()
+}
+
+func collectBatchFileChecksumsTx(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var checksums []string
+	for rows.Next() {
+		var cs string
+		if err := rows.Scan(&cs); err != nil {
+			return nil, err
+		}
+		checksums = append(checksums, cs)
+	}
+	return checksums, rows.Err()
 }
 
 func ensureParentDirsTx(ctx context.Context, tx *sql.Tx, userID int64, parent string) error {

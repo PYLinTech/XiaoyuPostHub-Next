@@ -200,8 +200,14 @@ func TestRepositoriesCRUD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.RestoreArchiveBatch(ctx, u.ID, batch.ID, false); err != nil {
+	if fMid, ferr := db.GetFile(ctx, "sha-1"); ferr != nil || fMid.RefCount != 1 || fMid.Status != FileNormal {
+		t.Fatalf("staged recycle bin must keep ref_count=1 and FileNormal, got %+v err=%v", fMid, ferr)
+	}
+	if err := db.RestoreArchiveBatch(ctx, u.ID, batch.ID); err != nil {
 		t.Fatal(err)
+	}
+	if fRestored, ferr := db.GetFile(ctx, "sha-1"); ferr != nil || fRestored.RefCount != 1 || fRestored.Status != FileNormal {
+		t.Fatalf("restored file must keep ref_count=1 and FileNormal, got %+v err=%v", fRestored, ferr)
 	}
 
 	// Upload task bitmap
@@ -495,10 +501,10 @@ func TestRound3StoreGuards(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpdateFileStatus(ctx, "0refcs", FileDisabled, "test", u.ID); err != nil {
+	if err := db.UpdateFileStatus(ctx, "0refcs", FileDisabled, "test", u.ID, 7); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpdateFileStatus(ctx, "0refcs", FileNormal, "", u.ID); err != nil {
+	if err := db.UpdateFileStatus(ctx, "0refcs", FileNormal, "", u.ID, 7); err != nil {
 		t.Fatal(err)
 	}
 	gotF, err := db.GetFile(ctx, "0refcs")
@@ -508,10 +514,13 @@ func TestRound3StoreGuards(t *testing.T) {
 	if gotF.Status != FileArchive || gotF.ArchivePurgeAt <= 0 {
 		t.Fatalf("expected 0-ref re-enabled file to become FileArchive with purge time, got %+v", gotF)
 	}
+	if err := db.UpdateFileStatus(ctx, "0refcs", FileDisabled, "ban", u.ID, 7); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict when changing status of FileArchive file, got %v", err)
+	}
 	if _, err := db.ClaimFileForPurge(ctx, "0refcs", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpdateFileStatus(ctx, "0refcs", FileNormal, "", u.ID); !errors.Is(err, ErrConflict) {
+	if err := db.UpdateFileStatus(ctx, "0refcs", FileNormal, "", u.ID, 7); !errors.Is(err, ErrConflict) {
 		t.Fatalf("expected ErrConflict when updating FilePurged status, got %v", err)
 	}
 
@@ -671,5 +680,146 @@ func TestMailInboundLogsAndLegacyMailMessagesUpgrade(t *testing.T) {
 	purged, err := db2.PurgeOldMailInboundLogs(ctx, now-30*86400)
 	if err != nil || purged != 1 {
 		t.Fatalf("PurgeOldMailInboundLogs = %d err=%v, want 1", purged, err)
+	}
+}
+
+func TestTwoTierRecycleBinQuotaAndMigration(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "twotier.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureBuiltinGroups(ctx, db.W()); err != nil {
+		t.Fatal(err)
+	}
+	sb, err := CreateStorageBackend(ctx, db, StorageBackendRecord{
+		Name: "Local", Driver: storage.DriverLocal, Status: storage.StatusActive, IsDefault: true,
+		Priority: 1, UploadChunkBytes: 8388608, UploadConcurrency: 4, DownloadConcurrency: 16,
+		DeliveryPolicy: storage.DeliveryProxyPreferred, ConfigEncJSON: "{}",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u1, err := db.CreateUser(ctx, User{Account: "u1", PasswordHash: "h", GroupName: "normal", Status: UserEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u2, err := db.CreateUser(ctx, User{Account: "u2", PasswordHash: "h", GroupName: "normal", Status: UserEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	insertFile := func(cs string, plain int64) {
+		if _, _, err := db.UpsertFileForIngest(ctx, File{
+			Checksum: cs, StorageID: sb.ID, ObjectKey: "obj/" + cs, SizePlain: plain, SizeWire: plain + 80,
+			EncAlgo: "XPH1", EncChunkLog2: 20, EncSalt: []byte{1}, DEKEnvelope: []byte{2}, KEKKeyID: 1,
+			Status: FileNormal, CreatedBy: u1.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertFile("cs-solo", 500)
+	insertFile("cs-shared", 300)
+	insertFile("cs-expire", 400)
+
+	if _, err := db.PutFileNode(ctx, u1.ID, "/solo.bin", "cs-solo", 500, false, 5); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.PutFileNode(ctx, u1.ID, "/shared.bin", "cs-shared", 300, false, 5); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.PutFileNode(ctx, u2.ID, "/shared-copy.bin", "cs-shared", 300, false, 5); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.PutFileNode(ctx, u1.ID, "/expire.bin", "cs-expire", 400, false, 5); err != nil {
+		t.Fatal(err)
+	}
+
+	// 用户删除到个人回收站：配额仍保留，底层物理文件 ref_count 与 FileNormal 均保持不变
+	bSolo, err := db.ArchiveAndDeleteNode(ctx, u1.ID, u1.Account, "/solo.bin", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bShared, err := db.ArchiveAndDeleteNode(ctx, u1.ID, u1.Account, "/shared.bin", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bExpire, err := db.ArchiveAndDeleteNode(ctx, u1.ID, u1.Account, "/expire.bin", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if used, err := db.UserStorageUsed(ctx, u1.ID); err != nil || used != 1200 {
+		t.Fatalf("expected user recycle bin to count toward quota (1200), got %d err=%v", used, err)
+	}
+	if usedMap, err := db.UsersStorageUsed(ctx, []int64{u1.ID, u2.ID}); err != nil || usedMap[u1.ID] != 1200 || usedMap[u2.ID] != 300 {
+		t.Fatalf("UsersStorageUsed mismatch: %+v err=%v", usedMap, err)
+	}
+	if f, _ := db.GetFile(ctx, "cs-solo"); f.RefCount != 1 || f.Status != FileNormal {
+		t.Fatalf("expected cs-solo still FileNormal/ref=1 while in user recycle bin, got %+v", f)
+	}
+	if _, err := db.ClaimFileForPurge(ctx, "cs-solo", false); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict purging file still in user recycle bin, got %v", err)
+	}
+
+	// 用户从回收站单条删除 solo.bin -> 配额释放 500，ref_count=0 进入系统级回收站 (FileArchive)
+	if err := db.ClearArchiveBatch(ctx, u1.ID, bSolo.ID, 5); err != nil {
+		t.Fatal(err)
+	}
+	if used, _ := db.UserStorageUsed(ctx, u1.ID); used != 700 {
+		t.Fatalf("expected quota 700 after clearing solo.bin, got %d", used)
+	}
+	if f, _ := db.GetFile(ctx, "cs-solo"); f.RefCount != 0 || f.Status != FileArchive || f.ArchivePurgeAt <= 0 {
+		t.Fatalf("expected cs-solo in FileArchive with purge time, got %+v", f)
+	}
+
+	// 用户从回收站删除 shared.bin -> u1 配额释放，但 u2 仍引用，物理文件保持 FileNormal
+	if err := db.ClearArchiveBatch(ctx, u1.ID, bShared.ID, 5); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := db.GetFile(ctx, "cs-shared"); f.RefCount != 1 || f.Status != FileNormal {
+		t.Fatalf("expected cs-shared still FileNormal/ref=1, got %+v", f)
+	}
+
+	// 用户回收站到期自动清理 (bExpire) -> 释放引用并进入系统级回收站
+	if _, err := db.PurgeExpiredArchiveBatches(ctx, bExpire.PurgeAt+1, 3); err != nil {
+		t.Fatal(err)
+	}
+	if used, _ := db.UserStorageUsed(ctx, u1.ID); used != 0 {
+		t.Fatalf("expected quota 0 after expiry purge, got %d", used)
+	}
+	if f, _ := db.GetFile(ctx, "cs-expire"); f.RefCount != 0 || f.Status != FileArchive || f.ArchivePurgeAt <= 0 {
+		t.Fatalf("expected cs-expire in FileArchive after user recycle expiry, got %+v", f)
+	}
+
+	// 校验系统级回收站查询统计
+	sysItems, sysTotal, sysPlain, sysWire, err := db.ListSystemArchiveFiles(ctx, "", 50, 0)
+	if err != nil || sysTotal != 2 || len(sysItems) != 2 || sysPlain != 900 || sysWire != 1060 {
+		t.Fatalf("ListSystemArchiveFiles mismatch: total=%d plain=%d wire=%d items=%+v err=%v", sysTotal, sysPlain, sysWire, sysItems, err)
+	}
+
+	// 模拟历史旧库（user_version=0，用户回收站里的文件错误地被减成 ref=0 & FileArchive），验证重启自动校准
+	if _, err := db.PutFileNode(ctx, u2.ID, "/legacy.bin", "cs-solo", 500, false, 5); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ArchiveAndDeleteNode(ctx, u2.ID, u2.Account, "/legacy.bin", 7); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().ExecContext(ctx, `UPDATE files SET ref_count = 0, status = ?, archive_purge_at = 9999999999 WHERE checksum = 'cs-solo'`, FileArchive); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().ExecContext(ctx, `PRAGMA user_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	dbReopen, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen for reconcile failed: %v", err)
+	}
+	defer dbReopen.Close()
+	if f, ferr := dbReopen.GetFile(ctx, "cs-solo"); ferr != nil || f.RefCount != 1 || f.Status != FileNormal || f.ArchivePurgeAt != 0 {
+		t.Fatalf("expected startup reconciliation to restore staged recycle bin file ref=1/FileNormal, got %+v err=%v", f, ferr)
 	}
 }

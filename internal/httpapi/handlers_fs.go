@@ -637,7 +637,7 @@ func (s *Server) handleRestoreArchive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if err := s.svc.RestoreArchiveBatch(r.Context(), p, id, false); err != nil {
+	if err := s.svc.RestoreArchiveBatch(r.Context(), p, id); err != nil {
 		writeErr(w, err)
 		return
 	}

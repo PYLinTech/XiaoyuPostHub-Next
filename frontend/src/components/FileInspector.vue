@@ -58,7 +58,7 @@ const fileStatusInfo = computed(() => {
   const status = statFile.value?.status
   if (status === 1) return { label: '正常', cls: 'badge--success' }
   if (status === 2) return { label: '已停用', cls: 'badge--danger' }
-  if (status === 3) return { label: '已归档', cls: 'badge--warn' }
+  if (status === 3) return { label: '系统回收站', cls: 'badge--warn' }
   if (status === 4) return { label: '已清理', cls: 'badge--danger' }
   if (status === 0) return { label: '上传中', cls: 'badge--warn' }
   return null

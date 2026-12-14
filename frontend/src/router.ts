@@ -124,7 +124,7 @@ export const router = createRouter({
       path: '/admin/files',
       name: 'admin-files',
       component: () => import('@/views/admin/AdminFilesView.vue'),
-      meta: { title: '文件池与归档 · 管理中心', requiresAuth: true, requiredPerm: Perm.AdminFiles },
+      meta: { title: '文件池与系统回收站 · 管理中心', requiresAuth: true, requiredPerm: Perm.AdminFiles },
     },
     {
       path: '/admin/mail',

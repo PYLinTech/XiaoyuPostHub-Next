@@ -5,6 +5,7 @@ import type { ArchiveBatch } from '@/api/types'
 import AppButton from '@/components/ui/AppButton.vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import AppModal from '@/components/ui/AppModal.vue'
+import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import FileKindIcon from '@/components/ui/FileKindIcon.vue'
 import OverlayScrollTrack from '@/components/ui/OverlayScrollTrack.vue'
 import { useContextMenu } from '@/composables/useContextMenu'
@@ -27,6 +28,14 @@ const tab = ref<ArchiveTab>('all')
 const keyword = ref('')
 const detailBatchId = ref<string | null>(null)
 const restoringId = ref<string | null>(null)
+const clearTarget = ref<ArchiveBatch | null>(null)
+const clearingId = ref<string | null>(null)
+const clearAllOpen = ref(false)
+const clearAllBusy = ref(false)
+
+const anyActionBusy = computed(
+  () => restoringId.value !== null || clearingId.value !== null || clearAllBusy.value,
+)
 
 const tabCounts = computed(() => {
   let files = 0
@@ -58,7 +67,7 @@ function isUrgentPurge(purgeAt: number, now = nowSec.value): boolean {
 
 function formatRemaining(purgeAt: number, now = nowSec.value): string {
   const diff = remainingSeconds(purgeAt, now)
-  if (diff <= 3600) return '即将清理'
+  if (diff <= 3600) return '即将移出'
   if (diff < 86400) {
     return `剩余 ${Math.floor(diff / 3600)} 小时`
   }
@@ -81,7 +90,7 @@ const filteredBatches = computed(() => {
       b,
       sizeLabel: formatBytes(b.sizeTotal),
       deletedLabel: formatTime(b.deletedAt),
-      purgeTitle: `将于 ${formatTime(b.purgeAt)} 自动彻底清理`,
+      purgeTitle: `将于 ${formatTime(b.purgeAt)} 自动移出个人回收站`,
       urgent: isUrgentPurge(b.purgeAt, now),
       remainingLabel: formatRemaining(b.purgeAt, now),
     }))
@@ -114,7 +123,7 @@ async function loadArchive(): Promise<void> {
 }
 
 async function restoreBatch(batch: ArchiveBatch): Promise<void> {
-  if (restoringId.value) return
+  if (anyActionBusy.value) return
   restoringId.value = batch.id
   try {
     await api.post(`/api/archive/${encodeURIComponent(batch.id)}/restore`)
@@ -122,19 +131,73 @@ async function restoreBatch(batch: ArchiveBatch): Promise<void> {
     if (detailBatchId.value === batch.id) {
       detailBatchId.value = null
     }
-    toasts.success('已恢复到原目录')
+    toasts.success('已还原到原目录')
     void session.refreshProfile().catch(() => undefined)
   } catch (err) {
     logError('archive.restore', err)
     if (err instanceof ApiError && err.status === 409) {
-      toasts.error('恢复失败', '原路径已存在同名文件或目录')
+      toasts.error('还原失败', '原路径已存在同名文件或目录')
     } else {
-      toasts.error('恢复失败', describeError(err))
+      toasts.error('还原失败', describeError(err))
     }
   } finally {
     if (restoringId.value === batch.id) {
       restoringId.value = null
     }
+  }
+}
+
+function openClearConfirm(batch: ArchiveBatch): void {
+  if (anyActionBusy.value) return
+  closeContextMenu()
+  clearTarget.value = batch
+}
+
+async function confirmClearBatch(): Promise<void> {
+  const batch = clearTarget.value
+  if (!batch || anyActionBusy.value) return
+  clearingId.value = batch.id
+  try {
+    await api.post(`/api/archive/${encodeURIComponent(batch.id)}/clear`)
+    rawBatches.value = rawBatches.value.filter((item) => item.id !== batch.id)
+    if (detailBatchId.value === batch.id) {
+      detailBatchId.value = null
+    }
+    clearTarget.value = null
+    toasts.success(`已从回收站删除「${batch.rootName}」`, '已释放存储配额')
+    void session.refreshProfile().catch(() => undefined)
+  } catch (err) {
+    logError('archive.clear', err)
+    toasts.error('删除失败', describeError(err))
+  } finally {
+    if (clearingId.value === batch.id) {
+      clearingId.value = null
+    }
+  }
+}
+
+function openClearAllConfirm(): void {
+  if (anyActionBusy.value || rawBatches.value.length === 0) return
+  closeContextMenu()
+  clearAllOpen.value = true
+}
+
+async function confirmClearAll(): Promise<void> {
+  if (anyActionBusy.value) return
+  clearAllBusy.value = true
+  try {
+    const res = await api.post<{ cleared?: number }>('/api/archive/clear-all')
+    const count = res?.cleared ?? rawBatches.value.length
+    rawBatches.value = []
+    detailBatchId.value = null
+    clearAllOpen.value = false
+    toasts.success(`已清空回收站（${count} 项）`, '已释放存储配额')
+    void session.refreshProfile().catch(() => undefined)
+  } catch (err) {
+    logError('archive.clearAll', err)
+    toasts.error('清空回收站失败', describeError(err))
+  } finally {
+    clearAllBusy.value = false
   }
 }
 
@@ -218,6 +281,16 @@ const listScroll = useOverlayScroll(listEl, 'y')
       </div>
 
       <div class="arc-topbar__right">
+        <AppButton
+          size="sm"
+          variant="danger"
+          icon="trash"
+          :disabled="rawBatches.length === 0 || anyActionBusy"
+          :loading="clearAllBusy"
+          @click="openClearAllConfirm"
+        >
+          清空回收站
+        </AppButton>
         <button
           type="button"
           class="arc-iconbtn"
@@ -293,7 +366,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
             <span class="acell">名称与原路径</span>
             <span class="acell acell--size">大小</span>
             <span class="acell acell--deleted">删除时间</span>
-            <span class="acell acell--purge">自动彻底清理</span>
+            <span class="acell acell--purge">回收站保留</span>
             <span class="acell acell--ops" aria-hidden="true" />
           </div>
 
@@ -350,11 +423,21 @@ const listScroll = useOverlayScroll(listEl, 'y')
                 variant="ghost"
                 icon="ri-arrow-go-back-line"
                 :loading="restoringId === b.id"
-                :disabled="restoringId !== null && restoringId !== b.id"
+                :disabled="anyActionBusy && restoringId !== b.id"
                 @click="restoreBatch(b)"
               >
-                恢复项目
+                还原
               </AppButton>
+              <button
+                type="button"
+                class="arc-row-del"
+                title="从回收站删除"
+                aria-label="从回收站删除"
+                :disabled="anyActionBusy"
+                @click="openClearConfirm(b)"
+              >
+                <AppIcon name="trash" :size="15" />
+              </button>
             </div>
           </div>
         </div>
@@ -365,7 +448,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
 
     <!-- 底部状态栏 -->
     <footer class="arc-status">
-      <span>共 {{ rawBatches.length }} 项 · 归档占用 {{ formatBytes(totalSize) }}</span>
+      <span>共 {{ rawBatches.length }} 项 · 占用配额 {{ formatBytes(totalSize) }}</span>
     </footer>
 
     <!-- 右键菜单 -->
@@ -379,11 +462,20 @@ const listScroll = useOverlayScroll(listEl, 'y')
       >
         <button type="button" class="amenu__item" role="menuitem" @click="runMenuAction(openDetail)">
           <AppIcon name="info" :size="15" />
-          <span>查看归档</span>
+          <span>查看详情</span>
         </button>
         <button type="button" class="amenu__item" role="menuitem" @click="runMenuAction(restoreBatch)">
           <AppIcon name="ri-arrow-go-back-line" :size="15" />
-          <span>恢复到原目录</span>
+          <span>还原到原目录</span>
+        </button>
+        <button
+          type="button"
+          class="amenu__item amenu__item--danger"
+          role="menuitem"
+          @click="runMenuAction(openClearConfirm)"
+        >
+          <AppIcon name="trash" :size="15" />
+          <span>从回收站删除</span>
         </button>
       </div>
     </Teleport>
@@ -391,9 +483,9 @@ const listScroll = useOverlayScroll(listEl, 'y')
     <!-- 归档详情弹层 -->
     <AppModal
       :open="detailBatch !== null"
-      title="归档详情"
+      title="回收站项目详情"
       width="md"
-      :busy="restoringId !== null"
+      :busy="anyActionBusy"
       @close="detailBatchId = null"
     >
       <div v-if="detailBatch" class="arc-detail">
@@ -429,7 +521,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
           </div>
           <div class="arc-meta__grid">
             <div class="arc-meta__cell">
-              <span class="arc-meta__label">占用大小</span>
+              <span class="arc-meta__label">占用配额</span>
               <span class="arc-meta__val mono">{{ formatBytes(detailBatch.sizeTotal) }}</span>
             </div>
             <div class="arc-meta__cell">
@@ -437,7 +529,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
               <span class="arc-meta__val">{{ formatTime(detailBatch.deletedAt) }}</span>
             </div>
             <div class="arc-meta__cell">
-              <span class="arc-meta__label">自动清理时间</span>
+              <span class="arc-meta__label">回收站到期时间</span>
               <span class="arc-meta__val">{{ formatTime(detailBatch.purgeAt) }}</span>
             </div>
           </div>
@@ -445,23 +537,58 @@ const listScroll = useOverlayScroll(listEl, 'y')
 
         <p class="arc-note">
           <AppIcon name="info" :size="14" class="arc-note__icon" />
-          <span>若原路径已存在同名项目，需先处理冲突后再恢复。</span>
+          <span>回收站中的项目仍占用您的存储配额；从回收站删除或到期后将立即释放配额且不可再还原。若原路径已存在同名项目，需先处理冲突后再还原。</span>
         </p>
       </div>
 
       <template #footer>
-        <AppButton :disabled="restoringId !== null" @click="detailBatchId = null">取消</AppButton>
+        <AppButton
+          v-if="detailBatch"
+          variant="danger"
+          icon="trash"
+          :disabled="anyActionBusy"
+          @click="openClearConfirm(detailBatch)"
+        >
+          从回收站删除
+        </AppButton>
+        <div class="arc-modal-spacer" />
+        <AppButton :disabled="anyActionBusy" @click="detailBatchId = null">取消</AppButton>
         <AppButton
           v-if="detailBatch"
           variant="primary"
           icon="ri-arrow-go-back-line"
           :loading="restoringId === detailBatch.id"
+          :disabled="anyActionBusy && restoringId !== detailBatch.id"
           @click="restoreBatch(detailBatch)"
         >
-          恢复到原目录
+          还原到原目录
         </AppButton>
       </template>
     </AppModal>
+
+    <ConfirmDialog
+      :open="clearTarget !== null"
+      title="从回收站删除"
+      :message="`确定从回收站删除「${clearTarget?.rootName || ''}」吗？`"
+      detail="删除后将释放您的存储配额且不可再还原；若无其他引用，文件将进入系统级回收站等待彻底删除。"
+      confirm-text="确认删除"
+      danger
+      :busy="clearingId !== null"
+      @close="clearTarget = null"
+      @confirm="confirmClearBatch"
+    />
+
+    <ConfirmDialog
+      :open="clearAllOpen"
+      title="清空回收站"
+      :message="`确定清空回收站中的全部 ${rawBatches.length} 项（共 ${formatBytes(totalSize)}）吗？`"
+      detail="清空后所有项目将从您的回收站永久移除并立即释放存储配额，且无法还原。"
+      confirm-text="清空回收站"
+      danger
+      :busy="clearAllBusy"
+      @close="clearAllOpen = false"
+      @confirm="confirmClearAll"
+    />
   </div>
 </template>
 
@@ -757,7 +884,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
 
 .agrid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 92px 140px 152px 92px;
+  grid-template-columns: minmax(0, 1fr) 92px 140px 152px 118px;
   align-items: center;
   gap: var(--sp-3);
   width: 100%;
@@ -808,6 +935,35 @@ const listScroll = useOverlayScroll(listEl, 'y')
 
 .acell--ops {
   justify-content: flex-end;
+  gap: 4px;
+}
+
+.arc-row-del {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--c-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.arc-row-del:hover:not(:disabled) {
+  background: var(--c-danger-weak);
+  color: var(--c-danger);
+}
+
+.arc-row-del:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.arc-modal-spacer {
+  flex: 1;
 }
 
 .arow__main {
@@ -857,7 +1013,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
 
 @media (max-width: 1080px) {
   .agrid {
-    grid-template-columns: minmax(0, 1fr) 92px 152px 92px;
+    grid-template-columns: minmax(0, 1fr) 92px 152px 118px;
   }
 
   .acell--deleted {
@@ -867,7 +1023,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
 
 @media (max-width: 820px) {
   .agrid {
-    grid-template-columns: minmax(0, 1fr) 152px 92px;
+    grid-template-columns: minmax(0, 1fr) 152px 118px;
   }
 
   .acell--size {
@@ -898,7 +1054,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
   }
 
   .agrid {
-    grid-template-columns: minmax(0, 1fr) 84px;
+    grid-template-columns: minmax(0, 1fr) 108px;
     gap: var(--sp-2);
   }
 
@@ -969,6 +1125,14 @@ const listScroll = useOverlayScroll(listEl, 'y')
 
 .amenu__item:hover {
   background: var(--c-hover);
+}
+
+.amenu__item--danger {
+  color: var(--c-danger);
+}
+
+.amenu__item--danger:hover {
+  background: var(--c-danger-weak);
 }
 
 /* ---------------------------------------------------------------- 详情弹层 */

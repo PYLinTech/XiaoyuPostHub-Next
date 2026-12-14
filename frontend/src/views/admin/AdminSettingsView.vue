@@ -157,8 +157,14 @@ const SETTING_GROUPS: Array<{ title: string; items: SettingFieldDef[] }> = [
       },
       {
         key: 'archive.retention_days',
-        label: '回收站保留天数',
-        desc: '0 表示删除后立即物理清理',
+        label: '用户回收站保留天数',
+        desc: '用户删除文件到回收站后的保留天数，到期后自动移出个人回收站并释放配额（0 表示下次维护自动移出）',
+        kind: 'text',
+      },
+      {
+        key: 'archive.system_purge_days',
+        label: '系统回收站保留天数',
+        desc: '无引用物理文件进入系统级回收站后的保留天数，到期后自动彻底删除密文（0 表示下次维护立即彻底删除）',
         kind: 'text',
       },
       {

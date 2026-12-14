@@ -50,7 +50,8 @@ const (
 	KeyUploadCacheDir       Key = "upload.cache_dir"
 	KeyUploadCacheMaxBytes  Key = "upload.cache_max_bytes"
 
-	KeyArchiveRetentionDays Key = "archive.retention_days"
+	KeyArchiveRetentionDays   Key = "archive.retention_days"
+	KeyArchiveSystemPurgeDays Key = "archive.system_purge_days"
 
 	KeyMailReceiveEnabled    Key = "mail.receive_enabled"
 	KeyMailMaxMessageBytes   Key = "mail.max_message_bytes"
@@ -142,7 +143,8 @@ type Runtime struct {
 		CacheMaxBytes int64
 	}
 	Archive struct {
-		RetentionDays int
+		RetentionDays   int
+		SystemPurgeDays int
 	}
 	Mail struct {
 		ReceiveEnabled   bool
@@ -195,7 +197,8 @@ var registry = map[Key]Descriptor{
 	KeyUploadCacheDir:      {Key: KeyUploadCacheDir, Type: TypeString, Default: ""},
 	KeyUploadCacheMaxBytes: {Key: KeyUploadCacheMaxBytes, Type: TypeInt, Default: "0", Validator: validateIntRange(0, 1<<45)},
 
-	KeyArchiveRetentionDays: {Key: KeyArchiveRetentionDays, Type: TypeInt, Default: "7", Validator: validateIntRange(0, 3650)},
+	KeyArchiveRetentionDays:   {Key: KeyArchiveRetentionDays, Type: TypeInt, Default: "7", Validator: validateIntRange(0, 3650)},
+	KeyArchiveSystemPurgeDays: {Key: KeyArchiveSystemPurgeDays, Type: TypeInt, Default: "7", Validator: validateIntRange(0, 3650)},
 
 	KeyMailReceiveEnabled:   {Key: KeyMailReceiveEnabled, Type: TypeBool, Default: "true", Validator: validateBool},
 	KeyMailMaxMessageBytes:  {Key: KeyMailMaxMessageBytes, Type: TypeInt, Default: "26214400", Validator: validateIntRange(1024, 100<<20)},
@@ -498,6 +501,7 @@ func buildRuntime(m map[Key]string) Runtime {
 	rt.Upload.CacheMaxBytes = parseInt64(m[KeyUploadCacheMaxBytes], 0)
 
 	rt.Archive.RetentionDays = parseInt(m[KeyArchiveRetentionDays], 7)
+	rt.Archive.SystemPurgeDays = parseInt(m[KeyArchiveSystemPurgeDays], 7)
 
 	rt.Mail.ReceiveEnabled = parseBool(m[KeyMailReceiveEnabled], true)
 	rt.Mail.MaxMessageBytes = int64(parseInt(m[KeyMailMaxMessageBytes], 26214400))

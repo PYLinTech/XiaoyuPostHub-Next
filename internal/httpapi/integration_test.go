@@ -1114,9 +1114,23 @@ func TestHardeningRegressions(t *testing.T) {
 		t.Fatal("missing checksum in stat response")
 	}
 
-	code, _ = doReq(t, "POST", appSrv.URL+"/api/fs/delete", adminTok, map[string]any{"path": "/docs/alpha.txt"})
+	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/delete", adminTok, map[string]any{"path": "/docs/alpha.txt"})
 	if code != 200 {
 		t.Fatalf("delete node failed: %d", code)
+	}
+	var alphaDel struct {
+		Batch store.ArchiveBatch `json:"batch"`
+	}
+	_ = json.Unmarshal(res.Data, &alphaDel)
+	// 文件仍在个人回收站时，管理员不得提前彻底删除
+	code, _ = doReq(t, "DELETE", appSrv.URL+"/api/admin/files/"+statResp.File.Checksum, adminTok, nil)
+	if code != 409 {
+		t.Fatalf("expected 409 purging file still in user recycle bin, got %d", code)
+	}
+	// 用户从个人回收站删除后，文件进入系统回收站，管理员方可彻底删除
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/archive/"+alphaDel.Batch.ID+"/clear", adminTok, nil)
+	if code != 200 {
+		t.Fatalf("clear user archive failed: %d", code)
 	}
 	code, res = doReq(t, "DELETE", appSrv.URL+"/api/admin/files/"+statResp.File.Checksum, adminTok, nil)
 	if code != 200 || !res.OK {
@@ -2242,5 +2256,196 @@ func TestInboundMailFullStackStartTLSAndPolicyAndUploadCache(t *testing.T) {
 	if code != 200 || logResp.Total < 3 {
 		t.Fatalf("expected >=3 inbound logs (delivered + DMARC reject + unknown user reject), code=%d total=%d items=%+v",
 			code, logResp.Total, logResp.Items)
+	}
+}
+
+func TestTwoTierRecycleBinHTTPFlow(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	master := make([]byte, 32)
+	_, _ = rand.Read(master)
+	box, err := secretbox.New(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(tmp, "recycle.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st := settings.NewStore(db, box)
+	svc, err := service.NewService(ctx, db, st, box, service.Options{TempDir: filepath.Join(tmp, "tmp")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appSrv := httptest.NewServer(httpapi.New(svc, nil))
+	defer appSrv.Close()
+
+	setupTok := svc.SetupToken(ctx)
+	code, res := doReq(t, "POST", appSrv.URL+"/api/setup", "", map[string]any{
+		"token": setupTok, "account": "admin", "password": "Password123!", "displayName": "Root", "siteName": "RecycleTest", "systemMode": "both",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("setup failed: %d %+v", code, res.Error)
+	}
+	var authRes service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &authRes)
+	adminTok := authRes.Token
+
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/storages", adminTok, map[string]any{
+		"name": "Local", "driver": "local", "status": "active", "isDefault": true, "priority": 10,
+		"local": map[string]any{"rootDir": filepath.Join(tmp, "objects"), "atomicWrite": true},
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("create storage failed: %d %+v", code, res.Error)
+	}
+
+	// 配置受限配额用户组 (100B)，测试个人回收站占用配额与还原不重复计费
+	code, res = doReq(t, "PUT", appSrv.URL+"/api/admin/groups/limited", adminTok, map[string]any{
+		"DisplayName": "Limited",
+		"Permissions": perm.Of(perm.Upload, perm.Download, perm.ManageOwnNodes),
+		"Priority":    10,
+		"quotas":      map[string]any{"storage": int64(100)},
+	})
+	if code != 200 {
+		t.Fatalf("create limited group failed: %d %+v", code, res.Error)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/users", adminTok, map[string]any{
+		"account": "alice", "password": "Password123!", "displayName": "Alice", "groupName": "limited",
+	})
+	if code != 200 {
+		t.Fatalf("create alice failed: %d %+v", code, res.Error)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/auth/login", "", map[string]any{"account": "alice", "password": "Password123!"})
+	var aliceLogin struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(res.Data, &aliceLogin)
+	aliceTok := aliceLogin.Token
+
+	uploadDirect := func(tok, name string, data []byte) int {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("parentPath", "/")
+		_ = mw.WriteField("conflict", "rename")
+		fw, _ := mw.CreateFormFile("file", name)
+		_, _ = fw.Write(data)
+		_ = mw.Close()
+		req, _ := http.NewRequest("POST", appSrv.URL+"/api/fs/upload", &buf)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	payloadA := bytes.Repeat([]byte("A"), 80)
+	payloadB := bytes.Repeat([]byte("B"), 50)
+	if c := uploadDirect(aliceTok, "a.bin", payloadA); c != 200 {
+		t.Fatalf("upload a.bin failed: %d", c)
+	}
+
+	// 删除到个人回收站：配额依然占 80B，上传 50B 应超配额 (507)
+	code, res = doReq(t, "POST", appSrv.URL+"/api/fs/delete", aliceTok, map[string]any{"path": "/a.bin"})
+	if code != 200 {
+		t.Fatalf("delete a.bin failed: %d", code)
+	}
+	var delA struct {
+		Batch store.ArchiveBatch `json:"batch"`
+	}
+	_ = json.Unmarshal(res.Data, &delA)
+	if c := uploadDirect(aliceTok, "b.bin", payloadB); c != 507 {
+		t.Fatalf("expected 507 quota exceeded while a.bin is in user recycle bin, got %d", c)
+	}
+
+	// 管理员不允许恢复用户回收站（路由已移除）
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/admin/archive/"+delA.Batch.ID+"/restore", adminTok, nil)
+	if code != 404 && code != 405 {
+		t.Fatalf("expected 404/405 for removed admin restore route, got %d", code)
+	}
+
+	// 个人回收站还原不重复计费，可顺利还原
+	if code, _ = doReq(t, "POST", appSrv.URL+"/api/archive/"+delA.Batch.ID+"/restore", aliceTok, nil); code != 200 {
+		t.Fatalf("user restore at 80/100 quota failed: %d", code)
+	}
+
+	// 再次删除并清空个人回收站 -> 释放配额、物理文件进入系统回收站
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/fs/delete", aliceTok, map[string]any{"path": "/a.bin"})
+	if code != 200 {
+		t.Fatalf("re-delete a.bin failed: %d", code)
+	}
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/archive/clear-all", aliceTok, nil)
+	if code != 200 {
+		t.Fatalf("clear-all user recycle bin failed: %d", code)
+	}
+	// 清空后配额已释放，可以上传 b.bin
+	if c := uploadDirect(aliceTok, "b.bin", payloadB); c != 200 {
+		t.Fatalf("expected upload b.bin to succeed after clearing recycle bin, got %d", c)
+	}
+
+	// 系统回收站应列出 a.bin 对应物理对象
+	code, res = doReq(t, "GET", appSrv.URL+"/api/admin/archive", adminTok, nil)
+	var sysResp struct {
+		Items           []store.File `json:"items"`
+		Total           int64        `json:"total"`
+		TotalPlainBytes int64        `json:"totalPlainBytes"`
+	}
+	_ = json.Unmarshal(res.Data, &sysResp)
+	if code != 200 || sysResp.Total != 1 || len(sysResp.Items) != 1 || sysResp.TotalPlainBytes != 80 {
+		t.Fatalf("unexpected system archive list: code=%d resp=%+v", code, sysResp)
+	}
+	aChecksum := sysResp.Items[0].Checksum
+
+	// 系统回收站中的文件，管理员禁止修改状态（封禁/正常均应返回 409）
+	code, _ = doReq(t, "PATCH", appSrv.URL+"/api/admin/files/"+aChecksum+"/status", adminTok, map[string]any{
+		"status": store.FileDisabled, "reason": "should reject",
+	})
+	if code != 409 {
+		t.Fatalf("expected 409 modifying status of system archive file, got %d", code)
+	}
+
+	// 再把 b.bin 也清空进入系统回收站，测试管理员一键清空系统回收站
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/fs/delete", aliceTok, map[string]any{"path": "/b.bin"})
+	if code != 200 {
+		t.Fatalf("delete b.bin failed: %d", code)
+	}
+	code, _ = doReq(t, "POST", appSrv.URL+"/api/archive/clear-all", aliceTok, nil)
+	if code != 200 {
+		t.Fatalf("clear-all b.bin failed: %d", code)
+	}
+
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/archive/purge-all", adminTok, nil)
+	var purgeAllResp service.AdminPurgeAllResult
+	_ = json.Unmarshal(res.Data, &purgeAllResp)
+	if code != 200 || purgeAllResp.Purged != 2 || purgeAllResp.Failed != 0 || purgeAllResp.FreedPlainBytes != 130 {
+		t.Fatalf("purge-all system archive mismatch: code=%d resp=%+v", code, purgeAllResp)
+	}
+	code, res = doReq(t, "GET", appSrv.URL+"/api/admin/archive", adminTok, nil)
+	_ = json.Unmarshal(res.Data, &sysResp)
+	if code != 200 || sysResp.Total != 0 {
+		t.Fatalf("expected empty system archive after purge-all, got %+v", sysResp)
+	}
+
+	// 验证系统回收站独立保留天数（设为 0）下的系统自动定时彻底删除
+	if code, res = doReq(t, "PUT", appSrv.URL+"/api/admin/settings", adminTok, map[string]string{
+		"archive.system_purge_days": "0",
+	}); code != 200 {
+		t.Fatalf("set system_purge_days=0 failed: %d %+v", code, res.Error)
+	}
+	payloadC := bytes.Repeat([]byte("C"), 40)
+	if c := uploadDirect(aliceTok, "c.bin", payloadC); c != 200 {
+		t.Fatalf("upload c.bin failed: %d", c)
+	}
+	_, _ = doReq(t, "POST", appSrv.URL+"/api/fs/delete", aliceTok, map[string]any{"path": "/c.bin"})
+	_, _ = doReq(t, "POST", appSrv.URL+"/api/archive/clear-all", aliceTok, nil)
+	svc.RunMaintenanceTick(ctx)
+	code, res = doReq(t, "GET", appSrv.URL+"/api/admin/archive", adminTok, nil)
+	_ = json.Unmarshal(res.Data, &sysResp)
+	if code != 200 || sysResp.Total != 0 {
+		t.Fatalf("expected RunMaintenanceTick to auto-purge due system archive file, got %+v", sysResp)
 	}
 }

@@ -350,6 +350,27 @@ func (s *Service) AdminDeleteGroup(ctx context.Context, admin Principal, name st
 	return nil
 }
 
+type AdminPurgeAllResult struct {
+	Purged          int64 `json:"purged"`
+	Failed          int64 `json:"failed"`
+	FreedPlainBytes int64 `json:"freedPlainBytes"`
+	FreedWireBytes  int64 `json:"freedWireBytes"`
+}
+
+func (s *Service) deleteClaimedPhysicalObject(ctx context.Context, claimed store.File) error {
+	managed, err := s.Storage.Get(claimed.StorageID)
+	if err != nil {
+		_ = s.DB.RevertClaimedPurge(ctx, claimed.Checksum, claimed.Status, claimed.ArchivePurgeAt)
+		return ErrNoStorage
+	}
+	s.removeSyncLocalAndJob(ctx, claimed.Checksum)
+	if derr := managed.Store.Delete(ctx, claimed.ObjectKey); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
+		_ = s.DB.RevertClaimedPurge(ctx, claimed.Checksum, claimed.Status, claimed.ArchivePurgeAt)
+		return derr
+	}
+	return nil
+}
+
 // AdminPurgePhysicalFile 物理删除底层存储对象并将 files 标记为已清理。
 func (s *Service) AdminPurgePhysicalFile(ctx context.Context, admin Principal, checksum string) error {
 	if err := admin.requirePerm(perm.AdminFiles); err != nil {
@@ -361,25 +382,70 @@ func (s *Service) AdminPurgePhysicalFile(ctx context.Context, admin Principal, c
 			return ErrNotFound
 		}
 		if errors.Is(err, store.ErrConflict) {
-			return fmt.Errorf("%w: 文件仍有活动引用", ErrConflict)
+			return fmt.Errorf("%w: 文件仍有活动引用（含个人回收站）或正在上传中", ErrConflict)
 		}
 		return err
 	}
-	managed, err := s.Storage.Get(f.StorageID)
-	if err != nil {
-		_ = s.DB.RevertClaimedPurge(ctx, f.Checksum, f.Status, f.ArchivePurgeAt)
-		return ErrNoStorage
-	}
-	s.removeSyncLocalAndJob(ctx, f.Checksum)
-	if derr := managed.Store.Delete(ctx, f.ObjectKey); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
-		_ = s.DB.RevertClaimedPurge(ctx, f.Checksum, f.Status, f.ArchivePurgeAt)
-		return derr
+	if err := s.deleteClaimedPhysicalObject(ctx, f); err != nil {
+		return err
 	}
 	s.DB.WriteAuditLog(ctx, store.AuditLog{
 		ActorID: admin.User.ID, ActorName: admin.User.Account,
 		Action: "admin.file.purge", Target: checksum, IP: admin.IP,
 	})
 	return nil
+}
+
+// AdminPurgeAllSystemArchive 一键彻底删除当前系统级回收站（FileArchive）中的全部物理文件。
+func (s *Service) AdminPurgeAllSystemArchive(ctx context.Context, admin Principal) (AdminPurgeAllResult, error) {
+	if err := admin.requirePerm(perm.AdminFiles); err != nil {
+		return AdminPurgeAllResult{}, err
+	}
+	var out AdminPurgeAllResult
+	attempted := make(map[string]struct{})
+	const batchLimit = 200
+	for {
+		batch, err := s.DB.ListSystemArchiveFilesForPurge(ctx, batchLimit, int(out.Failed))
+		if err != nil {
+			return out, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		progressed := false
+		for _, f := range batch {
+			if _, seen := attempted[f.Checksum]; seen {
+				continue
+			}
+			attempted[f.Checksum] = struct{}{}
+			progressed = true
+
+			claimed, cerr := s.DB.ClaimFileForPurge(ctx, f.Checksum, true)
+			if cerr != nil {
+				continue
+			}
+			if derr := s.deleteClaimedPhysicalObject(ctx, claimed); derr != nil {
+				log.Printf("[WARN] 清空系统回收站删除物理对象 %s 失败: %v", claimed.ObjectKey, derr)
+				out.Failed++
+				continue
+			}
+			out.Purged++
+			out.FreedPlainBytes += claimed.SizePlain
+			out.FreedWireBytes += claimed.SizeWire
+		}
+		if !progressed {
+			break
+		}
+	}
+	s.DB.WriteAuditLog(ctx, store.AuditLog{
+		ActorID:   admin.User.ID,
+		ActorName: admin.User.Account,
+		Action:    "admin.file.purge_all",
+		Target:    "system_archive",
+		Detail:    fmt.Sprintf("purged=%d failed=%d plainBytes=%d wireBytes=%d", out.Purged, out.Failed, out.FreedPlainBytes, out.FreedWireBytes),
+		IP:        admin.IP,
+	})
+	return out, nil
 }
 
 // RunMaintenanceTick 后台周期任务：清理过期会话、上传任务、下载票据、到期归档对象和到期邮件。
@@ -390,7 +456,7 @@ func (s *Service) RunMaintenanceTick(ctx context.Context) {
 	_, _ = s.DB.PurgeExpiredSessions(ctx, now)
 	_, _ = s.DB.PurgeExpiredTickets(ctx, now)
 	_, _ = s.DB.PurgeFinishedUploadTasks(ctx, now-86400, 500)
-	_, _ = s.DB.PurgeExpiredArchiveBatches(ctx, now)
+	_, _ = s.DB.PurgeExpiredArchiveBatches(ctx, now, rt.Archive.SystemPurgeDays)
 
 	var activePoolIDs []string
 	for _, cfg := range s.Storage.List() {
@@ -427,7 +493,7 @@ func (s *Service) RunMaintenanceTick(ctx context.Context) {
 		}
 	}
 
-	_, _ = s.DB.PurgeDueMailboxes(ctx, now, rt.Archive.RetentionDays)
+	_, _ = s.DB.PurgeDueMailboxes(ctx, now, rt.Archive.SystemPurgeDays)
 	_, _ = s.DB.PurgeOldMailInboundLogs(ctx, now-30*86400)
 	s.cleanupStaleMailTempFiles(now - 3600)
 

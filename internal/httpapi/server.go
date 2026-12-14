@@ -149,7 +149,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PATCH /api/admin/files/{checksum}/status", s.handleAdminUpdateFileStatus)
 	s.mux.HandleFunc("DELETE /api/admin/files/{checksum}", s.handleAdminPurgeFile)
 	s.mux.HandleFunc("GET /api/admin/archive", s.handleAdminListArchive)
-	s.mux.HandleFunc("POST /api/admin/archive/{id}/restore", s.handleAdminRestoreArchive)
+	s.mux.HandleFunc("POST /api/admin/archive/purge-all", s.handleAdminPurgeAllArchive)
 	s.mux.HandleFunc("GET /api/admin/invites", s.handleAdminListInvites)
 	s.mux.HandleFunc("POST /api/admin/invites", s.handleAdminCreateInvite)
 	s.mux.HandleFunc("PATCH /api/admin/invites/{id}", s.handleAdminUpdateInvite)

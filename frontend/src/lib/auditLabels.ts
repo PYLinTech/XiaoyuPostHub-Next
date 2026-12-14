@@ -6,6 +6,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   'admin.group.upsert': '保存用户组',
   'admin.group.delete': '删除用户组',
   'admin.file.purge': '彻底清理文件',
+  'admin.file.purge_all': '清空系统回收站',
   'admin.crypto.key.add': '新增文件密钥',
   'admin.crypto.key.replace': '轮换文件密钥',
   'admin.crypto.key.delete': '删除文件密钥',

@@ -339,7 +339,8 @@ func (s *Service) ClearArchiveBatch(ctx context.Context, p Principal, batchID st
 			return err
 		}
 	}
-	err := s.DB.ClearArchiveBatch(ctx, p.User.ID, batchID)
+	systemPurgeDays := s.Settings.Runtime(ctx).Archive.SystemPurgeDays
+	err := s.DB.ClearArchiveBatch(ctx, p.User.ID, batchID, systemPurgeDays)
 	if errors.Is(err, store.ErrNotFound) {
 		return ErrNotFound
 	}
@@ -356,6 +357,7 @@ func (s *Service) ClearAllArchive(ctx context.Context, p Principal) (int64, erro
 	if err := p.requireScope(auth.ScopeFSWrite); err != nil {
 		return 0, err
 	}
+	systemPurgeDays := s.Settings.Runtime(ctx).Archive.SystemPurgeDays
 	if p.hasScopedWorkspace() {
 		batches, err := s.DB.ListArchiveBatches(ctx, p.User.ID, store.ArchiveStaged)
 		if err != nil {
@@ -364,46 +366,41 @@ func (s *Service) ClearAllArchive(ctx context.Context, p Principal) (int64, erro
 		var cleared int64
 		for _, b := range batches {
 			if vpath.IsAncestor(p.Workspace, b.RootPath) {
-				if cErr := s.DB.ClearArchiveBatch(ctx, p.User.ID, b.ID); cErr == nil {
+				if cErr := s.DB.ClearArchiveBatch(ctx, p.User.ID, b.ID, systemPurgeDays); cErr == nil {
 					cleared++
 				}
 			}
 		}
 		return cleared, nil
 	}
-	return s.DB.ClearAllArchiveBatches(ctx, p.User.ID)
+	return s.DB.ClearAllArchiveBatches(ctx, p.User.ID, systemPurgeDays)
 }
 
-func (s *Service) RestoreArchiveBatch(ctx context.Context, p Principal, batchID string, asAdmin bool) error {
+func (s *Service) RestoreArchiveBatch(ctx context.Context, p Principal, batchID string) error {
 	if p.IsGuest {
 		return ErrUnauthorized
 	}
-	allowAdmin := asAdmin && p.APIKeyID == "" && p.HasPerm(perm.AdminFiles)
-	if !allowAdmin {
-		if err := p.requirePerm(perm.ManageOwnNodes); err != nil {
-			return err
-		}
-		if err := p.requireScope(auth.ScopeFSWrite); err != nil {
-			return err
-		}
-		targetBatch, err := s.DB.GetArchiveBatch(ctx, batchID)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return ErrNotFound
-			}
-			return err
-		}
-		if targetBatch.UserID != p.User.ID || targetBatch.State != store.ArchiveStaged {
+	if err := p.requirePerm(perm.ManageOwnNodes); err != nil {
+		return err
+	}
+	if err := p.requireScope(auth.ScopeFSWrite); err != nil {
+		return err
+	}
+	targetBatch, err := s.DB.GetArchiveBatch(ctx, batchID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
 			return ErrNotFound
 		}
-		if err := p.allowsAbsolutePath(targetBatch.RootPath); err != nil {
-			return err
-		}
-		if err := s.checkUserStorageQuota(ctx, p, targetBatch.SizeTotal); err != nil {
-			return err
-		}
+		return err
 	}
-	err := s.DB.RestoreArchiveBatch(ctx, p.User.ID, batchID, allowAdmin)
+	if targetBatch.UserID != p.User.ID || targetBatch.State != store.ArchiveStaged {
+		return ErrNotFound
+	}
+	if err := p.allowsAbsolutePath(targetBatch.RootPath); err != nil {
+		return err
+	}
+	// 个人回收站中的暂存文件已计入用户存储配额，还原回原目录不新增占用，无需重复校验配额。
+	err = s.DB.RestoreArchiveBatch(ctx, p.User.ID, batchID)
 	if errors.Is(err, store.ErrNotFound) {
 		return ErrNotFound
 	}
@@ -721,7 +718,7 @@ func (s *Service) UploadDirect(ctx context.Context, p Principal, parentPath, fil
 	if err != nil {
 		return store.UserNode{}, err
 	}
-	node, err := s.DB.PutFileNode(ctx, p.User.ID, target, f.Checksum, f.SizePlain, overwrite, rt.Archive.RetentionDays)
+	node, err := s.DB.PutFileNode(ctx, p.User.ID, target, f.Checksum, f.SizePlain, overwrite, rt.Archive.SystemPurgeDays)
 	if err != nil {
 		s.cleanupUnreferencedFile(ctx, f.Checksum)
 		if errors.Is(err, store.ErrConflict) {
@@ -791,7 +788,7 @@ func (s *Service) InitUpload(ctx context.Context, p Principal, req InitUploadReq
 			if err != nil {
 				return InitUploadResponse{}, err
 			}
-			node, err := s.DB.PutFileNode(ctx, p.User.ID, target, existing.Checksum, existing.SizePlain, overwrite, rt.Archive.RetentionDays)
+			node, err := s.DB.PutFileNode(ctx, p.User.ID, target, existing.Checksum, existing.SizePlain, overwrite, rt.Archive.SystemPurgeDays)
 			if err != nil {
 				if errors.Is(err, store.ErrConflict) {
 					return InitUploadResponse{}, ErrConflict
@@ -1226,7 +1223,7 @@ func (s *Service) CompleteUpload(ctx context.Context, p Principal, taskID string
 			return store.UserNode{}, ErrDisabled
 		}
 	}
-	node, nerr := s.DB.PutFileNode(ctx, p.User.ID, target, stored.Checksum, stored.SizePlain, overwrite, rt.Archive.RetentionDays)
+	node, nerr := s.DB.PutFileNode(ctx, p.User.ID, target, stored.Checksum, stored.SizePlain, overwrite, rt.Archive.SystemPurgeDays)
 	if nerr != nil {
 		cleanupCacheStaging(task)
 		if !dedupHit {
@@ -1453,7 +1450,7 @@ func (s *Service) ResolveUploadChecksum(ctx context.Context, p Principal, taskID
 		_ = s.DB.UpdateUploadTaskState(ctx, claimed.ID, "receiving", "")
 		return nil, err
 	}
-	node, err := s.DB.PutFileNode(ctx, p.User.ID, target, existing.Checksum, existing.SizePlain, overwrite, rt.Archive.RetentionDays)
+	node, err := s.DB.PutFileNode(ctx, p.User.ID, target, existing.Checksum, existing.SizePlain, overwrite, rt.Archive.SystemPurgeDays)
 	if err != nil {
 		_ = s.DB.UpdateUploadTaskState(ctx, claimed.ID, "receiving", "")
 		if errors.Is(err, store.ErrConflict) {

@@ -508,7 +508,7 @@ func (db *DB) GetOverviewStats(ctx context.Context) (OverviewStats, error) {
 		return OverviewStats{}, err
 	}
 	if err := db.read.QueryRowContext(ctx, `
-		SELECT COUNT(1), COALESCE(SUM(size_total), 0) FROM archive_batches WHERE state = 1`).
+		SELECT COUNT(1), COALESCE(SUM(size_plain), 0) FROM files WHERE status = ?`, FileArchive).
 		Scan(&st.ArchiveBatches, &st.ArchiveBytes); err != nil {
 		return OverviewStats{}, err
 	}

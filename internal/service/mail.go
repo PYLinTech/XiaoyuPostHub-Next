@@ -748,7 +748,7 @@ func (s *Service) SaveMailPartToDrive(ctx context.Context, p Principal, messageI
 		return store.UserNode{}, err
 	}
 	rt := s.Settings.Runtime(ctx)
-	node, err := s.DB.PutFileNode(ctx, p.User.ID, target, pt.FileChecksum, pt.SizePlain, overwrite, rt.Archive.RetentionDays)
+	node, err := s.DB.PutFileNode(ctx, p.User.ID, target, pt.FileChecksum, pt.SizePlain, overwrite, rt.Archive.SystemPurgeDays)
 	if errors.Is(err, store.ErrConflict) {
 		return store.UserNode{}, ErrConflict
 	}

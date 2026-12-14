@@ -436,12 +436,13 @@ func (s *Server) handleAdminUpdateFileStatus(w http.ResponseWriter, r *http.Requ
 		writeErr(w, fmt.Errorf("%w: 非法文件状态", service.ErrBadRequest))
 		return
 	}
-	if err := s.svc.DB.UpdateFileStatus(r.Context(), r.PathValue("checksum"), req.Status, req.Reason, p.User.ID); err != nil {
+	rt := s.svc.Settings.Runtime(r.Context())
+	if err := s.svc.DB.UpdateFileStatus(r.Context(), r.PathValue("checksum"), req.Status, req.Reason, p.User.ID, rt.Archive.SystemPurgeDays); err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
 			writeErr(w, service.ErrNotFound)
 		case errors.Is(err, store.ErrConflict):
-			writeErr(w, service.ErrConflict)
+			writeErr(w, fmt.Errorf("%w: 系统回收站、上传中或已清理的文件不支持修改状态", service.ErrConflict))
 		default:
 			writeErr(w, err)
 		}
@@ -466,33 +467,33 @@ func (s *Server) handleAdminListArchive(w http.ResponseWriter, r *http.Request) 
 	if _, ok := s.requireAdminPerm(w, r, perm.AdminFiles); !ok {
 		return
 	}
-	var uid int64
-	if rawUID := strings.TrimSpace(r.URL.Query().Get("userId")); rawUID != "" {
-		parsed, err := strconv.ParseInt(rawUID, 10, 64)
-		if err != nil || parsed <= 0 {
-			writeErr(w, service.ErrBadRequest)
-			return
-		}
-		uid = parsed
-	}
-	items, err := s.svc.DB.ListArchiveBatches(r.Context(), uid, 0)
+	q := r.URL.Query()
+	limit := clampLimit(q.Get("limit"), 50, 200)
+	offset := clampOffset(q.Get("offset"))
+	items, total, totalPlain, totalWire, err := s.svc.DB.ListSystemArchiveFiles(r.Context(), q.Get("q"), limit, offset)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, nonNilSlice(items))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":           nonNilSlice(items),
+		"total":           total,
+		"totalPlainBytes": totalPlain,
+		"totalWireBytes":  totalWire,
+	})
 }
 
-func (s *Server) handleAdminRestoreArchive(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAdminPurgeAllArchive(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.requireAdminPerm(w, r, perm.AdminFiles)
 	if !ok {
 		return
 	}
-	if err := s.svc.RestoreArchiveBatch(r.Context(), p, r.PathValue("id"), true); err != nil {
+	res, err := s.svc.AdminPurgeAllSystemArchive(r.Context(), p)
+	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"restored": true})
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleAdminListInvites(w http.ResponseWriter, r *http.Request) {

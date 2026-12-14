@@ -118,7 +118,68 @@ func ensureSchemaUpgrades(ctx context.Context, writeDB *sql.DB) error {
 		`ALTER TABLE mail_messages ADD COLUMN remote_ip TEXT NOT NULL DEFAULT ''`); err != nil {
 		return err
 	}
+	if err := reconcileTwoTierArchiveRefs(ctx, writeDB); err != nil {
+		return err
+	}
 	return nil
+}
+
+// reconcileTwoTierArchiveRefs 是一次性数据迁移（PRAGMA user_version < 1）：
+// 将历史版本中“移入用户回收站即扣减 ref_count”造成的引用计数校准为两级回收站语义
+// （ref_count = user_nodes + 暂存态 archive_nodes + mail_parts）。
+func reconcileTwoTierArchiveRefs(ctx context.Context, writeDB *sql.DB) error {
+	var ver int
+	if err := writeDB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&ver); err != nil {
+		return err
+	}
+	if ver >= 1 {
+		return nil
+	}
+
+	tx, err := writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().Unix()
+	defaultPurgeAt := now + 7*86400
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE files
+		SET ref_count = (
+			(SELECT COUNT(1) FROM user_nodes un WHERE un.file_checksum = files.checksum)
+			+ (SELECT COUNT(1) FROM archive_nodes an
+			   JOIN archive_batches ab ON ab.id = an.batch_id
+			   WHERE ab.state = ? AND an.node_type = ? AND an.file_checksum = files.checksum)
+			+ (SELECT COUNT(1) FROM mail_parts mp WHERE mp.file_checksum = files.checksum)
+		)
+		WHERE status != ?`,
+		ArchiveStaged, NodeFile, FilePurged,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE files
+		SET status = ?, archive_purge_at = 0, updated_at = ?
+		WHERE status = ? AND ref_count > 0`,
+		FileNormal, now, FileArchive,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE files
+		SET status = ?,
+			archive_purge_at = CASE WHEN archive_purge_at > 0 THEN archive_purge_at ELSE ? END,
+			updated_at = ?
+		WHERE status = ? AND ref_count <= 0`,
+		FileArchive, defaultPurgeAt, now, FileNormal,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 1`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func ensureColumn(ctx context.Context, writeDB *sql.DB, table, column, alterSQL string) error {
