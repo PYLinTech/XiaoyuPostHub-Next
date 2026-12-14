@@ -588,3 +588,88 @@ func TestRound3StoreGuards(t *testing.T) {
 		t.Fatalf("expected unused expired ticket quota refunded to 0 on pool delete, got %d err=%v", gotUsed, err)
 	}
 }
+
+func TestMailInboundLogsAndLegacyMailMessagesUpgrade(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-mail.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureBuiltinGroups(ctx, db.W()); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟老版本数据库只有原始 13 列的 mail_messages 表
+	_, err = db.W().ExecContext(ctx, `
+		DROP TABLE mail_parts;
+		DROP TABLE mail_message_recipients;
+		DROP TABLE mailboxes;
+		DROP TABLE mail_messages;
+		CREATE TABLE mail_messages (
+			id TEXT PRIMARY KEY,
+			message_id TEXT NOT NULL,
+			from_name TEXT NOT NULL DEFAULT '',
+			from_address TEXT NOT NULL DEFAULT '',
+			subject TEXT NOT NULL DEFAULT '',
+			snippet TEXT NOT NULL DEFAULT '',
+			sent_at INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL,
+			thread_root TEXT NOT NULL DEFAULT '',
+			in_reply_to TEXT NOT NULL DEFAULT '',
+			size_plain INTEGER NOT NULL DEFAULT 0,
+			attachment_count INTEGER NOT NULL DEFAULT 0,
+			spf_result TEXT NOT NULL DEFAULT ''
+		) STRICT;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	// 重新 Open 应自动迁移出新列与 mail_inbound_logs 表
+	db2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen upgraded DB failed: %v", err)
+	}
+	defer db2.Close()
+
+	u, err := db2.CreateUser(ctx, User{Account: "muser", PasswordHash: "h", GroupName: "normal", Status: UserEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.CreateMailDomain(ctx, "pylin.cn"); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := db2.StoreInboundMailTx(ctx, MailMessage{
+		MessageID: "<up@ext>", FromAddress: "a@ext", Subject: "Upgraded", SentAt: 1000,
+		SPFResult: "pass", DKIMResult: "pass", DMARCResult: "pass", TLSUsed: true, RemoteIP: "1.2.3.4",
+	}, []MailRecipient{{Kind: "to", Address: "u@pylin.cn"}}, nil, []int64{u.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mb, _, _, err := db2.GetMailboxDetail(ctx, u.ID, msg.ID)
+	if err != nil || mb.Message.DKIMResult != "pass" || mb.Message.DMARCResult != "pass" || !mb.Message.TLSUsed || mb.Message.RemoteIP != "1.2.3.4" {
+		t.Fatalf("upgraded mail detail mismatch: mb=%+v err=%v", mb, err)
+	}
+
+	now := time.Now().Unix()
+	_ = db2.InsertMailInboundLog(ctx, MailInboundLog{
+		ConnID: "c1", RemoteIP: "101.226.139.15", Helo: "qq.com", TLSUsed: true,
+		MailFrom: "a@qq.com", Recipients: "pylin@pylin.cn", Stage: "data_ok", Code: 250,
+		Outcome: "delivered", SPFResult: "pass", DKIMResult: "pass", DMARCResult: "pass",
+		CreatedAt: now,
+	})
+	_ = db2.InsertMailInboundLog(ctx, MailInboundLog{
+		ConnID: "c2", RemoteIP: "50.31.205.6", Helo: "mta.net",
+		MailFrom: "b@bad.com", Recipients: "none@pylin.cn", Stage: "rcpt_reject", Code: 550,
+		Outcome: "rejected", Detail: "no such user here", CreatedAt: now - 40*86400,
+	})
+
+	logs, total, err := db2.ListMailInboundLogs(ctx, "delivered", "101.226", 10, 0)
+	if err != nil || total != 1 || len(logs) != 1 || !logs[0].TLSUsed {
+		t.Fatalf("ListMailInboundLogs failed: total=%d logs=%+v err=%v", total, logs, err)
+	}
+	purged, err := db2.PurgeOldMailInboundLogs(ctx, now-30*86400)
+	if err != nil || purged != 1 {
+		t.Fatalf("PurgeOldMailInboundLogs = %d err=%v, want 1", purged, err)
+	}
+}

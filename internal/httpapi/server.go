@@ -167,6 +167,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PATCH /api/admin/mail/addresses", s.handleAdminUpdateMailAddress)
 	s.mux.HandleFunc("GET /api/admin/mail/unbind-requests", s.handleAdminListUnbinds)
 	s.mux.HandleFunc("POST /api/admin/mail/unbind-requests/{id}/review", s.handleAdminReviewUnbind)
+	s.mux.HandleFunc("GET /api/admin/mail/inbound-logs", s.handleAdminListMailInboundLogs)
 	s.mux.HandleFunc("GET /api/admin/traffic/daily", s.handleAdminTrafficDaily)
 	s.mux.HandleFunc("GET /api/admin/traffic/logs", s.handleAdminTrafficLogs)
 	s.mux.HandleFunc("GET /api/admin/audit", s.handleAdminAuditLogs)

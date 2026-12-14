@@ -11,10 +11,17 @@ import (
 
 // Envelope 是一次入站投递在 DATA 之前收集到的信封信息。
 type Envelope struct {
+	// ConnID 是本次 SMTP TCP 会话的短标识（用于日志关联）。
+	ConnID string
 	// RemoteIP 是对端 IP 字面量（SPF 与审计用）。
 	RemoteIP string
 	// Helo 是客户端 EHLO/HELO 自报名称。
 	Helo string
+	// TLSUsed 表示本连接是否通过 STARTTLS 升级为 TLS。
+	TLSUsed bool
+	// TLSVersion / TLSCipher 记录协商后的 TLS 协议版本与套件。
+	TLSVersion string
+	TLSCipher  string
 	// MailFrom 是信封发件人（MAIL FROM），空串表示空反向路径（退信）。
 	MailFrom string
 	// Recipients 是通过校验并去重后的信封收件人（RCPT TO）。

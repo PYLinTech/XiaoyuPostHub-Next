@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -426,6 +428,8 @@ func (s *Service) RunMaintenanceTick(ctx context.Context) {
 	}
 
 	_, _ = s.DB.PurgeDueMailboxes(ctx, now, rt.Archive.RetentionDays)
+	_, _ = s.DB.PurgeOldMailInboundLogs(ctx, now-30*86400)
+	s.cleanupStaleMailTempFiles(now - 3600)
 
 	if dueFiles, err := s.DB.ListPurgeDueFiles(ctx, now, 100); err == nil {
 		for _, f := range dueFiles {
@@ -445,4 +449,29 @@ func (s *Service) RunMaintenanceTick(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (s *Service) cleanupStaleMailTempFiles(cutoffUnix int64) {
+	cutoff := time.Unix(cutoffUnix, 0)
+	prunePrefix := func(dir, prefix string) {
+		if dir == "" {
+			return
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, ent := range entries {
+			if !strings.HasPrefix(ent.Name(), prefix) {
+				continue
+			}
+			info, ierr := ent.Info()
+			if ierr != nil || info.ModTime().After(cutoff) {
+				continue
+			}
+			_ = os.RemoveAll(filepath.Join(dir, ent.Name()))
+		}
+	}
+	prunePrefix(s.TempDir, "mail-")
+	prunePrefix(s.SMTPTempDir, "smtpd-")
 }

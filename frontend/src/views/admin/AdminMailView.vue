@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '@/api/client'
 import {
   Perm,
@@ -7,6 +7,7 @@ import {
   type GroupWithQuotas,
   type MailAddress,
   type MailDomain,
+  type MailInboundLog,
   type MailUnbindRequest,
 } from '@/api/types'
 import AppButton from '@/components/ui/AppButton.vue'
@@ -17,14 +18,14 @@ import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import FormField from '@/components/ui/FormField.vue'
 import OverlayScrollTrack from '@/components/ui/OverlayScrollTrack.vue'
 import { createRequestGate, describeError, logError } from '@/lib/async'
-import { formatTime } from '@/lib/format'
+import { formatBytes, formatTime } from '@/lib/format'
 import { pickDefaultGroupName } from '@/lib/groups'
 import { useOverlayScroll } from '@/lib/overlayScroll'
 import { useSession } from '@/stores/session'
 import { toggleDrawer } from '@/stores/shell'
 import { useToasts } from '@/stores/toast'
 
-type Tab = 'domains' | 'addresses' | 'unbinds'
+type Tab = 'domains' | 'addresses' | 'unbinds' | 'logs'
 type AddrAction = 'freeze' | 'active' | 'delete'
 
 const ADDR_ACTION_META: Record<
@@ -58,6 +59,7 @@ const session = useSession()
 const toasts = useToasts()
 const loadGate = createRequestGate()
 const unbindGate = createRequestGate()
+const logsGate = createRequestGate()
 
 const canMail = computed(() => session.can(Perm.AdminMail))
 const canUnbind = computed(() => session.can(Perm.AdminUnbind))
@@ -68,9 +70,22 @@ const groupRules = ref<GroupMailDomain[]>([])
 const groups = ref<GroupWithQuotas[]>([])
 const addresses = ref<MailAddress[]>([])
 const unbinds = ref<MailUnbindRequest[]>([])
+const inboundLogs = ref<MailInboundLog[]>([])
+const inboundTotal = ref(0)
+const inboundOffset = ref(0)
+const inboundLimit = 50
+const inboundOutcome = ref('')
+const inboundQuery = ref('')
 const mailLoading = ref(false)
 const unbindLoading = ref(false)
-const loading = computed(() => (tab.value === 'unbinds' ? unbindLoading.value : mailLoading.value))
+const logsLoading = ref(false)
+const loading = computed(() =>
+  tab.value === 'unbinds'
+    ? unbindLoading.value
+    : tab.value === 'logs'
+      ? logsLoading.value
+      : mailLoading.value,
+)
 
 const addrQuery = ref('')
 const unbindStatusFilter = ref('pending')
@@ -100,6 +115,13 @@ const groupOptions = computed<SelectOption[]>(() =>
 const unbindFilterOptions: SelectOption[] = [
   { value: 'pending', label: '待审批' },
   { value: '', label: '全部记录' },
+]
+
+const inboundFilterOptions: SelectOption[] = [
+  { value: '', label: '全部结果' },
+  { value: 'delivered', label: '已投递' },
+  { value: 'rejected', label: '永久拒收' },
+  { value: 'temp_error', label: '临时失败' },
 ]
 
 const filteredAddresses = computed(() => {
@@ -174,8 +196,51 @@ async function loadMailSection(): Promise<void> {
   }
 }
 
+async function loadInboundLogs(): Promise<void> {
+  if (!canMail.value) return
+  const token = logsGate.next()
+  logsLoading.value = true
+  try {
+    const params = new URLSearchParams({
+      outcome: inboundOutcome.value,
+      q: inboundQuery.value.trim(),
+      limit: String(inboundLimit),
+      offset: String(inboundOffset.value),
+    })
+    const res = await api.get<{ items: MailInboundLog[] | null; total: number }>(
+      `/api/admin/mail/inbound-logs?${params.toString()}`,
+    )
+    if (!logsGate.isLatest(token)) return
+    inboundLogs.value = Array.isArray(res.items) ? res.items : []
+    inboundTotal.value = res.total || 0
+  } catch (err) {
+    if (!logsGate.isLatest(token)) return
+    logError('admin.mail.inbound_logs', err)
+    toasts.error('加载入站日志失败', describeError(err))
+  } finally {
+    if (logsGate.isLatest(token)) {
+      logsLoading.value = false
+    }
+  }
+}
+
+let logsTimer: number | null = null
+watch(inboundQuery, () => {
+  inboundOffset.value = 0
+  if (logsTimer) window.clearTimeout(logsTimer)
+  logsTimer = window.setTimeout(() => {
+    if (tab.value === 'logs') void loadInboundLogs()
+  }, 240)
+})
+
+watch(tab, (next) => {
+  if (next === 'logs') void loadInboundLogs()
+})
+
 async function loadAll(): Promise<void> {
-  await Promise.all([loadMailSection(), loadUnbinds()])
+  const tasks: Array<Promise<unknown>> = [loadMailSection(), loadUnbinds()]
+  if (tab.value === 'logs') tasks.push(loadInboundLogs())
+  await Promise.all(tasks)
 }
 
 function openAddDomain(): void {
@@ -353,6 +418,11 @@ onMounted(() => {
 onBeforeUnmount(() => {
   loadGate.next()
   unbindGate.next()
+  logsGate.next()
+  if (logsTimer) {
+    window.clearTimeout(logsTimer)
+    logsTimer = null
+  }
 })
 
 const scrollEl = ref<HTMLElement | null>(null)
@@ -369,20 +439,28 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
 
         <h1 class="ac-topbar__title">全局邮箱管理</h1>
 
-        <div v-if="tab === 'addresses'" class="ac-search">
+        <div v-if="tab === 'addresses' || tab === 'logs'" class="ac-search">
           <AppIcon name="search" :size="15" class="ac-search__icon" />
           <input
+            v-if="tab === 'addresses'"
             v-model="addrQuery"
             type="text"
             class="ac-search__input"
             placeholder="搜索邮箱地址或用户 ID…"
           />
+          <input
+            v-else
+            v-model="inboundQuery"
+            type="text"
+            class="ac-search__input"
+            placeholder="搜索 IP、发件人、收件人或详情…"
+          />
           <button
-            v-if="addrQuery"
+            v-if="tab === 'addresses' ? addrQuery : inboundQuery"
             type="button"
             class="ac-search__clear"
             aria-label="清空"
-            @click="addrQuery = ''"
+            @click="tab === 'addresses' ? (addrQuery = '') : (inboundQuery = '')"
           >
             <AppIcon name="close" :size="14" />
           </button>
@@ -396,6 +474,14 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
             size="sm"
             :options="unbindFilterOptions"
             @update:model-value="loadUnbinds"
+          />
+        </div>
+        <div v-else-if="tab === 'logs'" class="am-filter-wrap">
+          <AppSelect
+            v-model="inboundOutcome"
+            size="sm"
+            :options="inboundFilterOptions"
+            @update:model-value="() => { inboundOffset = 0; loadInboundLogs() }"
           />
         </div>
 
@@ -439,6 +525,16 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
         >
           <span>解绑审批</span>
           <span v-if="pendingUnbindCount > 0" class="ac-tab__count">{{ pendingUnbindCount }}</span>
+        </button>
+        <button
+          v-if="canMail"
+          type="button"
+          role="tab"
+          class="ac-tab"
+          :class="{ 'ac-tab--active': tab === 'logs' }"
+          @click="tab = 'logs'"
+        >
+          <span>入站日志</span>
         </button>
       </div>
     </div>
@@ -589,6 +685,60 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
           </div>
         </template>
 
+        <!-- Tab 4: 入站日志 -->
+        <template v-else-if="tab === 'logs'">
+          <div v-if="inboundLogs.length === 0" class="ac-empty">
+            <div class="ac-empty__emblem">
+              <AppIcon name="mail" :size="26" />
+            </div>
+            <p class="ac-empty__title">暂无入站 SMTP 记录</p>
+          </div>
+          <div v-else class="ac-table">
+            <div class="ac-thead am-lgrid">
+              <span>时间 / 来源</span>
+              <span>发件 → 收件</span>
+              <span>认证</span>
+              <span>状态 / 详情</span>
+            </div>
+            <div v-for="l in inboundLogs" :key="l.id" class="ac-trow am-lgrid">
+              <div class="ac-cell am-u-main">
+                <span class="faint am-time">{{ formatTime(l.createdAt) }}</span>
+                <span class="mono am-time truncate">
+                  {{ l.remoteIp || '-' }} · {{ l.tlsUsed ? 'TLS' : '明文' }}
+                </span>
+              </div>
+              <div class="ac-cell am-u-main">
+                <span class="mono am-time truncate">{{ l.mailFrom || '<>' }}</span>
+                <span class="faint am-time truncate">→ {{ l.recipients || '-' }}</span>
+              </div>
+              <div class="ac-cell am-u-main">
+                <span class="mono am-time">
+                  SPF:{{ l.spfResult || '-' }} · DKIM:{{ l.dkimResult || '-' }}
+                </span>
+                <span class="faint am-time">
+                  DMARC:{{ l.dmarcResult || '-' }}{{ l.sizeBytes > 0 ? ` · ${formatBytes(l.sizeBytes)}` : '' }}
+                </span>
+              </div>
+              <div class="ac-cell am-u-main">
+                <span class="ac-dot-wrap">
+                  <span
+                    class="ac-dot"
+                    :class="
+                      l.outcome === 'delivered'
+                        ? 'ac-dot--success'
+                        : l.outcome === 'temp_error'
+                          ? 'ac-dot--warn'
+                          : 'ac-dot--danger'
+                    "
+                  />
+                  <span class="mono am-time">{{ l.code }} {{ l.stage }}</span>
+                </span>
+                <span class="faint am-time truncate am-reason">{{ l.detail || '-' }}</span>
+              </div>
+            </div>
+          </div>
+        </template>
+
         <!-- Tab 3: 解绑审批 -->
         <template v-else>
           <div v-if="unbinds.length === 0" class="ac-empty">
@@ -644,6 +794,25 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
 
     <footer v-if="tab !== 'domains'" class="ac-footer">
       <span v-if="tab === 'addresses'">共 {{ filteredAddresses.length }} 个邮箱地址</span>
+      <template v-else-if="tab === 'logs'">
+        <span>共 {{ inboundTotal }} 条入站日志（保留近 30 天）</span>
+        <div class="am-ops" style="display: inline-flex; margin-left: auto">
+          <AppButton
+            size="sm"
+            :disabled="inboundOffset <= 0 || logsLoading"
+            @click="() => { inboundOffset = Math.max(0, inboundOffset - inboundLimit); loadInboundLogs() }"
+          >
+            上一页
+          </AppButton>
+          <AppButton
+            size="sm"
+            :disabled="inboundOffset + inboundLimit >= inboundTotal || logsLoading"
+            @click="() => { inboundOffset += inboundLimit; loadInboundLogs() }"
+          >
+            下一页
+          </AppButton>
+        </div>
+      </template>
       <span v-else>共 {{ unbinds.length }} 条解绑记录 · 待审批 {{ pendingUnbindCount }} 条</span>
     </footer>
 
@@ -825,6 +994,15 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
 .am-ugrid {
   display: grid;
   grid-template-columns: minmax(0, 1.4fr) 90px 96px 144px;
+  align-items: center;
+  gap: var(--sp-3);
+  padding-left: var(--sp-4);
+  padding-right: var(--sp-4);
+}
+
+.am-lgrid {
+  display: grid;
+  grid-template-columns: 165px minmax(0, 1.3fr) 170px minmax(0, 1fr);
   align-items: center;
   gap: var(--sp-3);
   padding-left: var(--sp-4);

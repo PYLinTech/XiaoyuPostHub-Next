@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -72,12 +73,18 @@ func loadOrCreateMasterKey(path string) ([]byte, error) {
 
 func main() {
 	var (
-		dataDir    = flag.String("data", envOr("XPH_DATA_DIR", "./data"), "数据目录（SQLite、master.key、临时文件）")
-		httpAddr   = flag.String("listen", envOr("XPH_LISTEN", ":8080"), "HTTP 监听地址")
-		smtpAddr   = flag.String("smtp-listen", envOr("XPH_SMTP_LISTEN", ":25"), "入站 SMTP 监听地址（空串禁用）")
-		mailHost   = flag.String("mail-host", envOr("XPH_MAIL_HOST", "xiaoyuposthub"), "SMTP EHLO 主机名")
+		dataDir  = flag.String("data", envOr("XPH_DATA_DIR", "./data"), "数据目录（SQLite、master.key、临时文件）")
+		httpAddr = flag.String("listen", envOr("XPH_LISTEN", ":8080"), "HTTP 监听地址")
+		smtpAddr = flag.String("smtp-listen", envOr("XPH_SMTP_LISTEN", ":25"), "入站 SMTP 监听地址（空串禁用）")
+		mailHost = flag.String("mail-host", envOr("XPH_MAIL_HOST", "xiaoyuposthub"), "SMTP EHLO 主机名")
+		smtpCert = flag.String("smtp-cert", envOr("XPH_SMTP_CERT", ""), "SMTP STARTTLS PEM 证书路径")
+		smtpKey  = flag.String("smtp-key", envOr("XPH_SMTP_KEY", ""), "SMTP STARTTLS PEM 私钥路径")
 	)
 	flag.Parse()
+
+	if (*smtpCert == "") != (*smtpKey == "") {
+		log.Fatalf("smtp-cert 与 smtp-key 必须同时配置或同时留空")
+	}
 
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		log.Fatalf("创建数据目录失败: %v", err)
@@ -100,8 +107,10 @@ func main() {
 
 	st := settings.NewStore(db, box)
 	ctx := context.Background()
+	smtpTempDir := filepath.Join(*dataDir, "smtp-tmp")
 	svc, err := service.NewService(ctx, db, st, box, service.Options{
-		TempDir: filepath.Join(*dataDir, "tmp"),
+		TempDir:     filepath.Join(*dataDir, "tmp"),
+		SMTPTempDir: smtpTempDir,
 	})
 	if err != nil {
 		log.Fatalf("初始化服务层失败: %v", err)
@@ -113,14 +122,28 @@ func main() {
 		log.Printf("================================================================")
 	}
 
+	var smtpTLS *tls.Config
+	if *smtpCert != "" && *smtpKey != "" {
+		_, smtpTLS, err = smtpd.NewCertReloader(*smtpCert, *smtpKey)
+		if err != nil {
+			log.Fatalf("初始化 SMTP STARTTLS 证书失败: %v", err)
+		}
+	}
+
 	smtpSup := smtpd.NewSupervisor(smtpd.Config{
-		Receiver: svc,
-		Hostname: *mailHost,
-		TempDir:  filepath.Join(*dataDir, "smtp-tmp"),
+		Receiver:  svc,
+		Hostname:  *mailHost,
+		TempDir:   smtpTempDir,
+		TLSConfig: smtpTLS,
+		OnEvent: func(ev smtpd.Event) {
+			svc.HandleSMTPEvent(ctx, ev)
+		},
 	})
 	svc.SMTP = smtpSup
 	if err := svc.ReconcileSMTP(ctx, *smtpAddr); err != nil {
 		log.Printf("[WARN] 入站 SMTP 监听 (%s) 暂未就绪: %v（后台将定期重试）", *smtpAddr, err)
+	} else if *smtpAddr != "" {
+		log.Printf("XiaoyuPostHub v2 SMTP listening on %s (host=%s, starttls=%v)", *smtpAddr, *mailHost, smtpTLS != nil)
 	}
 
 	st.OnChange(func(cctx context.Context, keys []settings.Key) {

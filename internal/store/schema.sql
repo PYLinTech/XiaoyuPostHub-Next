@@ -367,10 +367,38 @@ CREATE TABLE IF NOT EXISTS mail_messages (
     size_plain       INTEGER NOT NULL DEFAULT 0,
     attachment_count INTEGER NOT NULL DEFAULT 0,
     spf_result       TEXT NOT NULL DEFAULT ''
-        CHECK (spf_result IN ('', 'none', 'neutral', 'pass', 'fail', 'softfail', 'temperror', 'permerror'))
+        CHECK (spf_result IN ('', 'none', 'neutral', 'pass', 'fail', 'softfail', 'temperror', 'permerror')),
+    dkim_result      TEXT NOT NULL DEFAULT '',
+    dmarc_result     TEXT NOT NULL DEFAULT '',
+    tls_used         INTEGER NOT NULL DEFAULT 0 CHECK (tls_used IN (0, 1)),
+    remote_ip        TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_mail_messages_rfc_id ON mail_messages(message_id);
+
+CREATE TABLE IF NOT EXISTS mail_inbound_logs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    conn_id      TEXT NOT NULL DEFAULT '',
+    remote_ip    TEXT NOT NULL DEFAULT '',
+    helo         TEXT NOT NULL DEFAULT '',
+    tls_used     INTEGER NOT NULL DEFAULT 0 CHECK (tls_used IN (0, 1)),
+    mail_from    TEXT NOT NULL DEFAULT '',
+    recipients   TEXT NOT NULL DEFAULT '',
+    stage        TEXT NOT NULL DEFAULT '',
+    code         INTEGER NOT NULL DEFAULT 0,
+    outcome      TEXT NOT NULL DEFAULT '',
+    spf_result   TEXT NOT NULL DEFAULT '',
+    dkim_result  TEXT NOT NULL DEFAULT '',
+    dmarc_result TEXT NOT NULL DEFAULT '',
+    message_id   TEXT NOT NULL DEFAULT '',
+    detail       TEXT NOT NULL DEFAULT '',
+    size_bytes   INTEGER NOT NULL DEFAULT 0,
+    duration_ms  INTEGER NOT NULL DEFAULT 0,
+    created_at   INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_mail_inbound_logs_created ON mail_inbound_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mail_inbound_logs_outcome ON mail_inbound_logs(outcome, id DESC);
 
 CREATE TABLE IF NOT EXISTS mail_message_recipients (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,

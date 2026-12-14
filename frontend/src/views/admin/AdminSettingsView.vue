@@ -179,6 +179,17 @@ const SETTING_GROUPS: Array<{ title: string; items: SettingFieldDef[] }> = [
         desc: '超过天数后彻底清理',
         kind: 'text',
       },
+      {
+        key: 'mail.auth_policy',
+        label: '入站发件认证拦截策略',
+        desc: 'SPF / DKIM / DMARC 校验后的处置方式',
+        kind: 'select',
+        options: [
+          { value: 'mark', label: '仅验签打标（不拒收，推荐）' },
+          { value: 'reject_dmarc', label: '仅拦截 DMARC p=reject 伪造邮件' },
+          { value: 'reject_strict', label: '严格拦截（SPF fail 或 DMARC reject/quarantine）' },
+        ],
+      },
     ],
   },
   {

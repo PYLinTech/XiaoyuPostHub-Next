@@ -102,6 +102,22 @@ func ensureSchemaUpgrades(ctx context.Context, writeDB *sql.DB) error {
 		`ALTER TABLE upload_tasks ADD COLUMN cache_dir TEXT NOT NULL DEFAULT ''`); err != nil {
 		return err
 	}
+	if err := ensureColumn(ctx, writeDB, "mail_messages", "dkim_result",
+		`ALTER TABLE mail_messages ADD COLUMN dkim_result TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, writeDB, "mail_messages", "dmarc_result",
+		`ALTER TABLE mail_messages ADD COLUMN dmarc_result TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, writeDB, "mail_messages", "tls_used",
+		`ALTER TABLE mail_messages ADD COLUMN tls_used INTEGER NOT NULL DEFAULT 0 CHECK (tls_used IN (0, 1))`); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, writeDB, "mail_messages", "remote_ip",
+		`ALTER TABLE mail_messages ADD COLUMN remote_ip TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
 	return nil
 }
 

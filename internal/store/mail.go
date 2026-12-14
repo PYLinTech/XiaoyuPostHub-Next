@@ -57,6 +57,31 @@ type MailMessage struct {
 	SizePlain       int64  `json:"sizePlain"`
 	AttachmentCount int    `json:"attachmentCount"`
 	SPFResult       string `json:"spfResult"`
+	DKIMResult      string `json:"dkimResult"`
+	DMARCResult     string `json:"dmarcResult"`
+	TLSUsed         bool   `json:"tlsUsed"`
+	RemoteIP        string `json:"remoteIp"`
+}
+
+type MailInboundLog struct {
+	ID          int64  `json:"id"`
+	ConnID      string `json:"connId"`
+	RemoteIP    string `json:"remoteIp"`
+	Helo        string `json:"helo"`
+	TLSUsed     bool   `json:"tlsUsed"`
+	MailFrom    string `json:"mailFrom"`
+	Recipients  string `json:"recipients"`
+	Stage       string `json:"stage"`
+	Code        int    `json:"code"`
+	Outcome     string `json:"outcome"`
+	SPFResult   string `json:"spfResult"`
+	DKIMResult  string `json:"dkimResult"`
+	DMARCResult string `json:"dmarcResult"`
+	MessageID   string `json:"messageId"`
+	Detail      string `json:"detail"`
+	SizeBytes   int64  `json:"sizeBytes"`
+	DurationMS  int64  `json:"durationMs"`
+	CreatedAt   int64  `json:"createdAt"`
 }
 
 type MailRecipient struct {
@@ -378,10 +403,11 @@ func (db *DB) StoreInboundMailTx(ctx context.Context, msg MailMessage, recips []
 		msg.CreatedAt = now
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO mail_messages (id, message_id, from_name, from_address, subject, snippet, sent_at, created_at, thread_root, in_reply_to, size_plain, attachment_count, spf_result)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO mail_messages (id, message_id, from_name, from_address, subject, snippet, sent_at, created_at, thread_root, in_reply_to, size_plain, attachment_count, spf_result, dkim_result, dmarc_result, tls_used, remote_ip)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID, msg.MessageID, msg.FromName, msg.FromAddress, msg.Subject, msg.Snippet,
-		msg.SentAt, msg.CreatedAt, msg.ThreadRoot, msg.InReplyTo, msg.SizePlain, msg.AttachmentCount, msg.SPFResult,
+		msg.SentAt, msg.CreatedAt, msg.ThreadRoot, msg.InReplyTo, msg.SizePlain, msg.AttachmentCount,
+		msg.SPFResult, msg.DKIMResult, msg.DMARCResult, boolToInt(msg.TLSUsed), msg.RemoteIP,
 	); err != nil {
 		return MailMessage{}, err
 	}
@@ -492,7 +518,7 @@ func (db *DB) ListMailboxMessages(ctx context.Context, userID int64, status stri
 	}
 	rows, err := db.read.QueryContext(ctx, `
 		SELECT mb.id, mb.message_id, mb.user_id, mb.role, mb.is_read, mb.is_starred, mb.status, mb.charged_bytes, mb.archived_at, mb.purge_at, mb.created_at,
-			mm.id, mm.message_id, mm.from_name, mm.from_address, mm.subject, mm.snippet, mm.sent_at, mm.created_at, mm.thread_root, mm.in_reply_to, mm.size_plain, mm.attachment_count, mm.spf_result
+			mm.id, mm.message_id, mm.from_name, mm.from_address, mm.subject, mm.snippet, mm.sent_at, mm.created_at, mm.thread_root, mm.in_reply_to, mm.size_plain, mm.attachment_count, mm.spf_result, mm.dkim_result, mm.dmarc_result, mm.tls_used, mm.remote_ip
 		FROM mailboxes mb
 		JOIN mail_messages mm ON mm.id = mb.message_id
 		WHERE mb.user_id = ?
@@ -515,16 +541,18 @@ func (db *DB) ListMailboxMessages(ctx context.Context, userID int64, status stri
 	var out []MailboxItem
 	for rows.Next() {
 		var it MailboxItem
-		var isRead, isStar int
+		var isRead, isStar, tlsUsed int
 		if err := rows.Scan(
 			&it.ID, &it.MessageID, &it.UserID, &it.Role, &isRead, &isStar, &it.Status, &it.ChargedBytes, &it.ArchivedAt, &it.PurgeAt, &it.CreatedAt,
 			&it.Message.ID, &it.Message.MessageID, &it.Message.FromName, &it.Message.FromAddress, &it.Message.Subject, &it.Message.Snippet,
-			&it.Message.SentAt, &it.Message.CreatedAt, &it.Message.ThreadRoot, &it.Message.InReplyTo, &it.Message.SizePlain, &it.Message.AttachmentCount, &it.Message.SPFResult,
+			&it.Message.SentAt, &it.Message.CreatedAt, &it.Message.ThreadRoot, &it.Message.InReplyTo, &it.Message.SizePlain, &it.Message.AttachmentCount,
+			&it.Message.SPFResult, &it.Message.DKIMResult, &it.Message.DMARCResult, &tlsUsed, &it.Message.RemoteIP,
 		); err != nil {
 			return nil, 0, err
 		}
 		it.IsRead = isRead == 1
 		it.IsStarred = isStar == 1
+		it.Message.TLSUsed = tlsUsed == 1
 		out = append(out, it)
 	}
 	return out, total, rows.Err()
@@ -532,17 +560,18 @@ func (db *DB) ListMailboxMessages(ctx context.Context, userID int64, status stri
 
 func (db *DB) GetMailboxDetail(ctx context.Context, userID int64, messageID string) (MailboxItem, []MailRecipient, []MailPart, error) {
 	var it MailboxItem
-	var isRead, isStar int
+	var isRead, isStar, tlsUsed int
 	err := db.read.QueryRowContext(ctx, `
 		SELECT mb.id, mb.message_id, mb.user_id, mb.role, mb.is_read, mb.is_starred, mb.status, mb.charged_bytes, mb.archived_at, mb.purge_at, mb.created_at,
-			mm.id, mm.message_id, mm.from_name, mm.from_address, mm.subject, mm.snippet, mm.sent_at, mm.created_at, mm.thread_root, mm.in_reply_to, mm.size_plain, mm.attachment_count, mm.spf_result
+			mm.id, mm.message_id, mm.from_name, mm.from_address, mm.subject, mm.snippet, mm.sent_at, mm.created_at, mm.thread_root, mm.in_reply_to, mm.size_plain, mm.attachment_count, mm.spf_result, mm.dkim_result, mm.dmarc_result, mm.tls_used, mm.remote_ip
 		FROM mailboxes mb
 		JOIN mail_messages mm ON mm.id = mb.message_id
 		WHERE mb.user_id = ? AND mb.message_id = ? AND mb.status != 'released'`, userID, messageID,
 	).Scan(
 		&it.ID, &it.MessageID, &it.UserID, &it.Role, &isRead, &isStar, &it.Status, &it.ChargedBytes, &it.ArchivedAt, &it.PurgeAt, &it.CreatedAt,
 		&it.Message.ID, &it.Message.MessageID, &it.Message.FromName, &it.Message.FromAddress, &it.Message.Subject, &it.Message.Snippet,
-		&it.Message.SentAt, &it.Message.CreatedAt, &it.Message.ThreadRoot, &it.Message.InReplyTo, &it.Message.SizePlain, &it.Message.AttachmentCount, &it.Message.SPFResult,
+		&it.Message.SentAt, &it.Message.CreatedAt, &it.Message.ThreadRoot, &it.Message.InReplyTo, &it.Message.SizePlain, &it.Message.AttachmentCount,
+		&it.Message.SPFResult, &it.Message.DKIMResult, &it.Message.DMARCResult, &tlsUsed, &it.Message.RemoteIP,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -552,6 +581,7 @@ func (db *DB) GetMailboxDetail(ctx context.Context, userID int64, messageID stri
 	}
 	it.IsRead = isRead == 1
 	it.IsStarred = isStar == 1
+	it.Message.TLSUsed = tlsUsed == 1
 
 	rRows, err := db.read.QueryContext(ctx, `
 		SELECT id, message_id, kind, name, address, seq FROM mail_message_recipients WHERE message_id = ? ORDER BY seq ASC`, messageID)
@@ -717,4 +747,86 @@ func (db *DB) PurgeDueMailboxes(ctx context.Context, now int64, retentionDays in
 		}
 	}
 	return n, tx.Commit()
+}
+
+// InsertMailInboundLog 写入一条入站 SMTP 投递或拒信审计日志（忽略非关键写入错误由调用方兜底）。
+func (db *DB) InsertMailInboundLog(ctx context.Context, entry MailInboundLog) error {
+	now := entry.CreatedAt
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	detail := entry.Detail
+	if len(detail) > 512 {
+		detail = detail[:512]
+	}
+	recips := entry.Recipients
+	if len(recips) > 512 {
+		recips = recips[:512]
+	}
+	_, err := db.write.ExecContext(ctx, `
+		INSERT INTO mail_inbound_logs (
+			conn_id, remote_ip, helo, tls_used, mail_from, recipients, stage, code, outcome,
+			spf_result, dkim_result, dmarc_result, message_id, detail, size_bytes, duration_ms, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		entry.ConnID, entry.RemoteIP, entry.Helo, boolToInt(entry.TLSUsed), entry.MailFrom, recips,
+		entry.Stage, entry.Code, entry.Outcome, entry.SPFResult, entry.DKIMResult, entry.DMARCResult,
+		entry.MessageID, detail, entry.SizeBytes, entry.DurationMS, now,
+	)
+	return err
+}
+
+// ListMailInboundLogs 分页查询入站 SMTP 投递与拒信日志（支持 outcome 与关键词过滤）。
+func (db *DB) ListMailInboundLogs(ctx context.Context, outcome, query string, limit, offset int) ([]MailInboundLog, int64, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	outcome = strings.TrimSpace(outcome)
+	like := escapeLike(query)
+	var total int64
+	if err := db.read.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM mail_inbound_logs
+		WHERE (? = '' OR outcome = ?)
+			AND (? = '' OR remote_ip LIKE ? ESCAPE '\' OR mail_from LIKE ? ESCAPE '\' OR recipients LIKE ? ESCAPE '\' OR detail LIKE ? ESCAPE '\')`,
+		outcome, outcome, like, like, like, like, like,
+	).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := db.read.QueryContext(ctx, `
+		SELECT id, conn_id, remote_ip, helo, tls_used, mail_from, recipients, stage, code, outcome,
+			spf_result, dkim_result, dmarc_result, message_id, detail, size_bytes, duration_ms, created_at
+		FROM mail_inbound_logs
+		WHERE (? = '' OR outcome = ?)
+			AND (? = '' OR remote_ip LIKE ? ESCAPE '\' OR mail_from LIKE ? ESCAPE '\' OR recipients LIKE ? ESCAPE '\' OR detail LIKE ? ESCAPE '\')
+		ORDER BY id DESC
+		LIMIT ? OFFSET ?`,
+		outcome, outcome, like, like, like, like, like, limit, offset,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]MailInboundLog, 0)
+	for rows.Next() {
+		var item MailInboundLog
+		var tlsInt int
+		if err := rows.Scan(
+			&item.ID, &item.ConnID, &item.RemoteIP, &item.Helo, &tlsInt, &item.MailFrom, &item.Recipients,
+			&item.Stage, &item.Code, &item.Outcome, &item.SPFResult, &item.DKIMResult, &item.DMARCResult,
+			&item.MessageID, &item.Detail, &item.SizeBytes, &item.DurationMS, &item.CreatedAt,
+		); err != nil {
+			return nil, 0, err
+		}
+		item.TLSUsed = tlsInt == 1
+		out = append(out, item)
+	}
+	return out, total, rows.Err()
+}
+
+// PurgeOldMailInboundLogs 清理早于 cutoffUnix 的历史 SMTP 入站日志。
+func (db *DB) PurgeOldMailInboundLogs(ctx context.Context, cutoffUnix int64) (int64, error) {
+	res, err := db.write.ExecContext(ctx, `DELETE FROM mail_inbound_logs WHERE created_at < ?`, cutoffUnix)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

@@ -15,17 +15,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/mailin"
 )
 
 const (
-	defaultHostname        = "xiaoyuposthub"
-	defaultMaxMessageBytes = int64(25 << 20)
-	defaultMaxConnsPerIP   = 10
-	defaultMsgsPerMinute   = 60
-	defaultReadTimeout     = 5 * time.Minute
+	defaultHostname           = "xiaoyuposthub"
+	defaultMaxMessageBytes    = int64(25 << 20)
+	defaultMaxConnsPerIP      = 10
+	defaultMsgsPerMinute      = 60
+	defaultInitialReadTimeout = 30 * time.Second
+	defaultReadTimeout        = 5 * time.Minute
 	// defaultConnTimeout 是单条连接的总时长上限。只读超时会逐次重置，
 	// 对端只要持续慢速发字节就永远不触发——协程、socket 与 DATA 临时文件
 	// 因此可以被无限期占住。总时长从 accept 起算，独立于每次读。
@@ -38,23 +41,47 @@ const (
 	maxCommandLine = 4096
 	maxDataLine    = 65536 // DATA 正文单行上限，超出即置 oversized 并丢弃到点行
 	maxRecipients  = 100
+	// maxInvalidRcptsPerConn 限制单条连接连续探测无效收件人地址的次数，防字典遍历。
+	maxInvalidRcptsPerConn = 10
 	// maxCommandsPerConn 限制单条连接可发出的命令总数。MAIL FROM 会触发一次
 	// SPF 求值（最多 10 次 DNS 查询），而 RSET 可以无限次重置事务——没有这个
 	// 上限，30 字节的客户端流量就能换来对任意域的 DNS 放大。
 	maxCommandsPerConn = 500
 )
 
+// Event 描述入站 SMTP 协议层在连接/投递关键节点产生的观测事件。
+type Event struct {
+	Time       time.Time
+	ConnID     string
+	RemoteIP   string
+	Helo       string
+	TLS        bool
+	TLSVersion string
+	TLSCipher  string
+	MailFrom   string
+	Recipient  string
+	Recipients []string
+	SPF        string
+	Stage      string // connect_reject | starttls | mail_reject | rcpt_reject | data_reject | data_receive_reject | data_ok
+	Code       int
+	Message    string
+	Bytes      int64
+	Duration   time.Duration
+}
+
 // Config 描述一台入站 SMTP 服务器的运行参数。
 type Config struct {
-	Receiver          mailin.Receiver
-	Hostname          string        // EHLO 宣告名，默认 xiaoyuposthub
-	MaxMessageBytes   int64         // <=0 用 25MiB
-	MaxConnsPerIP     int           // <=0 用 10
-	MessagesPerMinute int           // <=0 用 60
-	ReadTimeout       time.Duration // <=0 用 5min（每次读的空闲超时）
-	ConnTimeout       time.Duration // <=0 用 10min（单连接总时长上限）
-	TempDir           string        // DATA 临时目录，空串用 os.TempDir
-	TLSConfig         *tls.Config   // 非 nil 才宣告 STARTTLS
+	Receiver           mailin.Receiver
+	Hostname           string        // EHLO 宣告名，默认 xiaoyuposthub
+	MaxMessageBytes    int64         // <=0 用 25MiB
+	MaxConnsPerIP      int           // <=0 用 10
+	MessagesPerMinute  int           // <=0 用 60
+	InitialReadTimeout time.Duration // <=0 用 30s（首个 EHLO/HELO 前的空闲超时）
+	ReadTimeout        time.Duration // <=0 用 5min（每次读的空闲超时）
+	ConnTimeout        time.Duration // <=0 用 10min（单连接总时长上限）
+	TempDir            string        // DATA 临时目录，空串用 os.TempDir
+	TLSConfig          *tls.Config   // 非 nil 才宣告 STARTTLS
+	OnEvent            func(Event)   // 可选观测事件回调
 }
 
 func (c Config) withDefaults() Config {
@@ -70,6 +97,9 @@ func (c Config) withDefaults() Config {
 	if c.MessagesPerMinute <= 0 {
 		c.MessagesPerMinute = defaultMsgsPerMinute
 	}
+	if c.InitialReadTimeout <= 0 {
+		c.InitialReadTimeout = defaultInitialReadTimeout
+	}
 	if c.ReadTimeout <= 0 {
 		c.ReadTimeout = defaultReadTimeout
 	}
@@ -84,8 +114,9 @@ func (c Config) withDefaults() Config {
 
 // Server 接受 SMTP 入站连接。零值不可用，必须经 New 构造。
 type Server struct {
-	cfg Config
-	lim *limiter
+	cfg     Config
+	lim     *limiter
+	connSeq uint64
 
 	wg      sync.WaitGroup
 	mu      sync.Mutex
@@ -168,9 +199,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 // connState 是一条 SMTP 连接的会话状态。
 type connState struct {
+	connID       string
 	remoteIP     string
 	helo         string
 	tls          bool
+	tlsVersion   string
+	tlsCipher    string
 	mailSet      bool
 	mailFrom     string
 	declaredSize int64
@@ -178,7 +212,18 @@ type connState struct {
 	seen         map[string]struct{}
 	spfResult    string
 	// commands 是本连接已处理过的命令数，用于封顶 SPF/DNS 放大。
-	commands int
+	commands     int
+	invalidRcpts int
+}
+
+func (s *Server) emit(ev Event) {
+	if s.cfg.OnEvent == nil {
+		return
+	}
+	if ev.Time.IsZero() {
+		ev.Time = time.Now()
+	}
+	s.cfg.OnEvent(ev)
 }
 
 // readLine 读一行（含结尾换行）并做两件事：
@@ -234,6 +279,8 @@ func (st *connState) resetTransaction() {
 func (st *connState) resetSession() {
 	st.helo = ""
 	st.tls = false
+	st.tlsVersion = ""
+	st.tlsCipher = ""
 	st.resetTransaction()
 }
 
@@ -246,8 +293,25 @@ func (s *Server) writef(conn net.Conn, connDeadline time.Time, format string, ar
 	_, _ = fmt.Fprintf(conn, format, args...)
 }
 
+func (st *connState) newEvent(stage string, code int, msg string) Event {
+	return Event{
+		ConnID:     st.connID,
+		RemoteIP:   st.remoteIP,
+		Helo:       st.helo,
+		TLS:        st.tls,
+		TLSVersion: st.tlsVersion,
+		TLSCipher:  st.tlsCipher,
+		MailFrom:   st.mailFrom,
+		SPF:        st.spfResult,
+		Stage:      stage,
+		Code:       code,
+		Message:    msg,
+	}
+}
+
 func (s *Server) handle(rawConn net.Conn) {
 	defer s.wg.Done()
+	connID := fmt.Sprintf("smtp-%06x", atomic.AddUint64(&s.connSeq, 1))
 	remoteIP := ""
 	if rawConn.RemoteAddr() != nil {
 		if host, _, err := net.SplitHostPort(rawConn.RemoteAddr().String()); err == nil {
@@ -257,6 +321,10 @@ func (s *Server) handle(rawConn net.Conn) {
 
 	if !s.lim.acquire(remoteIP) {
 		s.writef(rawConn, time.Time{}, "421 %s too many connections from your address\r\n", s.cfg.Hostname)
+		s.emit(Event{
+			ConnID: connID, RemoteIP: remoteIP, Stage: "connect_reject",
+			Code: 421, Message: "too many connections from your address",
+		})
 		_ = rawConn.Close()
 		return
 	}
@@ -279,7 +347,7 @@ func (s *Server) handle(rawConn net.Conn) {
 	s.writef(conn, connDeadline, "220 %s ESMTP XiaoyuPostHub-Next\r\n", s.cfg.Hostname)
 
 	reader := bufio.NewReader(conn)
-	st := &connState{remoteIP: remoteIP, seen: map[string]struct{}{}}
+	st := &connState{connID: connID, remoteIP: remoteIP, seen: map[string]struct{}{}}
 
 	// 关闭时中断在途连接：只关 listener 的话，已建立的连接会一直跑到
 	// 自己的超时，设置热生效因此无法真正踢掉它们。
@@ -298,7 +366,11 @@ func (s *Server) handle(rawConn net.Conn) {
 		if time.Now().After(connDeadline) {
 			return
 		}
-		deadline := time.Now().Add(s.cfg.ReadTimeout)
+		readTO := s.cfg.ReadTimeout
+		if st.helo == "" && s.cfg.InitialReadTimeout > 0 && s.cfg.InitialReadTimeout < readTO {
+			readTO = s.cfg.InitialReadTimeout
+		}
+		deadline := time.Now().Add(readTO)
 		if deadline.After(connDeadline) {
 			deadline = connDeadline
 		}
@@ -317,6 +389,7 @@ func (s *Server) handle(rawConn net.Conn) {
 		st.commands++
 		if st.commands > maxCommandsPerConn {
 			s.writef(conn, connDeadline, "421 4.5.2 Too many commands\r\n")
+			s.emit(st.newEvent("connect_reject", 421, "too many commands"))
 			return
 		}
 		keepGoing, upConn, upReader := s.serveCommand(ctx, conn, reader, line, st, connDeadline)
@@ -358,7 +431,9 @@ func (s *Server) serveCommand(ctx context.Context, conn net.Conn, reader *bufio.
 	case "MAIL":
 		s.cmdMail(ctx, conn, connDeadline, arg, st)
 	case "RCPT":
-		s.cmdRcpt(ctx, conn, connDeadline, arg, st)
+		if !s.cmdRcpt(ctx, conn, connDeadline, arg, st) {
+			return false, nil, nil
+		}
 	case "DATA":
 		if !s.cmdData(ctx, conn, connDeadline, reader, st) {
 			return false, nil, nil
@@ -393,6 +468,7 @@ func (s *Server) cmdGreet(conn net.Conn, connDeadline time.Time, verb, arg strin
 		s.writef(conn, connDeadline, "250-%s Hello %s\r\n", s.cfg.Hostname, safeArg)
 		s.writef(conn, connDeadline, "250-SIZE %d\r\n", s.cfg.MaxMessageBytes)
 		s.writef(conn, connDeadline, "250-8BITMIME\r\n")
+		s.writef(conn, connDeadline, "250-SMTPUTF8\r\n")
 		if s.cfg.TLSConfig != nil && !st.tls {
 			s.writef(conn, connDeadline, "250-STARTTLS\r\n")
 		}
@@ -423,6 +499,10 @@ func (s *Server) cmdStartTLS(conn net.Conn, reader *bufio.Reader, arg string, st
 	}
 	if reader.Buffered() > 0 {
 		s.writef(conn, connDeadline, "501 5.5.4 Pipelining after STARTTLS not allowed\r\n")
+		s.emit(Event{
+			ConnID: st.connID, RemoteIP: st.remoteIP, Helo: st.helo,
+			Stage: "starttls", Code: 501, Message: "pipelining after STARTTLS not allowed",
+		})
 		return nil, nil, true
 	}
 	s.writef(conn, connDeadline, "220 2.0.0 Ready to start TLS\r\n")
@@ -433,12 +513,24 @@ func (s *Server) cmdStartTLS(conn net.Conn, reader *bufio.Reader, arg string, st
 	}
 	_ = conn.SetDeadline(dl)
 	if err := tlsConn.Handshake(); err != nil {
+		s.emit(Event{
+			ConnID: st.connID, RemoteIP: st.remoteIP, Helo: st.helo,
+			Stage: "starttls", Code: 454, Message: sanitizeText(err.Error()),
+		})
 		return nil, nil, true
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
+	cs := tlsConn.ConnectionState()
 	// 升级后信封清空，客户端必须重新 EHLO。
 	st.resetSession()
 	st.tls = true
+	st.tlsVersion = tls.VersionName(cs.Version)
+	st.tlsCipher = tls.CipherSuiteName(cs.CipherSuite)
+	s.emit(Event{
+		ConnID: st.connID, RemoteIP: st.remoteIP, Helo: st.helo,
+		TLS: true, TLSVersion: st.tlsVersion, TLSCipher: st.tlsCipher,
+		Stage: "starttls", Code: 220, Message: "TLS established",
+	})
 	return net.Conn(tlsConn), bufio.NewReader(tlsConn), true
 }
 
@@ -479,7 +571,7 @@ func (s *Server) cmdMail(ctx context.Context, conn net.Conn, connDeadline time.T
 		return
 	}
 	from, params, ok := parsePath(arg, "FROM")
-	if !ok {
+	if !ok || !utf8.ValidString(from) {
 		s.writef(conn, connDeadline, "501 5.5.4 Syntax: MAIL FROM:<address>\r\n")
 		return
 	}
@@ -493,12 +585,19 @@ func (s *Server) cmdMail(ctx context.Context, conn net.Conn, connDeadline time.T
 		size = n
 		if size > s.cfg.MaxMessageBytes {
 			s.writef(conn, connDeadline, "552 5.3.4 Message exceeds fixed size limit %d\r\n", s.cfg.MaxMessageBytes)
+			ev := st.newEvent("mail_reject", 552, fmt.Sprintf("declared SIZE %d exceeds limit %d", size, s.cfg.MaxMessageBytes))
+			ev.MailFrom = from
+			s.emit(ev)
 			return
 		}
 	}
 	result, err := s.cfg.Receiver.CheckSender(ctx, st.remoteIP, st.helo, from)
 	if err != nil {
-		s.replyReceiverError(conn, connDeadline, err)
+		code, msg := s.replyReceiverError(conn, connDeadline, err)
+		ev := st.newEvent("mail_reject", code, msg)
+		ev.MailFrom = from
+		ev.SPF = result
+		s.emit(ev)
 		return
 	}
 	st.mailSet = true
@@ -508,33 +607,45 @@ func (s *Server) cmdMail(ctx context.Context, conn net.Conn, connDeadline time.T
 	s.writef(conn, connDeadline, "250 2.1.0 Sender ok\r\n")
 }
 
-func (s *Server) cmdRcpt(ctx context.Context, conn net.Conn, connDeadline time.Time, arg string, st *connState) {
+func (s *Server) cmdRcpt(ctx context.Context, conn net.Conn, connDeadline time.Time, arg string, st *connState) bool {
 	if !st.mailSet {
 		s.writef(conn, connDeadline, "503 5.5.1 Send MAIL first\r\n")
-		return
+		return true
 	}
 	if len(st.rcpts) >= maxRecipients {
 		s.writef(conn, connDeadline, "452 4.5.3 Too many recipients\r\n")
-		return
+		return true
 	}
 	addr, _, ok := parsePath(arg, "TO")
-	if !ok {
+	if !ok || !utf8.ValidString(addr) {
 		s.writef(conn, connDeadline, "501 5.5.4 Syntax: RCPT TO:<address>\r\n")
-		return
+		return true
 	}
 	key := strings.ToLower(strings.TrimSpace(addr))
 	if _, dup := st.seen[key]; dup {
 		// 重复收件人幂等回应，不重复记账。
 		s.writef(conn, connDeadline, "250 2.1.5 Recipient ok (duplicate)\r\n")
-		return
+		return true
 	}
 	if err := s.cfg.Receiver.VerifyRecipient(ctx, addr, st.declaredSize); err != nil {
-		s.replyReceiverError(conn, connDeadline, err)
-		return
+		st.invalidRcpts++
+		if st.invalidRcpts >= maxInvalidRcptsPerConn {
+			s.writef(conn, connDeadline, "421 4.7.0 Too many invalid recipients\r\n")
+			ev := st.newEvent("connect_reject", 421, "too many invalid recipients")
+			ev.Recipient = addr
+			s.emit(ev)
+			return false
+		}
+		code, msg := s.replyReceiverError(conn, connDeadline, err)
+		ev := st.newEvent("rcpt_reject", code, msg)
+		ev.Recipient = addr
+		s.emit(ev)
+		return true
 	}
 	st.seen[key] = struct{}{}
 	st.rcpts = append(st.rcpts, addr)
 	s.writef(conn, connDeadline, "250 2.1.5 Recipient ok\r\n")
+	return true
 }
 
 func (s *Server) cmdData(ctx context.Context, conn net.Conn, connDeadline time.Time, reader *bufio.Reader, st *connState) bool {
@@ -546,14 +657,24 @@ func (s *Server) cmdData(ctx context.Context, conn net.Conn, connDeadline time.T
 		s.writef(conn, connDeadline, "503 5.5.1 No valid recipients\r\n")
 		return true
 	}
+	emitDataEvent := func(stage string, code int, msg string, nbytes int64, dur time.Duration) {
+		ev := st.newEvent(stage, code, msg)
+		ev.Recipients = append([]string(nil), st.rcpts...)
+		ev.Bytes = nbytes
+		ev.Duration = dur
+		s.emit(ev)
+	}
 	if !s.lim.allowMessage(st.remoteIP) {
 		s.writef(conn, connDeadline, "451 4.7.1 Rate limit exceeded, try again later\r\n")
+		emitDataEvent("data_reject", 451, "rate limit exceeded", 0, 0)
 		return true
 	}
+	dataStart := time.Now()
 
 	if s.cfg.TempDir != "" {
 		if err := os.MkdirAll(s.cfg.TempDir, 0o700); err != nil {
 			s.writef(conn, connDeadline, "451 4.3.0 Local spool unavailable\r\n")
+			emitDataEvent("data_reject", 451, "local spool unavailable", 0, time.Since(dataStart))
 			st.resetTransaction()
 			return true
 		}
@@ -561,6 +682,7 @@ func (s *Server) cmdData(ctx context.Context, conn net.Conn, connDeadline time.T
 	f, err := os.CreateTemp(s.cfg.TempDir, "smtpd-*")
 	if err != nil {
 		s.writef(conn, connDeadline, "451 4.3.0 Local spool unavailable\r\n")
+		emitDataEvent("data_reject", 451, "local spool unavailable", 0, time.Since(dataStart))
 		st.resetTransaction()
 		return true
 	}
@@ -606,8 +728,10 @@ func (s *Server) cmdData(ctx context.Context, conn net.Conn, connDeadline time.T
 				f.Close()
 				if spoolErr {
 					s.writef(conn, connDeadline, "451 4.3.0 Local spool error\r\n")
+					emitDataEvent("data_reject", 451, "local spool error", written+discarded, time.Since(dataStart))
 				} else {
 					s.writef(conn, connDeadline, "552 5.3.4 Message exceeds size limit %d\r\n", s.cfg.MaxMessageBytes)
+					emitDataEvent("data_reject", 552, "message exceeds size limit", written+discarded, time.Since(dataStart))
 				}
 				return false
 			}
@@ -644,33 +768,43 @@ func (s *Server) cmdData(ctx context.Context, conn net.Conn, connDeadline time.T
 	if spoolErr {
 		f.Close()
 		s.writef(conn, connDeadline, "451 4.3.0 Local spool error\r\n")
+		emitDataEvent("data_reject", 451, "local spool error", written, time.Since(dataStart))
 		st.resetTransaction()
 		return true
 	}
 	if oversized {
 		f.Close()
 		s.writef(conn, connDeadline, "552 5.3.4 Message exceeds size limit %d\r\n", s.cfg.MaxMessageBytes)
+		emitDataEvent("data_reject", 552, "message exceeds size limit", written, time.Since(dataStart))
 		st.resetTransaction()
 		return true
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		f.Close()
 		s.writef(conn, connDeadline, "451 4.3.0 Local spool error\r\n")
+		emitDataEvent("data_reject", 451, "local spool error", written, time.Since(dataStart))
 		st.resetTransaction()
 		return true
 	}
+	rcptsCopy := append([]string(nil), st.rcpts...)
 	rerr := s.cfg.Receiver.Receive(ctx, mailin.Envelope{
+		ConnID:     st.connID,
 		RemoteIP:   st.remoteIP,
 		Helo:       st.helo,
+		TLSUsed:    st.tls,
+		TLSVersion: st.tlsVersion,
+		TLSCipher:  st.tlsCipher,
 		MailFrom:   st.mailFrom,
-		Recipients: append([]string(nil), st.rcpts...),
+		Recipients: rcptsCopy,
 		SPFResult:  st.spfResult,
 	}, f)
 	f.Close()
 	if rerr != nil {
-		s.replyReceiverError(conn, connDeadline, rerr)
+		code, msg := s.replyReceiverError(conn, connDeadline, rerr)
+		emitDataEvent("data_receive_reject", code, msg, written, time.Since(dataStart))
 	} else {
 		s.writef(conn, connDeadline, "250 2.0.0 Ok queued\r\n")
+		emitDataEvent("data_ok", 250, "Ok queued", written, time.Since(dataStart))
 	}
 	st.resetTransaction()
 	return true
@@ -678,12 +812,15 @@ func (s *Server) cmdData(ctx context.Context, conn net.Conn, connDeadline time.T
 
 // replyReceiverError 把 Receiver 的错误映射成 SMTP 应答：
 // *StatusError 用其自带码，其它一律 451（让对方安全重试）。
-func (s *Server) replyReceiverError(conn net.Conn, connDeadline time.Time, err error) {
+func (s *Server) replyReceiverError(conn net.Conn, connDeadline time.Time, err error) (int, string) {
 	if se := mailin.AsStatusError(err); se != nil {
-		s.writef(conn, connDeadline, "%d %s\r\n", se.Code, sanitizeText(se.Message))
-		return
+		msg := sanitizeText(se.Message)
+		s.writef(conn, connDeadline, "%d %s\r\n", se.Code, msg)
+		return se.Code, msg
 	}
-	s.writef(conn, connDeadline, "451 4.3.0 Local processing error\r\n")
+	msg := "4.3.0 Local processing error"
+	s.writef(conn, connDeadline, "451 %s\r\n", msg)
+	return 451, msg
 }
 
 // sanitizeText 防止业务错误文本里混入 CR/LF 做应答注入。

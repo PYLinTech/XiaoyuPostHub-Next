@@ -1,37 +1,48 @@
 package httpapi_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math/big"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/httpapi"
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/mailauth"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/mailin"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/perm"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/secretbox"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/service"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/settings"
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/smtpd"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/store"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/webui"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/xph"
@@ -237,7 +248,10 @@ func TestV2EndToEndFlow(t *testing.T) {
 	defer db.Close()
 
 	st := settings.NewStore(db, box)
-	svc, err := service.NewService(ctx, db, st, box, service.Options{TempDir: filepath.Join(tmp, "tmp")})
+	svc, err := service.NewService(ctx, db, st, box, service.Options{
+		TempDir:          filepath.Join(tmp, "tmp"),
+		MailAuthResolver: stubTXTResolver{},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -978,7 +992,10 @@ func TestHardeningRegressions(t *testing.T) {
 	defer db.Close()
 
 	st := settings.NewStore(db, box)
-	svc, err := service.NewService(ctx, db, st, box, service.Options{TempDir: filepath.Join(tmp, "tmp")})
+	svc, err := service.NewService(ctx, db, st, box, service.Options{
+		TempDir:          filepath.Join(tmp, "tmp"),
+		MailAuthResolver: stubTXTResolver{},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1139,7 +1156,10 @@ func TestSetupAndAdminCryptoKeyLifecycle(t *testing.T) {
 	defer db.Close()
 
 	st := settings.NewStore(db, box)
-	svc, err := service.NewService(ctx, db, st, box, service.Options{TempDir: filepath.Join(tmp, "tmp")})
+	svc, err := service.NewService(ctx, db, st, box, service.Options{
+		TempDir:          filepath.Join(tmp, "tmp"),
+		MailAuthResolver: stubTXTResolver{},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1348,7 +1368,10 @@ func TestRegressionSecurityValidationAndQuotaRefund(t *testing.T) {
 	defer db.Close()
 
 	st := settings.NewStore(db, box)
-	svc, err := service.NewService(ctx, db, st, box, service.Options{TempDir: filepath.Join(tmp, "tmp")})
+	svc, err := service.NewService(ctx, db, st, box, service.Options{
+		TempDir:          filepath.Join(tmp, "tmp"),
+		MailAuthResolver: stubTXTResolver{},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1532,7 +1555,10 @@ func TestRound3SecurityAndLifecycleRegressions(t *testing.T) {
 	defer db.Close()
 
 	st := settings.NewStore(db, box)
-	svc, err := service.NewService(ctx, db, st, box, service.Options{TempDir: filepath.Join(tmp, "tmp")})
+	svc, err := service.NewService(ctx, db, st, box, service.Options{
+		TempDir:          filepath.Join(tmp, "tmp"),
+		MailAuthResolver: stubTXTResolver{},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1828,7 +1854,10 @@ func TestRound6Regressions(t *testing.T) {
 	defer db.Close()
 
 	st := settings.NewStore(db, box)
-	svc, err := service.NewService(ctx, db, st, box, service.Options{TempDir: filepath.Join(tmp, "tmp")})
+	svc, err := service.NewService(ctx, db, st, box, service.Options{
+		TempDir:          filepath.Join(tmp, "tmp"),
+		MailAuthResolver: stubTXTResolver{},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1937,5 +1966,281 @@ func TestRound6Regressions(t *testing.T) {
 	}
 	if code, _ = doReq(t, "GET", appSrv.URL+"/api/fs/stat?path="+url.QueryEscape("/测试目录/子文件夹/文件.txt"), adminTok, nil); code != 404 {
 		t.Fatalf("expected old CJK file path 404, got %d", code)
+	}
+}
+
+type stubTXTResolver map[string][]string
+
+func (s stubTXTResolver) LookupTXT(_ context.Context, domain string) ([]string, error) {
+	recs, ok := s[strings.ToLower(domain)]
+	if !ok {
+		return nil, mailauth.ErrNXDOMAIN
+	}
+	return recs, nil
+}
+
+func signTestDKIMEmail(t *testing.T, priv *rsa.PrivateKey, domain, selector, from, to, subject, body string) string {
+	t.Helper()
+	bHash := sha256.Sum256([]byte(body))
+	rawHdr := fmt.Sprintf("From: <%s>\r\nTo: <%s>\r\nSubject: %s\r\nMessage-ID: <%s@%s>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n",
+		from, to, subject, store.NewID("rfc"), domain)
+	sigPrefix := fmt.Sprintf("DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=%s; s=%s; h=from:to:subject; bh=%s;",
+		domain, selector, base64.StdEncoding.EncodeToString(bHash[:]))
+	toSign := fmt.Sprintf("From: <%s>\r\nTo: <%s>\r\nSubject: %s\r\n%s b=", from, to, subject, sigPrefix)
+	digest := sha256.Sum256([]byte(toSign))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sigPrefix + " b=" + base64.StdEncoding.EncodeToString(sig) + "\r\n" + rawHdr + "\r\n" + body
+}
+
+func TestInboundMailFullStackStartTLSAndPolicyAndUploadCache(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tmp := t.TempDir()
+
+	// 1. 生成 DKIM 密钥与 STARTTLS 证书
+	dkimPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dkimPubDER, err := x509.MarshalPKIXPublicKey(&dkimPriv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsStub := stubTXTResolver{
+		"s1._domainkey.trusted.example": {"v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(dkimPubDER)},
+		"_dmarc.trusted.example":        {"v=DMARC1; p=reject; adkim=r"},
+		"_dmarc.spoofed.example":        {"v=DMARC1; p=reject; adkim=r; aspf=r"},
+	}
+
+	tlsKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "ph.pylin.cn"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"ph.pylin.cn"},
+	}
+	certDER, _ := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &tlsKey.PublicKey, tlsKey)
+	certPath := filepath.Join(tmp, "smtp.pem")
+	keyPath := filepath.Join(tmp, "smtp.key")
+	_ = os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}), 0o600)
+	_ = os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(tlsKey)}), 0o600)
+	_, tlsCfg, err := smtpd.NewCertReloader(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 初始化服务、COS（初始强制报错以验证异步缓冲）、本地上传缓存及 SMTP 服务
+	masterKey := make([]byte, 32)
+	_, _ = rand.Read(masterKey)
+	box, _ := secretbox.New(masterKey)
+	db, err := store.Open(filepath.Join(tmp, "xph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st := settings.NewStore(db, box)
+	svc, err := service.NewService(ctx, db, st, box, service.Options{
+		TempDir:          filepath.Join(tmp, "tmp"),
+		SMTPTempDir:      filepath.Join(tmp, "smtp-tmp"),
+		MailAuthResolver: dnsStub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var cosDown atomic.Bool
+	cosDown.Store(true)
+	mockCOS := newDualMockCOS()
+	cosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if cosDown.Load() && r.Method == http.MethodPut {
+			http.Error(w, "cos temporarily down", http.StatusInternalServerError)
+			return
+		}
+		mockCOS.handler(false)(w, r)
+	}))
+	defer cosSrv.Close()
+
+	appSrv := httptest.NewServer(httpapi.New(svc, nil))
+	defer appSrv.Close()
+
+	code, res := doReq(t, "POST", appSrv.URL+"/api/setup", "", map[string]any{
+		"token": svc.SetupToken(ctx), "account": "mailadmin", "password": "Password123!",
+		"siteName": "MailStack", "systemMode": "both",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("setup failed: %d %+v", code, res.Error)
+	}
+	var setupRes service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &setupRes)
+	adminTok := setupRes.Token
+
+	if code, res := doReq(t, "POST", appSrv.URL+"/api/admin/storages", adminTok, map[string]any{
+		"name": "cos-mail", "driver": "object", "status": "active", "isDefault": true, "priority": 1,
+		"deliveryPolicy": "proxy_preferred", "verify": false,
+		"object": map[string]any{
+			"provider": "cos", "accessKeyId": "AKID", "accessKeySecret": "SECRET",
+			"bucket": "mail-125000", "region": "ap-shanghai",
+			"endpointInternal": cosSrv.URL, "endpointPublic": cosSrv.URL,
+			"serverFetchMode": "internal", "directDownloadEnabled": false, "presignTtlSeconds": 300,
+		},
+	}); code != 200 {
+		t.Fatalf("create cos storage failed: %d %+v", code, res.Error)
+	}
+
+	cacheDir := filepath.Join(tmp, "upload-cache")
+	if code, res := doReq(t, "PUT", appSrv.URL+"/api/admin/upload-cache", adminTok, map[string]any{
+		"enabled": true, "dir": cacheDir, "maxBytes": int64(64 << 20),
+	}); code != 200 {
+		t.Fatalf("enable upload cache failed: %d %+v", code, res.Error)
+	}
+
+	doReq(t, "POST", appSrv.URL+"/api/admin/mail/domains", adminTok, map[string]any{"domain": "ph.pylin.cn"})
+	doReq(t, "PUT", appSrv.URL+"/api/admin/mail/group-domains", adminTok, map[string]any{"groupName": "admin", "domain": "ph.pylin.cn", "receiveEnabled": true})
+	if code, _ := doReq(t, "POST", appSrv.URL+"/api/mail/addresses", adminTok, map[string]any{"localPart": "pylin", "domain": "ph.pylin.cn"}); code != 200 {
+		t.Fatalf("bind mail address failed: %d", code)
+	}
+
+	waitSync := svc.StartUploadCacheSyncer(ctx)
+	defer func() {
+		cancel()
+		waitSync()
+	}()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	smtpSrv := smtpd.New(smtpd.Config{
+		Receiver:  svc,
+		Hostname:  "ph.pylin.cn",
+		TempDir:   filepath.Join(tmp, "smtp-tmp"),
+		TLSConfig: tlsCfg,
+		OnEvent: func(ev smtpd.Event) {
+			svc.HandleSMTPEvent(ctx, ev)
+		},
+	})
+	go func() { _ = smtpSrv.Serve(ln) }()
+	defer smtpSrv.Shutdown(context.Background())
+
+	sendViaStartTLS := func(from, rcpt, rawMsg string) string {
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		r := bufio.NewReader(conn)
+		if line, _ := r.ReadString('\n'); !strings.HasPrefix(line, "220") {
+			t.Fatalf("banner=%q", line)
+		}
+		_, _ = conn.Write([]byte("EHLO sender.example\r\n"))
+		for {
+			l, _ := r.ReadString('\n')
+			if len(l) >= 4 && l[3] == ' ' {
+				break
+			}
+		}
+		_, _ = conn.Write([]byte("STARTTLS\r\n"))
+		if line, _ := r.ReadString('\n'); !strings.HasPrefix(line, "220") {
+			t.Fatalf("starttls=%q", line)
+		}
+		tc := tls.Client(conn, &tls.Config{InsecureSkipVerify: true})
+		if err := tc.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		tr := bufio.NewReader(tc)
+		_, _ = tc.Write([]byte("EHLO sender.example\r\n"))
+		for {
+			l, _ := tr.ReadString('\n')
+			if len(l) >= 4 && l[3] == ' ' {
+				break
+			}
+		}
+		_, _ = tc.Write([]byte(fmt.Sprintf("MAIL FROM:<%s>\r\n", from)))
+		if line, _ := tr.ReadString('\n'); !strings.HasPrefix(line, "250") {
+			return line
+		}
+		_, _ = tc.Write([]byte(fmt.Sprintf("RCPT TO:<%s>\r\n", rcpt)))
+		if line, _ := tr.ReadString('\n'); !strings.HasPrefix(line, "250") {
+			return line
+		}
+		_, _ = tc.Write([]byte("DATA\r\n"))
+		if line, _ := tr.ReadString('\n'); !strings.HasPrefix(line, "354") {
+			return line
+		}
+		_, _ = tc.Write([]byte(rawMsg + "\r\n.\r\n"))
+		respLine, _ := tr.ReadString('\n')
+		_, _ = tc.Write([]byte("QUIT\r\n"))
+		return respLine
+	}
+
+	// 3. 在 COS 故障期间通过 STARTTLS 发送合法 DKIM 签名邮件：仍应立即收信成功（250），并写入本地缓存
+	signedEmail := signTestDKIMEmail(t, dkimPriv, "trusted.example", "s1", "ceo@trusted.example", "pylin@ph.pylin.cn", "DKIM TLS Cached", "Hello cached world!\r\n")
+	if reply := sendViaStartTLS("ceo@trusted.example", "pylin@ph.pylin.cn", signedEmail); !strings.HasPrefix(reply, "250") {
+		t.Fatalf("expected 250 even while COS down via upload cache, got %q", reply)
+	}
+
+	// 立即查询邮件列表与正文：应可从本地缓存秒读，且记录 TLS + DKIM + DMARC
+	code, res = doReq(t, "GET", appSrv.URL+"/api/mail/messages", adminTok, nil)
+	var mbList struct {
+		Items []store.MailboxItem `json:"items"`
+		Total int64               `json:"total"`
+	}
+	_ = json.Unmarshal(res.Data, &mbList)
+	if code != 200 || mbList.Total != 1 {
+		t.Fatalf("expected 1 delivered message, code=%d list=%+v", code, mbList)
+	}
+	msgID := mbList.Items[0].MessageID
+	code, res = doReq(t, "GET", appSrv.URL+"/api/mail/messages/"+msgID, adminTok, nil)
+	var detail service.MailDetailView
+	_ = json.Unmarshal(res.Data, &detail)
+	if code != 200 || !strings.Contains(detail.TextBody, "Hello cached world!") ||
+		!detail.Mailbox.Message.TLSUsed || detail.Mailbox.Message.DKIMResult != "pass" || detail.Mailbox.Message.DMARCResult != "pass" {
+		t.Fatalf("unexpected mail detail from cache: code=%d detail=%+v", code, detail)
+	}
+
+	// 恢复 COS 并重试同步：对象应异步落入 COS 且 sync_state 变为 0
+	cosDown.Store(false)
+	_, _ = doReq(t, "POST", appSrv.URL+"/api/admin/upload-cache/retry", adminTok, nil)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		f, ferr := db.GetFile(ctx, detail.Parts[0].FileChecksum)
+		if ferr == nil && f.SyncState == store.FileSyncSynced {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if f, _ := db.GetFile(ctx, detail.Parts[0].FileChecksum); f.SyncState != store.FileSyncSynced {
+		t.Fatalf("expected mail body synced to COS, syncState=%v", f.SyncState)
+	}
+
+	// 4. 切换 mail.auth_policy=reject_dmarc，发送无有效签名且 DMARC p=reject 的伪造邮件应被 550 拒收
+	if code, res := doReq(t, "PUT", appSrv.URL+"/api/admin/settings", adminTok, map[string]string{
+		"mail.auth_policy": "reject_dmarc",
+	}); code != 200 {
+		t.Fatalf("set auth_policy failed: %d %+v", code, res.Error)
+	}
+	spoofed := "From: <boss@spoofed.example>\r\nTo: <pylin@ph.pylin.cn>\r\nSubject: Spoof\r\nMessage-ID: <spoof1@spoofed.example>\r\n\r\nFake!\r\n"
+	if reply := sendViaStartTLS("boss@spoofed.example", "pylin@ph.pylin.cn", spoofed); !strings.HasPrefix(reply, "550") {
+		t.Fatalf("expected 550 reject under reject_dmarc, got %q", reply)
+	}
+	// 无效收件人拒收也应记录入站日志
+	_ = sendViaStartTLS("boss@spoofed.example", "nobody@ph.pylin.cn", spoofed)
+
+	code, res = doReq(t, "GET", appSrv.URL+"/api/admin/mail/inbound-logs", adminTok, nil)
+	var logResp struct {
+		Items []store.MailInboundLog `json:"items"`
+		Total int64                  `json:"total"`
+	}
+	_ = json.Unmarshal(res.Data, &logResp)
+	if code != 200 || logResp.Total < 3 {
+		t.Fatalf("expected >=3 inbound logs (delivered + DMARC reject + unknown user reject), code=%d total=%d items=%+v",
+			code, logResp.Total, logResp.Items)
 	}
 }

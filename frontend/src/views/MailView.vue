@@ -8,6 +8,7 @@ import {
   type MailboxItem,
   type MailDetailView,
   type MailListResult,
+  type MailMessage,
   type MailPart,
   type MailRecipient,
   type UserNode,
@@ -430,11 +431,22 @@ function senderTone(item: MailboxItem): string {
   return `avatar--${SENDER_TONES[hash % SENDER_TONES.length]}`
 }
 
-function spfStatus(spf: string): 'pass' | 'fail' | null {
-  const s = (spf || '').toLowerCase()
+function spfStatus(val: string | undefined): 'pass' | 'fail' | null {
+  const s = (val || '').toLowerCase()
   if (s === 'pass') return 'pass'
   if (s === 'fail' || s === 'softfail') return 'fail'
   return null
+}
+
+function mailAuthSummary(msg: MailMessage): string {
+  const parts = [
+    `SPF: ${msg.spfResult || 'none'}`,
+    `DKIM: ${msg.dkimResult || 'none'}`,
+    `DMARC: ${msg.dmarcResult || 'none'}`,
+    `传输: ${msg.tlsUsed ? 'STARTTLS 加密' : '明文 SMTP'}`,
+  ]
+  if (msg.remoteIp) parts.push(`来源 IP: ${msg.remoteIp}`)
+  return parts.join(' · ')
 }
 
 function formatMailTime(unixSeconds: number | undefined | null): string {
@@ -1173,7 +1185,7 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
                         <span
                           v-if="spfStatus(detail.mailbox.message.spfResult) === 'pass'"
                           class="reader__spf reader__spf--pass"
-                          title="SPF 校验通过"
+                          :title="mailAuthSummary(detail.mailbox.message)"
                           aria-label="SPF 校验通过"
                         >
                           <AppIcon name="ri-checkbox-circle-fill" :size="14" />
@@ -1181,10 +1193,36 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
                         <span
                           v-else-if="spfStatus(detail.mailbox.message.spfResult) === 'fail'"
                           class="reader__spf reader__spf--fail"
-                          title="SPF 校验未通过"
+                          :title="mailAuthSummary(detail.mailbox.message)"
                           aria-label="SPF 校验未通过"
                         >
                           <AppIcon name="ri-error-warning-fill" :size="14" />
+                        </span>
+                        <span
+                          v-if="detail.mailbox.message.dkimResult || detail.mailbox.message.dmarcResult || detail.mailbox.message.tlsUsed"
+                          class="reader__auth-pills"
+                          :title="mailAuthSummary(detail.mailbox.message)"
+                        >
+                          <span
+                            v-if="detail.mailbox.message.tlsUsed"
+                            class="reader__auth-pill reader__auth-pill--pass"
+                          >
+                            TLS
+                          </span>
+                          <span
+                            v-if="spfStatus(detail.mailbox.message.dkimResult)"
+                            class="reader__auth-pill"
+                            :class="`reader__auth-pill--${spfStatus(detail.mailbox.message.dkimResult)}`"
+                          >
+                            DKIM
+                          </span>
+                          <span
+                            v-if="spfStatus(detail.mailbox.message.dmarcResult)"
+                            class="reader__auth-pill"
+                            :class="`reader__auth-pill--${spfStatus(detail.mailbox.message.dmarcResult)}`"
+                          >
+                            DMARC
+                          </span>
                         </span>
                       </div>
 
@@ -2154,6 +2192,38 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
 
 .reader__spf--fail {
   color: var(--c-warn);
+}
+
+.reader__auth-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.reader__auth-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--c-border);
+  color: var(--c-text-muted);
+}
+
+.reader__auth-pill--pass {
+  color: var(--c-success);
+  border-color: color-mix(in srgb, var(--c-success) 35%, transparent);
+  background: color-mix(in srgb, var(--c-success) 10%, transparent);
+}
+
+.reader__auth-pill--fail {
+  color: var(--c-warn);
+  border-color: color-mix(in srgb, var(--c-warn) 35%, transparent);
+  background: color-mix(in srgb, var(--c-warn) 10%, transparent);
 }
 
 .reader__submeta {

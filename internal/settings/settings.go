@@ -55,6 +55,13 @@ const (
 	KeyMailReceiveEnabled    Key = "mail.receive_enabled"
 	KeyMailMaxMessageBytes   Key = "mail.max_message_bytes"
 	KeyMailArchivePurgeDays  Key = "mail.archive_purge_days"
+	KeyMailAuthPolicy        Key = "mail.auth_policy"
+)
+
+const (
+	MailAuthMark         = "mark"
+	MailAuthRejectDMARC  = "reject_dmarc"
+	MailAuthRejectStrict = "reject_strict"
 )
 
 const (
@@ -138,9 +145,10 @@ type Runtime struct {
 		RetentionDays int
 	}
 	Mail struct {
-		ReceiveEnabled  bool
-		MaxMessageBytes int64
+		ReceiveEnabled   bool
+		MaxMessageBytes  int64
 		ArchivePurgeDays int
+		AuthPolicy       string
 	}
 	Raw map[Key]string
 }
@@ -192,6 +200,10 @@ var registry = map[Key]Descriptor{
 	KeyMailReceiveEnabled:   {Key: KeyMailReceiveEnabled, Type: TypeBool, Default: "true", Validator: validateBool},
 	KeyMailMaxMessageBytes:  {Key: KeyMailMaxMessageBytes, Type: TypeInt, Default: "26214400", Validator: validateIntRange(1024, 100<<20)},
 	KeyMailArchivePurgeDays: {Key: KeyMailArchivePurgeDays, Type: TypeInt, Default: "30", Validator: validateIntRange(0, 3650)},
+	KeyMailAuthPolicy: {
+		Key: KeyMailAuthPolicy, Type: TypeString, Default: MailAuthMark,
+		Validator: validateEnum(MailAuthMark, MailAuthRejectDMARC, MailAuthRejectStrict),
+	},
 }
 
 // Store 是配置缓存与持久化存储器。
@@ -490,6 +502,12 @@ func buildRuntime(m map[Key]string) Runtime {
 	rt.Mail.ReceiveEnabled = parseBool(m[KeyMailReceiveEnabled], true)
 	rt.Mail.MaxMessageBytes = int64(parseInt(m[KeyMailMaxMessageBytes], 26214400))
 	rt.Mail.ArchivePurgeDays = parseInt(m[KeyMailArchivePurgeDays], 30)
+	switch m[KeyMailAuthPolicy] {
+	case MailAuthRejectDMARC, MailAuthRejectStrict:
+		rt.Mail.AuthPolicy = m[KeyMailAuthPolicy]
+	default:
+		rt.Mail.AuthPolicy = MailAuthMark
+	}
 	return rt
 }
 

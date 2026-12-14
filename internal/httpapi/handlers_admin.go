@@ -1075,6 +1075,22 @@ func (s *Server) handleAdminReviewUnbind(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]bool{"reviewed": true})
 }
 
+func (s *Server) handleAdminListMailInboundLogs(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdminPerm(w, r, perm.AdminMail)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	limit := clampLimit(q.Get("limit"), 50, 200)
+	offset := clampOffset(q.Get("offset"))
+	items, total, err := s.svc.AdminListMailInboundLogs(r.Context(), p, q.Get("outcome"), q.Get("q"), limit, offset)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": nonNilSlice(items), "total": total})
+}
+
 func (s *Server) handleAdminTrafficDaily(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAnyAdminPerm(w, r, perm.AdminAudit, perm.AdminSystem); !ok {
 		return

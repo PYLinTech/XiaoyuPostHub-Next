@@ -267,6 +267,31 @@ export interface MailMessage {
   sizePlain: number
   attachmentCount: number
   spfResult: string
+  dkimResult?: string
+  dmarcResult?: string
+  tlsUsed?: boolean
+  remoteIp?: string
+}
+
+export interface MailInboundLog {
+  id: number
+  connId: string
+  remoteIp: string
+  helo: string
+  tlsUsed: boolean
+  mailFrom: string
+  recipients: string
+  stage: string
+  code: number
+  outcome: string
+  spfResult: string
+  dkimResult: string
+  dmarcResult: string
+  messageId: string
+  detail: string
+  sizeBytes: number
+  durationMs: number
+  createdAt: number
 }
 
 export interface MailRecipient {

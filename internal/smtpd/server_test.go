@@ -729,3 +729,66 @@ func TestSMTPTempSpoolErrorBefore354(t *testing.T) {
 	c.send(t, "DATA")
 	c.expect(t, "451")
 }
+
+func TestSMTPInvalidRcptLimitAndInitialTimeoutAndEvents(t *testing.T) {
+	var mu sync.Mutex
+	var events []Event
+	rcv := &fakeReceiver{
+		verifyErr: map[string]error{
+			"bad@example.com": mailin.Reject(550, "no such user"),
+		},
+	}
+	srv, addr := startServer(t, Config{
+		Receiver:           rcv,
+		InitialReadTimeout: 120 * time.Millisecond,
+		ReadTimeout:        5 * time.Second,
+		OnEvent: func(ev Event) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		},
+	})
+	defer srv.Shutdown(context.Background())
+
+	// 1. EHLO 前空闲超时应按 InitialReadTimeout 快速断开
+	idle := dialSmtp(t, addr)
+	_ = idle.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := idle.r.ReadString('\n'); err == nil {
+		idle.close()
+		t.Fatal("未发送 EHLO 的空连应在 InitialReadTimeout 后被断开")
+	}
+	idle.close()
+
+	// 2. 连续 10 次无效 RCPT 应触发 421 强制断开并记录事件
+	c := dialSmtp(t, addr)
+	defer c.close()
+	c.send(t, "EHLO scan.example")
+	ads := c.readEhlo(t)
+	if !strings.Contains(strings.Join(ads, "\n"), "250-SMTPUTF8") {
+		t.Fatalf("EHLO 缺少 SMTPUTF8: %v", ads)
+	}
+	c.send(t, "MAIL FROM:<x@example.org> SMTPUTF8")
+	c.expect(t, "250")
+	for i := 1; i < maxInvalidRcptsPerConn; i++ {
+		c.send(t, "RCPT TO:<bad@example.com>")
+		c.expect(t, "550")
+	}
+	c.send(t, "RCPT TO:<bad@example.com>")
+	c.expect(t, "421")
+
+	mu.Lock()
+	defer mu.Unlock()
+	rcptRejects := 0
+	connRejects := 0
+	for _, ev := range events {
+		switch ev.Stage {
+		case "rcpt_reject":
+			rcptRejects++
+		case "connect_reject":
+			connRejects++
+		}
+	}
+	if rcptRejects != maxInvalidRcptsPerConn-1 || connRejects != 1 {
+		t.Fatalf("事件计数不符: rcpt_reject=%d connect_reject=%d", rcptRejects, connRejects)
+	}
+}

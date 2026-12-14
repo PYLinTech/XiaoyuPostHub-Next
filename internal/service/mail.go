@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"os"
@@ -15,9 +16,12 @@ import (
 	"time"
 
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/auth"
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/mailauth"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/mailin"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/mailparse"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/perm"
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/settings"
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/smtpd"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/spf"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/store"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/xph"
@@ -92,25 +96,177 @@ func (s *Service) CheckSender(ctx context.Context, remoteIP, helo, mailFrom stri
 	if domain == "" || ip == nil {
 		return "none", nil
 	}
-	res := spf.NewChecker(nil).Check(ctx, domain, ip)
+	spfCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	res := spf.NewChecker(nil).Check(spfCtx, domain, ip)
 	return string(res), nil
 }
 
-func (s *Service) Receive(ctx context.Context, env mailin.Envelope, raw io.Reader) error {
+func (s *Service) recordInboundOutcome(ctx context.Context, env mailin.Envelope, authOut mailauth.MessageOutcome, rfcMsgID string, sizeBytes int64, start time.Time, rerr error, dupOnly bool) {
+	durMs := time.Since(start).Milliseconds()
+	code := 250
+	outcome := "delivered"
+	detail := "queued"
+	if dupOnly {
+		detail = "duplicate message-id ignored"
+	} else if rerr != nil {
+		if se := mailin.AsStatusError(rerr); se != nil {
+			code = se.Code
+			detail = se.Message
+		} else {
+			code = 451
+			detail = rerr.Error()
+		}
+		if code >= 500 {
+			outcome = "rejected"
+		} else {
+			outcome = "temp_error"
+		}
+	}
+
+	log.Printf("[SMTP] conn=%s ip=%s helo=%q tls=%v from=%q rcpt=%q code=%d outcome=%s spf=%s dkim=%s dmarc=%s size=%d dur=%dms msg=%q detail=%q",
+		env.ConnID, env.RemoteIP, env.Helo, env.TLSUsed, env.MailFrom, strings.Join(env.Recipients, ","),
+		code, outcome, env.SPFResult, authOut.DKIM.Result, authOut.DMARC.Result, sizeBytes, durMs, rfcMsgID, detail,
+	)
+
+	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_ = s.DB.InsertMailInboundLog(logCtx, store.MailInboundLog{
+		ConnID:      env.ConnID,
+		RemoteIP:    env.RemoteIP,
+		Helo:        env.Helo,
+		TLSUsed:     env.TLSUsed,
+		MailFrom:    env.MailFrom,
+		Recipients:  strings.Join(env.Recipients, ","),
+		Stage:       "data",
+		Code:        code,
+		Outcome:     outcome,
+		SPFResult:   env.SPFResult,
+		DKIMResult:  authOut.DKIM.Result,
+		DMARCResult: authOut.DMARC.Result,
+		MessageID:   rfcMsgID,
+		Detail:      detail,
+		SizeBytes:   sizeBytes,
+		DurationMS:  durMs,
+	})
+}
+
+// HandleSMTPEvent 记录 SMTP 协议层连接拒收、STARTTLS、MAIL/RCPT 拒收与投递完成日志。
+func (s *Service) HandleSMTPEvent(ctx context.Context, ev smtpd.Event) {
+	if ev.Stage == "starttls" {
+		if ev.Code == 220 {
+			log.Printf("[SMTP] conn=%s ip=%s helo=%q stage=starttls code=220 version=%s cipher=%s",
+				ev.ConnID, ev.RemoteIP, ev.Helo, ev.TLSVersion, ev.TLSCipher)
+			return
+		}
+		log.Printf("[SMTP] conn=%s ip=%s helo=%q stage=starttls code=%d err=%q",
+			ev.ConnID, ev.RemoteIP, ev.Helo, ev.Code, ev.Message)
+	} else if ev.Stage != "data_ok" && ev.Stage != "data_receive_reject" {
+		log.Printf("[SMTP] conn=%s ip=%s helo=%q tls=%v stage=%s code=%d from=%q rcpt=%q spf=%s msg=%q",
+			ev.ConnID, ev.RemoteIP, ev.Helo, ev.TLS, ev.Stage, ev.Code, ev.MailFrom, ev.Recipient, ev.SPF, ev.Message)
+	}
+
+	// data_ok / data_receive_reject 已由 Receive 带着完整 DKIM/DMARC/MessageID 落库，避免重复计数。
+	if ev.Stage == "data_ok" || ev.Stage == "data_receive_reject" {
+		return
+	}
+
+	outcome := "rejected"
+	if ev.Code >= 400 && ev.Code < 500 {
+		outcome = "temp_error"
+	}
+	rcpt := ev.Recipient
+	if rcpt == "" && len(ev.Recipients) > 0 {
+		rcpt = strings.Join(ev.Recipients, ",")
+	}
+	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_ = s.DB.InsertMailInboundLog(logCtx, store.MailInboundLog{
+		ConnID:     ev.ConnID,
+		RemoteIP:   ev.RemoteIP,
+		Helo:       ev.Helo,
+		TLSUsed:    ev.TLS,
+		MailFrom:   ev.MailFrom,
+		Recipients: rcpt,
+		Stage:      ev.Stage,
+		Code:       ev.Code,
+		Outcome:    outcome,
+		SPFResult:  ev.SPF,
+		Detail:     ev.Message,
+		SizeBytes:  ev.Bytes,
+		DurationMS: ev.Duration.Milliseconds(),
+	})
+}
+
+func (s *Service) Receive(ctx context.Context, env mailin.Envelope, raw io.Reader) (retErr error) {
+	start := time.Now()
+	var (
+		authOut   mailauth.MessageOutcome
+		rfcMsgID  string
+		totalSize int64
+		dupOnly   bool
+	)
+	defer func() {
+		s.recordInboundOutcome(ctx, env, authOut, rfcMsgID, totalSize, start, retErr, dupOnly)
+	}()
+
 	rt := s.Settings.Runtime(ctx)
 	if !rt.MailEnabled() || !rt.Mail.ReceiveEnabled {
 		return mailin.Reject(450, "mail receiving disabled")
 	}
 	parseTmp := filepath.Join(s.TempDir, "mail-"+store.NewID("mp"))
-	parsed, cleanup, err := mailparse.Parse(raw, parseTmp)
-	if err != nil {
-		_ = os.RemoveAll(parseTmp)
-		return mailin.Reject(554, "invalid RFC822 message")
+	if err := os.MkdirAll(parseTmp, 0o700); err != nil {
+		return mailin.Reject(451, "local spool unavailable")
 	}
 	defer func() {
-		cleanup()
 		_ = os.RemoveAll(parseTmp)
 	}()
+
+	rs, seekable := raw.(io.ReadSeeker)
+	if !seekable {
+		spoolPath := filepath.Join(parseTmp, "raw.eml")
+		sf, err := os.OpenFile(spoolPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		if err != nil {
+			return mailin.Reject(451, "local spool unavailable")
+		}
+		defer sf.Close()
+		if _, err := io.Copy(sf, raw); err != nil {
+			return mailin.Reject(451, "read message failed")
+		}
+		if _, err := sf.Seek(0, io.SeekStart); err != nil {
+			return mailin.Reject(451, "local spool error")
+		}
+		rs = sf
+	} else if _, err := rs.Seek(0, io.SeekStart); err != nil {
+		return mailin.Reject(451, "local spool error")
+	}
+
+	authCtx, authCancel := context.WithTimeout(ctx, 15*time.Second)
+	authOut, _ = mailauth.EvaluateMessage(authCtx, s.MailAuthResolver, rs, env.SPFResult, env.MailFrom, time.Now())
+	authCancel()
+
+	switch rt.Mail.AuthPolicy {
+	case settings.MailAuthRejectDMARC:
+		if authOut.DMARC.Result == mailauth.ResultFail && authOut.DMARC.EffectivePolicy == mailauth.PolicyReject {
+			return mailin.Reject(550, "5.7.1 Message rejected by DMARC policy")
+		}
+	case settings.MailAuthRejectStrict:
+		if strings.EqualFold(env.SPFResult, "fail") ||
+			(authOut.DMARC.Result == mailauth.ResultFail &&
+				(authOut.DMARC.EffectivePolicy == mailauth.PolicyReject || authOut.DMARC.EffectivePolicy == mailauth.PolicyQuarantine)) {
+			return mailin.Reject(550, "5.7.1 Message rejected by sender authentication policy")
+		}
+	}
+
+	if _, err := rs.Seek(0, io.SeekStart); err != nil {
+		return mailin.Reject(451, "local spool error")
+	}
+	parsed, cleanup, err := mailparse.Parse(rs, parseTmp)
+	if err != nil {
+		return mailin.Reject(554, "invalid RFC822 message")
+	}
+	defer cleanup()
+	rfcMsgID = parsed.MessageID
 
 	var targetUsers []int64
 	seenU := make(map[int64]bool)
@@ -126,16 +282,17 @@ func (s *Service) Receive(ctx context.Context, env mailin.Envelope, raw io.Reade
 		return mailin.Reject(550, "no valid recipients")
 	}
 
-	var totalSize int64
+	var msgSize int64
 	if len(parsed.Text) > 0 {
-		totalSize += int64(len(parsed.Text))
+		msgSize += int64(len(parsed.Text))
 	}
 	if len(parsed.HTML) > 0 {
-		totalSize += int64(len(parsed.HTML))
+		msgSize += int64(len(parsed.HTML))
 	}
 	for _, pt := range parsed.Parts {
-		totalSize += pt.Size
+		msgSize += pt.Size
 	}
+	totalSize = msgSize
 
 	// 仅对“当前收件用户自身是否已投递过同一 RFC Message-ID”做幂等去重，严禁跨用户复用避免邮件内容越权泄露，同时复核实际体积配额。
 	var eligibleUsers []int64
@@ -168,6 +325,7 @@ func (s *Service) Receive(ctx context.Context, env mailin.Envelope, raw io.Reade
 	}
 	if len(eligibleUsers) == 0 {
 		if allDup {
+			dupOnly = true
 			return nil
 		}
 		return mailin.Reject(452, "no eligible recipients within mail quota")
@@ -260,6 +418,10 @@ func (s *Service) Receive(ctx context.Context, env mailin.Envelope, raw io.Reade
 		SizePlain:       totalSize,
 		AttachmentCount: attachCnt,
 		SPFResult:       env.SPFResult,
+		DKIMResult:      authOut.DKIM.Result,
+		DMARCResult:     authOut.DMARC.Result,
+		TLSUsed:         env.TLSUsed,
+		RemoteIP:        env.RemoteIP,
 	}
 	if _, err := s.DB.StoreInboundMailTx(ctx, msg, recips, parts, targetUsers); err != nil {
 		cleanupIngested()
@@ -618,4 +780,15 @@ func (s *Service) UpdateMyMailboxFlags(ctx context.Context, p Principal, message
 		}
 	}
 	return nil
+}
+
+// AdminListMailInboundLogs 分页读取 SMTP 入站日志（供管理员排障与审计）。
+func (s *Service) AdminListMailInboundLogs(ctx context.Context, admin Principal, outcome, query string, limit, offset int) ([]store.MailInboundLog, int64, error) {
+	if admin.IsGuest {
+		return nil, 0, ErrUnauthorized
+	}
+	if err := admin.requirePerm(perm.AdminMail); err != nil {
+		return nil, 0, err
+	}
+	return s.DB.ListMailInboundLogs(ctx, outcome, query, limit, offset)
 }
