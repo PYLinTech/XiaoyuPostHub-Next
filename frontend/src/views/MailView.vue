@@ -556,7 +556,7 @@ async function moveStatus(item: MailboxItem, nextStatus: 'normal' | 'archived'):
     await api.patch(`/api/mail/messages/${encodeURIComponent(item.messageId)}`, {
       status: nextStatus,
     })
-    toasts.success(nextStatus === 'archived' ? '已归档' : '已移回收件箱')
+    toasts.success(nextStatus === 'archived' ? '已归档' : '已放回收件箱')
     if (selectedId.value === item.messageId) {
       clearSelection()
     }
@@ -700,6 +700,13 @@ function toggleAllChecked(): void {
   }
 }
 
+function onRowClick(item: MailboxItem, event?: MouseEvent): void {
+  if (tab.value === 'archived') {
+    toggleChecked(item.messageId, event)
+  }
+  selectMessage(item)
+}
+
 async function doBatchRestore(): Promise<void> {
   if (anyArchiveBatchBusy.value || checkedIds.value.size === 0) return
   const ids = Array.from(checkedIds.value)
@@ -714,11 +721,11 @@ async function doBatchRestore(): Promise<void> {
       clearSelection()
     }
     clearChecked()
-    toasts.success(`已将 ${count} 封邮件移回收件箱`)
+    toasts.success(`已将 ${count} 封邮件放回收件箱`)
     await Promise.all([loadMessages(false), mailStore.refreshUnreadCount()])
   } catch (err) {
     logError('mail.batch.restore', err)
-    toasts.error('批量移回收件箱失败', describeError(err))
+    toasts.error('批量放回收件箱失败', describeError(err))
   } finally {
     batchRestoreBusy.value = false
   }
@@ -1134,19 +1141,6 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
 
         <template v-else-if="checkedCount > 0">
           <div class="mail-batch-bar">
-            <span class="mail-batch-pill">
-              <span>已选 {{ checkedCount }} 封</span>
-              <button
-                type="button"
-                class="mail-batch-pill__clear"
-                title="取消选择"
-                aria-label="取消选择"
-                :disabled="anyArchiveBatchBusy"
-                @click="clearChecked"
-              >
-                <AppIcon name="close" :size="12" />
-              </button>
-            </span>
             <AppButton
               size="sm"
               icon="ri-inbox-unarchive-line"
@@ -1154,7 +1148,7 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
               :disabled="anyArchiveBatchBusy"
               @click="doBatchRestore"
             >
-              移回收件箱
+              放回收件箱
             </AppButton>
             <AppButton
               size="sm"
@@ -1283,9 +1277,9 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
                 'mrow--unread': !item.isRead,
               }"
               tabindex="0"
-              @click="selectMessage(item)"
-              @keydown.enter.self="selectMessage(item)"
-              @keydown.space.self.prevent="selectMessage(item)"
+              @click="onRowClick(item, $event)"
+              @keydown.enter.self="onRowClick(item)"
+              @keydown.space.self.prevent="onRowClick(item)"
               @contextmenu="onRowContextMenu(item, $event)"
             >
               <span
@@ -1449,7 +1443,7 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
                   icon="ri-inbox-unarchive-line"
                   @click="moveStatus(activeMailbox, 'normal')"
                 >
-                  移回收件箱
+                  放回收件箱
                 </AppButton>
                 <AppButton
                   size="sm"
@@ -1785,7 +1779,7 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
             @click="runMenuAction((item) => moveStatus(item, 'normal'))"
           >
             <AppIcon name="ri-inbox-unarchive-line" :size="15" />
-            <span>移回收件箱</span>
+            <span>放回收件箱</span>
           </button>
           <hr class="mmenu__sep" />
           <button
@@ -2115,38 +2109,6 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-
-.mail-batch-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 26px;
-  padding: 0 6px 0 10px;
-  border-radius: var(--r-pill);
-  background: var(--c-accent-weak);
-  color: var(--c-accent);
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.mail-batch-pill__clear {
-  width: 18px;
-  height: 18px;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--c-accent);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-.mail-batch-pill__clear:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--c-accent) 18%, transparent);
 }
 
 .mail-filter-chip {
