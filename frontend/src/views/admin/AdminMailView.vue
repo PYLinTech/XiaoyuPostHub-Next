@@ -9,6 +9,7 @@ import {
   type MailDomain,
   type MailInboundLog,
   type MailUnbindRequest,
+  type SystemTrashedMail,
 } from '@/api/types'
 import AppButton from '@/components/ui/AppButton.vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
@@ -25,7 +26,7 @@ import { useSession } from '@/stores/session'
 import { toggleDrawer } from '@/stores/shell'
 import { useToasts } from '@/stores/toast'
 
-type Tab = 'domains' | 'addresses' | 'unbinds' | 'logs'
+type Tab = 'domains' | 'addresses' | 'unbinds' | 'logs' | 'trash'
 type AddrAction = 'freeze' | 'active' | 'delete'
 
 const ADDR_ACTION_META: Record<
@@ -60,6 +61,7 @@ const toasts = useToasts()
 const loadGate = createRequestGate()
 const unbindGate = createRequestGate()
 const logsGate = createRequestGate()
+const trashGate = createRequestGate()
 
 const canMail = computed(() => session.can(Perm.AdminMail))
 const canUnbind = computed(() => session.can(Perm.AdminUnbind))
@@ -76,6 +78,14 @@ const inboundOffset = ref(0)
 const inboundLimit = 50
 const inboundOutcome = ref('')
 const inboundQuery = ref('')
+const trashedMails = ref<SystemTrashedMail[]>([])
+const trashTotal = ref(0)
+const trashTotalBytes = ref(0)
+const trashOffset = ref(0)
+const trashLimit = 50
+const trashQuery = ref('')
+const trashLoading = ref(false)
+const trashNowSec = ref(Math.floor(Date.now() / 1000))
 const mailLoading = ref(false)
 const unbindLoading = ref(false)
 const logsLoading = ref(false)
@@ -84,7 +94,9 @@ const loading = computed(() =>
     ? unbindLoading.value
     : tab.value === 'logs'
       ? logsLoading.value
-      : mailLoading.value,
+      : tab.value === 'trash'
+        ? trashLoading.value
+        : mailLoading.value,
 )
 
 const addrQuery = ref('')
@@ -233,12 +245,131 @@ watch(inboundQuery, () => {
   }, 240)
 })
 
+function isUrgentMailPurge(purgeAt: number): boolean {
+  if (!purgeAt) return false
+  return purgeAt - trashNowSec.value < 86400
+}
+
+function formatMailPurgeRemaining(purgeAt: number): string {
+  if (!purgeAt) return '等待定时删除'
+  const diff = purgeAt - trashNowSec.value
+  if (diff <= 0) return '即将自动删除'
+  if (diff <= 3600) return '1 小时内删除'
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时后删除`
+  return `${Math.floor(diff / 86400)} 天后删除`
+}
+
+async function loadTrashedMails(): Promise<void> {
+  if (!canMail.value) return
+  const token = trashGate.next()
+  trashLoading.value = true
+  try {
+    const params = new URLSearchParams({
+      q: trashQuery.value.trim(),
+      limit: String(trashLimit),
+      offset: String(trashOffset.value),
+    })
+    const res = await api.get<{
+      items: SystemTrashedMail[] | null
+      total: number
+      totalBytes: number
+    }>(`/api/admin/mail/trash?${params.toString()}`)
+    if (!trashGate.isLatest(token)) return
+    trashNowSec.value = Math.floor(Date.now() / 1000)
+    const items = Array.isArray(res?.items) ? res.items : []
+    const total = res?.total || 0
+    if (trashOffset.value > 0 && items.length === 0 && total > 0) {
+      trashOffset.value = Math.max(0, Math.floor((total - 1) / trashLimit) * trashLimit)
+      await loadTrashedMails()
+      return
+    }
+    trashedMails.value = items
+    trashTotal.value = total
+    trashTotalBytes.value = res?.totalBytes || 0
+  } catch (err) {
+    if (!trashGate.isLatest(token)) return
+    logError('admin.mail.trash', err)
+    toasts.error('加载系统邮件回收站失败', describeError(err))
+  } finally {
+    if (trashGate.isLatest(token)) {
+      trashLoading.value = false
+    }
+  }
+}
+
+let trashTimer: number | null = null
+watch(trashQuery, () => {
+  trashOffset.value = 0
+  if (trashTimer) window.clearTimeout(trashTimer)
+  trashTimer = window.setTimeout(() => {
+    if (tab.value === 'trash') void loadTrashedMails()
+  }, 240)
+})
+
+const purgeMailOpen = ref(false)
+const purgeMailTarget = ref<SystemTrashedMail | null>(null)
+const purgeMailBusy = ref(false)
+const purgeAllMailOpen = ref(false)
+const purgeAllMailBusy = ref(false)
+
+function openPurgeMail(m: SystemTrashedMail): void {
+  if (purgeMailBusy.value || purgeAllMailBusy.value) return
+  purgeMailTarget.value = m
+  purgeMailOpen.value = true
+}
+
+async function doPurgeMail(): Promise<void> {
+  const target = purgeMailTarget.value
+  if (!target || purgeMailBusy.value) return
+  purgeMailBusy.value = true
+  try {
+    await api.del(`/api/admin/mail/trash/${encodeURIComponent(target.id)}`)
+    purgeMailOpen.value = false
+    purgeMailTarget.value = null
+    toasts.success('已彻底删除邮件')
+    void loadTrashedMails()
+  } catch (err) {
+    logError('admin.mail.trash.purge', err)
+    toasts.error('彻底删除邮件失败', describeError(err))
+  } finally {
+    purgeMailBusy.value = false
+  }
+}
+
+function openPurgeAllMail(): void {
+  if (purgeAllMailBusy.value || purgeMailBusy.value || trashTotal.value === 0) return
+  purgeAllMailOpen.value = true
+}
+
+async function doPurgeAllMail(): Promise<void> {
+  if (purgeAllMailBusy.value) return
+  purgeAllMailBusy.value = true
+  try {
+    const res = await api.post<{ purged: number; freedBytes: number; purgedFiles: number }>(
+      '/api/admin/mail/trash/purge-all',
+    )
+    purgeAllMailOpen.value = false
+    trashOffset.value = 0
+    toasts.success(
+      `已清空系统邮件回收站（共 ${res.purged} 封）`,
+      res.freedBytes > 0 ? `已释放 ${formatBytes(res.freedBytes)}` : undefined,
+    )
+    void loadTrashedMails()
+  } catch (err) {
+    logError('admin.mail.trash.purgeAll', err)
+    toasts.error('清空系统邮件回收站失败', describeError(err))
+  } finally {
+    purgeAllMailBusy.value = false
+  }
+}
+
 watch(tab, (next) => {
   if (next === 'logs') void loadInboundLogs()
+  else if (next === 'trash') void loadTrashedMails()
 })
 
 async function loadAll(): Promise<void> {
-  const tasks: Array<Promise<unknown>> = [loadMailSection(), loadUnbinds()]
+  const tasks: Array<Promise<unknown>> = [loadMailSection(), loadUnbinds(), loadTrashedMails()]
   if (tab.value === 'logs') tasks.push(loadInboundLogs())
   await Promise.all(tasks)
 }
@@ -419,9 +550,14 @@ onBeforeUnmount(() => {
   loadGate.next()
   unbindGate.next()
   logsGate.next()
+  trashGate.next()
   if (logsTimer) {
     window.clearTimeout(logsTimer)
     logsTimer = null
+  }
+  if (trashTimer) {
+    window.clearTimeout(trashTimer)
+    trashTimer = null
   }
 })
 
@@ -439,7 +575,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
 
         <h1 class="ac-topbar__title">全局邮箱管理</h1>
 
-        <div v-if="tab === 'addresses' || tab === 'logs'" class="ac-search">
+        <div v-if="tab === 'addresses' || tab === 'logs' || tab === 'trash'" class="ac-search">
           <AppIcon name="search" :size="15" class="ac-search__icon" />
           <input
             v-if="tab === 'addresses'"
@@ -449,18 +585,25 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
             placeholder="搜索邮箱地址或用户 ID…"
           />
           <input
-            v-else
+            v-else-if="tab === 'logs'"
             v-model="inboundQuery"
             type="text"
             class="ac-search__input"
             placeholder="搜索 IP、发件人、收件人或详情…"
           />
+          <input
+            v-else
+            v-model="trashQuery"
+            type="text"
+            class="ac-search__input"
+            placeholder="搜索主题、发件人或收件人…"
+          />
           <button
-            v-if="tab === 'addresses' ? addrQuery : inboundQuery"
+            v-if="tab === 'addresses' ? addrQuery : tab === 'logs' ? inboundQuery : trashQuery"
             type="button"
             class="ac-search__clear"
             aria-label="清空"
-            @click="tab === 'addresses' ? (addrQuery = '') : (inboundQuery = '')"
+            @click="tab === 'addresses' ? (addrQuery = '') : tab === 'logs' ? (inboundQuery = '') : (trashQuery = '')"
           >
             <AppIcon name="close" :size="14" />
           </button>
@@ -484,6 +627,17 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
             @update:model-value="() => { inboundOffset = 0; loadInboundLogs() }"
           />
         </div>
+        <AppButton
+          v-else-if="tab === 'trash'"
+          size="sm"
+          variant="danger"
+          icon="trash"
+          :disabled="trashTotal === 0 || purgeAllMailBusy || purgeMailBusy"
+          :loading="purgeAllMailBusy"
+          @click="openPurgeAllMail"
+        >
+          清空系统回收站
+        </AppButton>
 
         <button type="button" class="ac-iconbtn" title="刷新" aria-label="刷新" @click="loadAll">
           <AppIcon name="refresh" :size="16" :class="{ 'ac-spin': loading }" />
@@ -535,6 +689,17 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
           @click="tab = 'logs'"
         >
           <span>入站日志</span>
+        </button>
+        <button
+          v-if="canMail"
+          type="button"
+          role="tab"
+          class="ac-tab"
+          :class="{ 'ac-tab--active': tab === 'trash' }"
+          @click="tab = 'trash'"
+        >
+          <span>系统回收站</span>
+          <span class="ac-tab__count">{{ trashTotal }}</span>
         </button>
       </div>
     </div>
@@ -739,6 +904,64 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
           </div>
         </template>
 
+        <!-- Tab 5: 系统回收站（管理员仅可彻底删除或等待定时删除） -->
+        <template v-else-if="tab === 'trash'">
+          <div v-if="trashLoading && trashedMails.length === 0" class="ac-empty">
+            <span class="spinner" />
+            <p class="faint">正在加载系统回收站…</p>
+          </div>
+          <div v-else-if="trashedMails.length === 0" class="ac-empty">
+            <div class="ac-empty__emblem">
+              <AppIcon name="trash" :size="26" />
+            </div>
+            <p class="ac-empty__title">{{ trashQuery ? '未找到匹配邮件' : '系统邮件回收站为空' }}</p>
+            <p class="faint">用户从已归档删除或清空邮件，且无其他收件人持有后，将进入此处等待彻底删除。</p>
+          </div>
+          <div v-else class="ac-table">
+            <div class="ac-thead am-tgrid">
+              <span>主题与摘要</span>
+              <span class="am-col-parties">发件人 / 收件人</span>
+              <span class="am-col-size">体积</span>
+              <span class="am-col-purge">预计自动删除</span>
+              <span class="ac-cell ac-cell--right" aria-hidden="true" />
+            </div>
+            <div v-for="m in trashedMails" :key="m.id" class="ac-trow am-tgrid">
+              <div class="ac-cell am-u-main">
+                <div class="am-trash-subj-row">
+                  <strong class="truncate am-dom">{{ m.subject || '(无主题)' }}</strong>
+                  <span v-if="m.attachmentCount > 0" class="badge">{{ m.attachmentCount }} 附件</span>
+                </div>
+                <span class="faint truncate am-time am-reason">{{ m.snippet || '（无正文摘要）' }}</span>
+              </div>
+              <div class="ac-cell am-u-main am-col-parties">
+                <span class="mono am-time truncate">{{ m.fromAddress || '-' }}</span>
+                <span class="faint am-time truncate">→ {{ m.recipients || '-' }}</span>
+              </div>
+              <div class="ac-cell am-col-size mono am-time">{{ formatBytes(m.sizePlain) }}</div>
+              <div class="ac-cell am-col-purge am-u-main">
+                <span class="am-time">{{ m.systemPurgeAt ? formatTime(m.systemPurgeAt) : '—' }}</span>
+                <span
+                  class="badge"
+                  :class="isUrgentMailPurge(m.systemPurgeAt) ? 'badge--warn' : ''"
+                >
+                  {{ formatMailPurgeRemaining(m.systemPurgeAt) }}
+                </span>
+              </div>
+              <div class="ac-cell ac-cell--right">
+                <AppButton
+                  size="sm"
+                  variant="danger"
+                  icon="trash"
+                  :disabled="purgeMailBusy || purgeAllMailBusy"
+                  @click="openPurgeMail(m)"
+                >
+                  彻底删除
+                </AppButton>
+              </div>
+            </div>
+          </div>
+        </template>
+
         <!-- Tab 3: 解绑审批 -->
         <template v-else>
           <div v-if="unbinds.length === 0" class="ac-empty">
@@ -808,6 +1031,26 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
             size="sm"
             :disabled="inboundOffset + inboundLimit >= inboundTotal || logsLoading"
             @click="() => { inboundOffset += inboundLimit; loadInboundLogs() }"
+          >
+            下一页
+          </AppButton>
+        </div>
+      </template>
+      <template v-else-if="tab === 'trash'">
+        <span>共 {{ trashTotal }} 封待删除邮件 · 累计 {{ formatBytes(trashTotalBytes) }}</span>
+        <div v-if="trashTotal > trashLimit" class="ac-pager">
+          <AppButton
+            size="sm"
+            :disabled="trashOffset <= 0 || trashLoading"
+            @click="() => { trashOffset = Math.max(0, trashOffset - trashLimit); loadTrashedMails() }"
+          >
+            上一页
+          </AppButton>
+          <span>{{ trashOffset + 1 }}–{{ Math.min(trashTotal, trashOffset + trashedMails.length) }}</span>
+          <AppButton
+            size="sm"
+            :disabled="trashOffset + trashLimit >= trashTotal || trashLoading"
+            @click="() => { trashOffset += trashLimit; loadTrashedMails() }"
           >
             下一页
           </AppButton>
@@ -950,6 +1193,30 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
       @close="addrConfirmOpen = false"
       @confirm="doAddressAction"
     />
+
+    <ConfirmDialog
+      :open="purgeMailOpen"
+      title="彻底删除邮件"
+      :message="`确定彻底删除邮件「${purgeMailTarget?.subject || '(无主题)'}」吗？`"
+      detail="删除后无法恢复，将同时清除该邮件已无其他引用的正文与附件数据。"
+      confirm-text="彻底删除"
+      danger
+      :busy="purgeMailBusy"
+      @close="purgeMailOpen = false"
+      @confirm="doPurgeMail"
+    />
+
+    <ConfirmDialog
+      :open="purgeAllMailOpen"
+      title="清空系统邮件回收站"
+      :message="`确定彻底删除系统回收站中的全部 ${trashTotal} 封邮件吗？`"
+      :detail="`删除后无法恢复，将立即清除全部待删除邮件及无引用的正文和附件（约 ${formatBytes(trashTotalBytes)}）。`"
+      confirm-text="清空系统回收站"
+      danger
+      :busy="purgeAllMailBusy"
+      @close="purgeAllMailOpen = false"
+      @confirm="doPurgeAllMail"
+    />
   </div>
 </template>
 
@@ -1007,6 +1274,22 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
   gap: var(--sp-3);
   padding-left: var(--sp-4);
   padding-right: var(--sp-4);
+}
+
+.am-tgrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1.1fr) 86px 196px 96px;
+  align-items: center;
+  gap: var(--sp-3);
+  padding-left: var(--sp-4);
+  padding-right: var(--sp-4);
+}
+
+.am-trash-subj-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
 }
 
 .am-dom {
@@ -1067,6 +1350,15 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
   }
 
   .am-ugrid .am-col-uid {
+    display: none;
+  }
+
+  .am-tgrid {
+    grid-template-columns: minmax(0, 1fr) 86px 96px;
+  }
+
+  .am-tgrid .am-col-parties,
+  .am-tgrid .am-col-purge {
     display: none;
   }
 }

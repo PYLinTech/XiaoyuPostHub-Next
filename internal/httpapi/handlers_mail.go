@@ -143,6 +143,47 @@ func (s *Server) handleUpdateMyMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"updated": true})
 }
 
+func (s *Server) handleBatchUpdateArchivedMail(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		MessageIDs []string `json:"messageIds"`
+		Action     string   `json:"action"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	updated, err := s.svc.BatchUpdateMyArchivedMail(r.Context(), p, req.MessageIDs, req.Action)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"updated": updated})
+}
+
+func (s *Server) handleClearArchivedMail(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Address string `json:"address"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	cleared, err := s.svc.ClearMyArchivedMail(r.Context(), p, req.Address)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"cleared": cleared})
+}
+
 func (s *Server) handleMailPartDelivery(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.requireUser(w, r)
 	if !ok {

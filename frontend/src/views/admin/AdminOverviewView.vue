@@ -192,7 +192,7 @@ const kpiCards = computed(() => {
       label: '存储总占用',
       value: o ? formatBytes(o.plainBytes) : '—',
       sub: o
-        ? `${o.files} 个对象 · 系统回收站 ${formatBytes(o.archiveBytes)}`
+        ? `${o.files} 个文件 · 系统回收站 ${formatBytes(o.archiveBytes)}`
         : '读取中…',
       icon: 'hardDrive',
       tone: 'success',
@@ -481,10 +481,10 @@ const todoItems = computed<TodoItem[]>(() => {
     list.push({
       id: 'archive',
       tone: 'muted',
-      label: `系统回收站待清理 ${o.archiveBatches} 个文件`,
-      hint: `累计占用 ${formatBytes(o.archiveBytes ?? 0)}，可彻底删除或等待定时清理`,
+      label: `系统回收站有 ${o.archiveBatches} 个待删除文件`,
+      hint: `累计占用 ${formatBytes(o.archiveBytes ?? 0)}，可前往彻底删除或等待自动清理`,
       to: '/admin/files?tab=archive',
-      cta: '系统回收站',
+      cta: '查看回收站',
     })
   }
   if (o && (o.disabledUsers ?? 0) > 0 && canUsers.value) {

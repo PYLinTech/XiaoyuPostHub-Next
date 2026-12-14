@@ -67,7 +67,7 @@ function isUrgentPurge(purgeAt: number, now = nowSec.value): boolean {
 
 function formatRemaining(purgeAt: number, now = nowSec.value): string {
   const diff = remainingSeconds(purgeAt, now)
-  if (diff <= 3600) return '即将移出'
+  if (diff <= 3600) return '即将过期'
   if (diff < 86400) {
     return `剩余 ${Math.floor(diff / 3600)} 小时`
   }
@@ -90,7 +90,7 @@ const filteredBatches = computed(() => {
       b,
       sizeLabel: formatBytes(b.sizeTotal),
       deletedLabel: formatTime(b.deletedAt),
-      purgeTitle: `将于 ${formatTime(b.purgeAt)} 自动移出个人回收站`,
+      purgeTitle: `将于 ${formatTime(b.purgeAt)} 到期自动删除`,
       urgent: isUrgentPurge(b.purgeAt, now),
       remainingLabel: formatRemaining(b.purgeAt, now),
     }))
@@ -164,7 +164,7 @@ async function confirmClearBatch(): Promise<void> {
       detailBatchId.value = null
     }
     clearTarget.value = null
-    toasts.success(`已从回收站删除「${batch.rootName}」`, '已释放存储配额')
+    toasts.success(`已删除「${batch.rootName}」`, '存储空间已释放')
     void session.refreshProfile().catch(() => undefined)
   } catch (err) {
     logError('archive.clear', err)
@@ -191,7 +191,7 @@ async function confirmClearAll(): Promise<void> {
     rawBatches.value = []
     detailBatchId.value = null
     clearAllOpen.value = false
-    toasts.success(`已清空回收站（${count} 项）`, '已释放存储配额')
+    toasts.success(`已清空回收站（共 ${count} 项）`, '存储空间已释放')
     void session.refreshProfile().catch(() => undefined)
   } catch (err) {
     logError('archive.clearAll', err)
@@ -305,7 +305,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
 
     <!-- 类型筛选子栏 -->
     <div class="arc-subbar">
-      <div class="arc-tabs" role="tablist" aria-label="归档类型筛选">
+      <div class="arc-tabs" role="tablist" aria-label="回收站类型筛选">
         <button
           type="button"
           role="tab"
@@ -357,7 +357,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
             <AppIcon :name="keyword ? 'search' : 'trash'" :size="26" />
           </div>
           <p class="arc-empty__title">
-            {{ keyword || tab !== 'all' ? '没有匹配的归档记录' : '回收站为空' }}
+            {{ keyword || tab !== 'all' ? '没有匹配的回收站项目' : '回收站为空' }}
           </p>
         </div>
 
@@ -366,7 +366,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
             <span class="acell">名称与原路径</span>
             <span class="acell acell--size">大小</span>
             <span class="acell acell--deleted">删除时间</span>
-            <span class="acell acell--purge">回收站保留</span>
+            <span class="acell acell--purge">剩余保留</span>
             <span class="acell acell--ops" aria-hidden="true" />
           </div>
 
@@ -448,7 +448,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
 
     <!-- 底部状态栏 -->
     <footer class="arc-status">
-      <span>共 {{ rawBatches.length }} 项 · 占用配额 {{ formatBytes(totalSize) }}</span>
+      <span>共 {{ rawBatches.length }} 项 · 占用空间 {{ formatBytes(totalSize) }}</span>
     </footer>
 
     <!-- 右键菜单 -->
@@ -480,10 +480,10 @@ const listScroll = useOverlayScroll(listEl, 'y')
       </div>
     </Teleport>
 
-    <!-- 归档详情弹层 -->
+    <!-- 回收站详情弹层 -->
     <AppModal
       :open="detailBatch !== null"
-      title="回收站项目详情"
+      title="项目详情"
       width="md"
       :busy="anyActionBusy"
       @close="detailBatchId = null"
@@ -521,7 +521,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
           </div>
           <div class="arc-meta__grid">
             <div class="arc-meta__cell">
-              <span class="arc-meta__label">占用配额</span>
+              <span class="arc-meta__label">占用空间</span>
               <span class="arc-meta__val mono">{{ formatBytes(detailBatch.sizeTotal) }}</span>
             </div>
             <div class="arc-meta__cell">
@@ -529,7 +529,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
               <span class="arc-meta__val">{{ formatTime(detailBatch.deletedAt) }}</span>
             </div>
             <div class="arc-meta__cell">
-              <span class="arc-meta__label">回收站到期时间</span>
+              <span class="arc-meta__label">到期时间</span>
               <span class="arc-meta__val">{{ formatTime(detailBatch.purgeAt) }}</span>
             </div>
           </div>
@@ -537,7 +537,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
 
         <p class="arc-note">
           <AppIcon name="info" :size="14" class="arc-note__icon" />
-          <span>回收站中的项目仍占用您的存储配额；从回收站删除或到期后将立即释放配额且不可再还原。若原路径已存在同名项目，需先处理冲突后再还原。</span>
+          <span>回收站中的文件仍计入存储空间，手动删除或到期后将立即释放。若原位置已有同名项目，请先处理后再还原。</span>
         </p>
       </div>
 
@@ -570,8 +570,8 @@ const listScroll = useOverlayScroll(listEl, 'y')
       :open="clearTarget !== null"
       title="从回收站删除"
       :message="`确定从回收站删除「${clearTarget?.rootName || ''}」吗？`"
-      detail="删除后将释放您的存储配额且不可再还原；若无其他引用，文件将进入系统级回收站等待彻底删除。"
-      confirm-text="确认删除"
+      detail="删除后无法还原，对应存储空间将立即释放。"
+      confirm-text="删除"
       danger
       :busy="clearingId !== null"
       @close="clearTarget = null"
@@ -582,7 +582,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
       :open="clearAllOpen"
       title="清空回收站"
       :message="`确定清空回收站中的全部 ${rawBatches.length} 项（共 ${formatBytes(totalSize)}）吗？`"
-      detail="清空后所有项目将从您的回收站永久移除并立即释放存储配额，且无法还原。"
+      detail="清空后所有项目均无法还原，占用的存储空间将立即释放。"
       confirm-text="清空回收站"
       danger
       :busy="clearAllBusy"

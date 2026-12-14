@@ -53,7 +53,7 @@ const fileStatusFilterOptions: SelectOption[] = [
   { value: '2', label: '已封禁' },
   { value: '3', label: '系统回收站' },
   { value: '0', label: '上传中' },
-  { value: '4', label: '已清理' },
+  { value: '4', label: '已删除' },
 ]
 
 const fileStatusEditOptions: SelectOption[] = [
@@ -65,7 +65,7 @@ function fileStatusInfo(status: number): { label: string; dotCls: string } {
   if (status === 1) return { label: '正常', dotCls: 'ac-dot--success' }
   if (status === 2) return { label: '已封禁', dotCls: 'ac-dot--danger' }
   if (status === 3) return { label: '系统回收站', dotCls: 'ac-dot--warn' }
-  if (status === 4) return { label: '已清理', dotCls: '' }
+  if (status === 4) return { label: '已删除', dotCls: '' }
   return { label: '上传中', dotCls: '' }
 }
 
@@ -140,9 +140,9 @@ function canEditFileStatus(f: AdminFileRecord): boolean {
 }
 
 function statusBtnTitle(f: AdminFileRecord): string {
-  if (f.Status === 3) return '系统回收站中的文件仅支持彻底删除，不可修改状态'
-  if (f.Status === 4) return '物理对象已清理'
-  if (f.Status === 0) return '文件上传中，不可修改状态'
+  if (f.Status === 3) return '系统回收站中的文件仅支持彻底删除'
+  if (f.Status === 4) return '文件已彻底删除'
+  if (f.Status === 0) return '文件上传中，暂不可操作'
   return '修改状态 / 封禁'
 }
 
@@ -193,7 +193,7 @@ async function doPurge(): Promise<void> {
     await api.del(`/api/admin/files/${encodeURIComponent(target.Checksum)}`)
     purgeOpen.value = false
     purgeTarget.value = null
-    toasts.success('物理文件已彻底删除')
+    toasts.success('已彻底删除文件')
     void loadFiles()
     void loadArchive()
   } catch (err) {
@@ -231,12 +231,12 @@ function isUrgentPurge(purgeAt: number): boolean {
 }
 
 function formatAutoPurgeRemaining(purgeAt: number): string {
-  if (!purgeAt) return '等待定时清理'
+  if (!purgeAt) return '等待定时删除'
   const diff = purgeAt - nowSec.value
-  if (diff <= 0) return '即将自动彻底删除'
-  if (diff <= 3600) return '1 小时内自动删除'
-  if (diff < 86400) return `约 ${Math.floor(diff / 3600)} 小时后删除`
-  return `约 ${Math.floor(diff / 86400)} 天后删除`
+  if (diff <= 0) return '即将自动删除'
+  if (diff <= 3600) return '1 小时内删除'
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时后删除`
+  return `${Math.floor(diff / 86400)} 天后删除`
 }
 
 async function loadArchive(): Promise<void> {
@@ -293,13 +293,13 @@ async function doPurgeAll(): Promise<void> {
     purgeAllOpen.value = false
     if (res.failed > 0) {
       toasts.error(
-        `已彻底删除 ${res.purged} 个文件，另有 ${res.failed} 个删除失败`,
-        '请检查存储池状态后重试',
+        `已彻底删除 ${res.purged} 个文件，${res.failed} 个失败`,
+        '请检查对应存储池状态后重试',
       )
     } else {
       toasts.success(
-        `已清空系统回收站（彻底删除 ${res.purged} 个文件）`,
-        `释放密文空间 ${formatBytes(res.freedWireBytes)}`,
+        `已清空系统回收站（共 ${res.purged} 个文件）`,
+        `已释放存储空间 ${formatBytes(res.freedWireBytes)}`,
       )
     }
     archiveOffset.value = 0
@@ -355,7 +355,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
           <AppIcon name="menu" :size="18" />
         </button>
 
-        <h1 class="ac-topbar__title">文件池与系统回收站</h1>
+        <h1 class="ac-topbar__title">文件池与回收站</h1>
 
         <div v-if="tab === 'files'" class="af-filters">
           <div class="ac-search">
@@ -389,7 +389,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
               v-model="archiveQuery"
               type="text"
               class="ac-search__input"
-              placeholder="搜索系统回收站校验值或对象键…"
+              placeholder="搜索校验值或对象键…"
               aria-label="搜索系统回收站"
             />
             <button
@@ -520,7 +520,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
                   type="button"
                   class="ac-row-btn ac-row-btn--danger"
                   :disabled="f.RefCount > 0 || f.Status === 4 || f.Status === 0"
-                  :title="f.Status === 4 ? '物理对象已清理' : f.Status === 0 ? '文件上传中，不可彻底删除' : f.RefCount > 0 ? '仍有用户（含个人回收站）或邮件引用，不可彻底删除' : '彻底删除'"
+                  :title="f.Status === 4 ? '文件已彻底删除' : f.Status === 0 ? '文件上传中，暂不可删除' : f.RefCount > 0 ? '文件仍被用户或邮件引用，暂不可删除' : '彻底删除'"
                   @click="openPurge(f)"
                 >
                   <AppIcon name="trash" :size="15" />
@@ -540,15 +540,15 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
             <div class="ac-empty__emblem">
               <AppIcon name="trash" :size="26" />
             </div>
-            <p class="ac-empty__title">{{ archiveQuery ? '暂无匹配的系统回收站文件' : '系统回收站为空' }}</p>
-            <p class="faint">当用户从个人回收站删除/清空文件且全站无其他引用后，物理文件将进入此处等待彻底删除。</p>
+            <p class="ac-empty__title">{{ archiveQuery ? '未找到匹配文件' : '系统回收站为空' }}</p>
+            <p class="faint">用户从回收站删除或清空文件，且全站无其他引用后，将进入此处等待彻底删除。</p>
           </div>
           <div v-else class="ac-table">
             <div class="ac-thead a-grid">
               <span>文件校验与对象键</span>
               <span class="a-col-stg">存储池</span>
               <span class="a-col-size">体积（原文 / 密文）</span>
-              <span class="a-col-time">自动彻底删除时间</span>
+              <span class="a-col-time">预计自动删除</span>
               <span class="ac-cell ac-cell--right" aria-hidden="true" />
             </div>
 
@@ -626,7 +626,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
       </template>
       <template v-else>
         <span>
-          共 {{ archiveTotal }} 个系统回收站文件 · 占用 {{ formatBytes(archivePlainBytes) }} / 密文 {{ formatBytes(archiveWireBytes) }}
+          共 {{ archiveTotal }} 个待删除文件 · 原文 {{ formatBytes(archivePlainBytes) }} / 密文 {{ formatBytes(archiveWireBytes) }}
         </span>
         <div v-if="archiveTotal > archiveLimit" class="ac-pager">
           <AppButton
@@ -686,9 +686,9 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
 
     <ConfirmDialog
       :open="purgeOpen"
-      title="彻底删除物理文件"
-      :message="`确定从存储池彻底删除物理对象「${purgeTarget?.Checksum?.slice(0, 12) || ''}…」吗？`"
-      detail="此操作不可逆，将立即删除底层存储池密文对象与本地同步缓存。"
+      title="彻底删除文件"
+      :message="`确定彻底删除文件「${purgeTarget?.Checksum?.slice(0, 12) || ''}…」吗？`"
+      detail="删除后无法恢复，将立即清除存储池中的文件数据并释放空间。"
       confirm-text="彻底删除"
       danger
       :busy="purgeBusy"
@@ -699,8 +699,8 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
     <ConfirmDialog
       :open="purgeAllOpen"
       title="清空系统回收站"
-      :message="`确定彻底删除系统回收站中的全部 ${archiveTotal} 个物理文件（密文 ${formatBytes(archiveWireBytes)}）吗？`"
-      detail="此操作不可逆，将立即销毁所有已无引用的系统回收站密文对象并释放存储池空间。"
+      :message="`确定彻底删除系统回收站中的全部 ${archiveTotal} 个文件吗？`"
+      :detail="`删除后无法恢复，将立即清除全部无引用文件并释放约 ${formatBytes(archiveWireBytes)} 存储空间。`"
       confirm-text="清空系统回收站"
       danger
       :busy="purgeAllBusy"

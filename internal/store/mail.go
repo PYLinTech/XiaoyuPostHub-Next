@@ -84,6 +84,22 @@ type MailInboundLog struct {
 	CreatedAt   int64  `json:"createdAt"`
 }
 
+// SystemTrashedMail 表示已进入系统级邮件回收站等待彻底删除的邮件元数据。
+type SystemTrashedMail struct {
+	ID              string `json:"id"`
+	MessageID       string `json:"messageId"`
+	FromName        string `json:"fromName"`
+	FromAddress     string `json:"fromAddress"`
+	Recipients      string `json:"recipients"`
+	Subject         string `json:"subject"`
+	Snippet         string `json:"snippet"`
+	SentAt          int64  `json:"sentAt"`
+	SizePlain       int64  `json:"sizePlain"`
+	AttachmentCount int    `json:"attachmentCount"`
+	SystemDeletedAt int64  `json:"systemDeletedAt"`
+	SystemPurgeAt   int64  `json:"systemPurgeAt"`
+}
+
 type MailRecipient struct {
 	ID        int64  `json:"id"`
 	MessageID string `json:"messageId"`
@@ -659,7 +675,13 @@ func (db *DB) UpdateMailboxFlags(ctx context.Context, userID int64, messageID st
 	return nil
 }
 
-func (db *DB) UpdateMailboxStatus(ctx context.Context, userID int64, messageID, status string, purgeDays int) error {
+func (db *DB) UpdateMailboxStatus(ctx context.Context, userID int64, messageID, status string, purgeDays, systemPurgeDays int) error {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	now := time.Now().Unix()
 	var archivedAt, purgeAt int64
 	if status == "archived" {
@@ -670,7 +692,7 @@ func (db *DB) UpdateMailboxStatus(ctx context.Context, userID int64, messageID, 
 			purgeAt = now
 		}
 	}
-	res, err := db.write.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE mailboxes SET status = ?, archived_at = ?, purge_at = ?,
 			charged_bytes = CASE WHEN ? = 'released' THEN 0 ELSE charged_bytes END
 		WHERE user_id = ? AND message_id = ? AND status != 'released'`, status, archivedAt, purgeAt, status, userID, messageID)
@@ -680,11 +702,89 @@ func (db *DB) UpdateMailboxStatus(ctx context.Context, userID int64, messageID, 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if status == "released" {
+		if err := stageOrphanMailMessagesTx(ctx, tx, now, systemPurgeDays); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
-// PurgeDueMailboxes 清理已到期的 archived 邮件记录，并在没有剩余非 released 收件箱引用时释放 mail_parts 及 files.ref_count。
-func (db *DB) PurgeDueMailboxes(ctx context.Context, now int64, retentionDays int) (int64, error) {
+// BatchUpdateArchivedMailboxes 对当前用户的已归档邮件执行批量操作（restore: 移回收件箱；release: 从用户归档删除并释放邮箱空间）。
+func (db *DB) BatchUpdateArchivedMailboxes(ctx context.Context, userID int64, messageIDs []string, action string, systemPurgeDays int) (int64, error) {
+	if len(messageIDs) == 0 {
+		return 0, nil
+	}
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	placeholders := make([]string, len(messageIDs))
+	args := make([]any, 0, len(messageIDs)+1)
+	args = append(args, userID)
+	for i, id := range messageIDs {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	inClause := strings.Join(placeholders, ",")
+
+	var res sql.Result
+	switch action {
+	case "restore":
+		res, err = tx.ExecContext(ctx, `
+			UPDATE mailboxes SET status = 'normal', archived_at = 0, purge_at = 0
+			WHERE user_id = ? AND status = 'archived' AND message_id IN (`+inClause+`)`, args...)
+	case "release":
+		res, err = tx.ExecContext(ctx, `
+			UPDATE mailboxes SET status = 'released', archived_at = 0, purge_at = 0, charged_bytes = 0
+			WHERE user_id = ? AND status = 'archived' AND message_id IN (`+inClause+`)`, args...)
+	default:
+		return 0, ErrConflict
+	}
+	if err != nil {
+		return 0, err
+	}
+	updated, _ := res.RowsAffected()
+	if action == "release" && updated > 0 {
+		if err := stageOrphanMailMessagesTx(ctx, tx, time.Now().Unix(), systemPurgeDays); err != nil {
+			return 0, err
+		}
+	}
+	return updated, tx.Commit()
+}
+
+// ClearArchivedMailboxes 清空当前用户全部（或指定收信地址下）的已归档邮件，无其他收件人持有的邮件转入系统邮件回收站。
+func (db *DB) ClearArchivedMailboxes(ctx context.Context, userID int64, address string, systemPurgeDays int) (int64, error) {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	addr := strings.ToLower(strings.TrimSpace(address))
+	res, err := tx.ExecContext(ctx, `
+		UPDATE mailboxes SET status = 'released', archived_at = 0, purge_at = 0, charged_bytes = 0
+		WHERE user_id = ? AND status = 'archived'
+			AND (? = '' OR EXISTS (
+				SELECT 1 FROM mail_message_recipients mr
+				WHERE mr.message_id = mailboxes.message_id AND LOWER(mr.address) = ?
+			))`, userID, addr, addr)
+	if err != nil {
+		return 0, err
+	}
+	cleared, _ := res.RowsAffected()
+	if cleared > 0 {
+		if err := stageOrphanMailMessagesTx(ctx, tx, time.Now().Unix(), systemPurgeDays); err != nil {
+			return 0, err
+		}
+	}
+	return cleared, tx.Commit()
+}
+
+// PurgeDueMailboxes 清理已到期的用户 archived 邮件记录，并将无剩余活跃收件人的邮件转入系统邮件回收站。
+func (db *DB) PurgeDueMailboxes(ctx context.Context, now int64, systemPurgeDays int) (int64, error) {
 	tx, err := db.write.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -699,54 +799,180 @@ func (db *DB) PurgeDueMailboxes(ctx context.Context, now int64, retentionDays in
 	}
 	n, _ := res.RowsAffected()
 
-	// 找出所有邮箱均已 released 的邮件（按 message_id 维度分批，避免多附件邮件被截断）
-	rows, err := tx.QueryContext(ctx, `
-		SELECT mp.file_checksum, mm.id
-		FROM (
-			SELECT id FROM mail_messages m
-			WHERE NOT EXISTS (
-				SELECT 1 FROM mailboxes mb WHERE mb.message_id = m.id AND mb.status != 'released'
-			)
-			LIMIT 100
-		) mm
-		LEFT JOIN mail_parts mp ON mp.message_id = mm.id`)
-	if err != nil {
+	if err := stageOrphanMailMessagesTx(ctx, tx, now, systemPurgeDays); err != nil {
 		return 0, err
 	}
-	type pair struct {
-		cs    sql.NullString
-		msgID string
+	return n, tx.Commit()
+}
+
+// stageOrphanMailMessagesTx 将所有收件人均已释放（released）的活跃邮件转入系统邮件回收站，
+// 期间保留 mail_messages / mail_parts 记录与 files.ref_count，直至管理员彻底删除或到期自动彻底删除。
+func stageOrphanMailMessagesTx(ctx context.Context, tx *sql.Tx, now int64, systemPurgeDays int) error {
+	purgeAt := now + int64(systemPurgeDays)*86400
+	if systemPurgeDays <= 0 {
+		purgeAt = now
 	}
-	var toRelease []pair
+	_, err := tx.ExecContext(ctx, `
+		UPDATE mail_messages
+		SET system_deleted_at = ?, system_purge_at = ?
+		WHERE system_deleted_at = 0
+			AND NOT EXISTS (
+				SELECT 1 FROM mailboxes mb WHERE mb.message_id = mail_messages.id AND mb.status != 'released'
+			)`, now, purgeAt)
+	return err
+}
+
+// ListSystemTrashedMails 分页查询进入系统级邮件回收站的邮件及累计占用体积。
+func (db *DB) ListSystemTrashedMails(ctx context.Context, query string, limit, offset int) ([]SystemTrashedMail, int64, int64, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	like := escapeLike(query)
+	var total, totalBytes int64
+	if err := db.read.QueryRowContext(ctx, `
+		SELECT COUNT(1), COALESCE(SUM(mm.size_plain), 0)
+		FROM mail_messages mm
+		WHERE mm.system_deleted_at > 0
+			AND (? = '' OR mm.subject LIKE ? ESCAPE '\' OR mm.from_address LIKE ? ESCAPE '\' OR mm.from_name LIKE ? ESCAPE '\' OR mm.snippet LIKE ? ESCAPE '\'
+				OR EXISTS (SELECT 1 FROM mail_message_recipients mr WHERE mr.message_id = mm.id AND LOWER(mr.address) LIKE LOWER(?) ESCAPE '\'))`,
+		like, like, like, like, like, like,
+	).Scan(&total, &totalBytes); err != nil {
+		return nil, 0, 0, err
+	}
+	rows, err := db.read.QueryContext(ctx, `
+		SELECT mm.id, mm.message_id, mm.from_name, mm.from_address,
+			COALESCE((SELECT GROUP_CONCAT(address, ', ') FROM mail_message_recipients mr WHERE mr.message_id = mm.id), ''),
+			mm.subject, mm.snippet, mm.sent_at, mm.size_plain, mm.attachment_count, mm.system_deleted_at, mm.system_purge_at
+		FROM mail_messages mm
+		WHERE mm.system_deleted_at > 0
+			AND (? = '' OR mm.subject LIKE ? ESCAPE '\' OR mm.from_address LIKE ? ESCAPE '\' OR mm.from_name LIKE ? ESCAPE '\' OR mm.snippet LIKE ? ESCAPE '\'
+				OR EXISTS (SELECT 1 FROM mail_message_recipients mr WHERE mr.message_id = mm.id AND LOWER(mr.address) LIKE LOWER(?) ESCAPE '\'))
+		ORDER BY mm.system_purge_at ASC, mm.system_deleted_at DESC
+		LIMIT ? OFFSET ?`,
+		like, like, like, like, like, like, limit, offset,
+	)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer rows.Close()
+	out := make([]SystemTrashedMail, 0)
 	for rows.Next() {
-		var p pair
-		if err := rows.Scan(&p.cs, &p.msgID); err != nil {
-			_ = rows.Close()
-			return 0, err
+		var it SystemTrashedMail
+		if err := rows.Scan(
+			&it.ID, &it.MessageID, &it.FromName, &it.FromAddress, &it.Recipients,
+			&it.Subject, &it.Snippet, &it.SentAt, &it.SizePlain, &it.AttachmentCount,
+			&it.SystemDeletedAt, &it.SystemPurgeAt,
+		); err != nil {
+			return nil, 0, 0, err
 		}
-		toRelease = append(toRelease, p)
+		out = append(out, it)
+	}
+	return out, total, totalBytes, rows.Err()
+}
+
+// ListDueSystemTrashedMailIDs 返回系统邮件回收站中已到期、应自动彻底删除的邮件 ID 列表。
+func (db *DB) ListDueSystemTrashedMailIDs(ctx context.Context, now int64, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := db.read.QueryContext(ctx, `
+		SELECT id FROM mail_messages
+		WHERE system_deleted_at > 0 AND system_purge_at > 0 AND system_purge_at <= ?
+		ORDER BY system_purge_at ASC, id ASC
+		LIMIT ?`, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// ListAllSystemTrashedMailIDs 返回当前系统邮件回收站中的邮件 ID 批次（供一键清空使用）。
+func (db *DB) ListAllSystemTrashedMailIDs(ctx context.Context, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := db.read.QueryContext(ctx, `
+		SELECT id FROM mail_messages
+		WHERE system_deleted_at > 0
+		ORDER BY system_purge_at ASC, id ASC
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// PurgeSystemTrashedMailMessage 在单事务内彻底删除一封处于系统回收站的邮件记录，
+// 扣减关联 mail_parts 的 files.ref_count（归零立即置为到期 FileArchive），并返回涉及的校验和供调用方立即物理清理。
+func (db *DB) PurgeSystemTrashedMailMessage(ctx context.Context, msgID string) (int64, []string, error) {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var sizePlain, sysDelAt int64
+	if err := tx.QueryRowContext(ctx, `SELECT size_plain, system_deleted_at FROM mail_messages WHERE id = ?`, msgID).Scan(&sizePlain, &sysDelAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil, ErrNotFound
+		}
+		return 0, nil, err
+	}
+	if sysDelAt <= 0 {
+		return 0, nil, ErrConflict
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT file_checksum FROM mail_parts WHERE message_id = ?`, msgID)
+	if err != nil {
+		return 0, nil, err
+	}
+	var checksums []string
+	for rows.Next() {
+		var cs string
+		if err := rows.Scan(&cs); err != nil {
+			_ = rows.Close()
+			return 0, nil, err
+		}
+		if cs != "" {
+			checksums = append(checksums, cs)
+		}
 	}
 	if rerr := rows.Err(); rerr != nil {
 		_ = rows.Close()
-		return 0, rerr
+		return 0, nil, rerr
 	}
 	_ = rows.Close()
 
-	seenMsg := map[string]bool{}
-	for _, p := range toRelease {
-		if p.cs.Valid && p.cs.String != "" {
-			if err := decrFileRefTx(ctx, tx, p.cs.String, retentionDays); err != nil {
-				return 0, err
-			}
-		}
-		if !seenMsg[p.msgID] {
-			seenMsg[p.msgID] = true
-			if _, err := tx.ExecContext(ctx, `DELETE FROM mail_messages WHERE id = ?`, p.msgID); err != nil {
-				return 0, err
-			}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM mail_messages WHERE id = ? AND system_deleted_at > 0`, msgID); err != nil {
+		return 0, nil, err
+	}
+	for _, cs := range checksums {
+		if err := decrFileRefTx(ctx, tx, cs, 0); err != nil {
+			return 0, nil, err
 		}
 	}
-	return n, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, nil, err
+	}
+	return sizePlain, checksums, nil
 }
 
 // InsertMailInboundLog 写入一条入站 SMTP 投递或拒信审计日志（忽略非关键写入错误由调用方兜底）。

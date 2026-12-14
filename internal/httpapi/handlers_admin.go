@@ -442,7 +442,7 @@ func (s *Server) handleAdminUpdateFileStatus(w http.ResponseWriter, r *http.Requ
 		case errors.Is(err, store.ErrNotFound):
 			writeErr(w, service.ErrNotFound)
 		case errors.Is(err, store.ErrConflict):
-			writeErr(w, fmt.Errorf("%w: 系统回收站、上传中或已清理的文件不支持修改状态", service.ErrConflict))
+			writeErr(w, fmt.Errorf("%w: 系统回收站、上传中或已删除的文件不支持修改状态", service.ErrConflict))
 		default:
 			writeErr(w, err)
 		}
@@ -1090,6 +1090,51 @@ func (s *Server) handleAdminListMailInboundLogs(w http.ResponseWriter, r *http.R
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": nonNilSlice(items), "total": total})
+}
+
+func (s *Server) handleAdminListMailTrash(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdminPerm(w, r, perm.AdminMail)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	limit := clampLimit(q.Get("limit"), 50, 200)
+	offset := clampOffset(q.Get("offset"))
+	items, total, totalBytes, err := s.svc.AdminListSystemTrashMails(r.Context(), p, q.Get("q"), limit, offset)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":      nonNilSlice(items),
+		"total":      total,
+		"totalBytes": totalBytes,
+	})
+}
+
+func (s *Server) handleAdminPurgeMailTrash(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdminPerm(w, r, perm.AdminMail)
+	if !ok {
+		return
+	}
+	if err := s.svc.AdminPurgeSystemTrashMail(r.Context(), p, r.PathValue("id")); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"purged": true})
+}
+
+func (s *Server) handleAdminPurgeAllMailTrash(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdminPerm(w, r, perm.AdminMail)
+	if !ok {
+		return
+	}
+	res, err := s.svc.AdminPurgeAllSystemTrashMails(r.Context(), p)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleAdminTrafficDaily(w http.ResponseWriter, r *http.Request) {

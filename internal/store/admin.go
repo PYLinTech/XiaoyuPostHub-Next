@@ -526,7 +526,7 @@ func (db *DB) GetOverviewStats(ctx context.Context) (OverviewStats, error) {
 	}
 	if err := db.read.QueryRowContext(ctx, `
 		SELECT COUNT(1), COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0)
-		FROM mail_messages`, since7d).
+		FROM mail_messages WHERE system_deleted_at = 0`, since7d).
 		Scan(&st.MailMessages, &st.Mail7d); err != nil {
 		return OverviewStats{}, err
 	}

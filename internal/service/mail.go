@@ -774,12 +774,60 @@ func (s *Service) UpdateMyMailboxFlags(ctx context.Context, p Principal, message
 		if *status != "normal" && *status != "archived" && *status != "released" {
 			return ErrBadRequest
 		}
-		purgeDays := s.Settings.Runtime(ctx).Mail.ArchivePurgeDays
-		if err := s.DB.UpdateMailboxStatus(ctx, p.User.ID, messageID, *status, purgeDays); err != nil {
+		rt := s.Settings.Runtime(ctx)
+		if err := s.DB.UpdateMailboxStatus(ctx, p.User.ID, messageID, *status, rt.Mail.ArchivePurgeDays, rt.Archive.SystemPurgeDays); err != nil {
 			return ErrNotFound
 		}
 	}
 	return nil
+}
+
+const maxBatchMailIDs = 500
+
+// BatchUpdateMyArchivedMail 对当前用户的已归档邮件执行批量移回收件箱（restore）或批量删除（release）。
+func (s *Service) BatchUpdateMyArchivedMail(ctx context.Context, p Principal, messageIDs []string, action string) (int64, error) {
+	if err := s.requireMailAccess(ctx, p); err != nil {
+		return 0, err
+	}
+	if err := p.requireScope(auth.ScopeMailWrite); err != nil {
+		return 0, err
+	}
+	if action != "restore" && action != "release" {
+		return 0, fmt.Errorf("%w: 不支持的批量邮件操作", ErrBadRequest)
+	}
+	seen := make(map[string]struct{}, len(messageIDs))
+	dedup := make([]string, 0, len(messageIDs))
+	for _, raw := range messageIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		dedup = append(dedup, id)
+	}
+	if len(dedup) == 0 {
+		return 0, fmt.Errorf("%w: 请至少选择一封邮件", ErrBadRequest)
+	}
+	if len(dedup) > maxBatchMailIDs {
+		return 0, fmt.Errorf("%w: 单次批量操作最多支持 %d 封邮件", ErrBadRequest, maxBatchMailIDs)
+	}
+	rt := s.Settings.Runtime(ctx)
+	return s.DB.BatchUpdateArchivedMailboxes(ctx, p.User.ID, dedup, action, rt.Archive.SystemPurgeDays)
+}
+
+// ClearMyArchivedMail 清空当前用户的已归档邮件（可选按收信地址过滤）。
+func (s *Service) ClearMyArchivedMail(ctx context.Context, p Principal, address string) (int64, error) {
+	if err := s.requireMailAccess(ctx, p); err != nil {
+		return 0, err
+	}
+	if err := p.requireScope(auth.ScopeMailWrite); err != nil {
+		return 0, err
+	}
+	rt := s.Settings.Runtime(ctx)
+	return s.DB.ClearArchivedMailboxes(ctx, p.User.ID, address, rt.Archive.SystemPurgeDays)
 }
 
 // AdminListMailInboundLogs 分页读取 SMTP 入站日志（供管理员排障与审计）。
@@ -791,4 +839,134 @@ func (s *Service) AdminListMailInboundLogs(ctx context.Context, admin Principal,
 		return nil, 0, err
 	}
 	return s.DB.ListMailInboundLogs(ctx, outcome, query, limit, offset)
+}
+
+type AdminPurgeMailAllResult struct {
+	Purged      int64 `json:"purged"`
+	FreedBytes  int64 `json:"freedBytes"`
+	PurgedFiles int64 `json:"purgedFiles"`
+}
+
+func (s *Service) purgeReleasedMailFiles(ctx context.Context, checksums []string) int64 {
+	if len(checksums) == 0 {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(checksums))
+	var purged int64
+	for _, cs := range checksums {
+		if cs == "" {
+			continue
+		}
+		if _, ok := seen[cs]; ok {
+			continue
+		}
+		seen[cs] = struct{}{}
+		claimed, err := s.DB.ClaimFileForPurge(ctx, cs, true)
+		if err != nil {
+			continue
+		}
+		if derr := s.deleteClaimedPhysicalObject(ctx, claimed); derr != nil {
+			continue
+		}
+		purged++
+	}
+	return purged
+}
+
+// AdminListSystemTrashMails 分页列出系统邮件回收站中的邮件。
+func (s *Service) AdminListSystemTrashMails(ctx context.Context, admin Principal, query string, limit, offset int) ([]store.SystemTrashedMail, int64, int64, error) {
+	if admin.IsGuest {
+		return nil, 0, 0, ErrUnauthorized
+	}
+	if err := admin.requirePerm(perm.AdminMail); err != nil {
+		return nil, 0, 0, err
+	}
+	return s.DB.ListSystemTrashedMails(ctx, query, limit, offset)
+}
+
+// AdminPurgeSystemTrashMail 管理员彻底删除系统邮件回收站中的单封邮件，并立即物理清理已无引用的正文与附件对象。
+func (s *Service) AdminPurgeSystemTrashMail(ctx context.Context, admin Principal, msgID string) error {
+	if admin.IsGuest {
+		return ErrUnauthorized
+	}
+	if err := admin.requirePerm(perm.AdminMail); err != nil {
+		return err
+	}
+	msgID = strings.TrimSpace(msgID)
+	if msgID == "" {
+		return ErrNotFound
+	}
+	sizePlain, checksums, err := s.DB.PurgeSystemTrashedMailMessage(ctx, msgID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrNotFound
+		}
+		if errors.Is(err, store.ErrConflict) {
+			return fmt.Errorf("%w: 该邮件不在系统回收站中，不可删除", ErrConflict)
+		}
+		return err
+	}
+	purgedFiles := s.purgeReleasedMailFiles(ctx, checksums)
+	s.DB.WriteAuditLog(ctx, store.AuditLog{
+		ActorID:   admin.User.ID,
+		ActorName: admin.User.Account,
+		Action:    "admin.mail.purge",
+		Target:    msgID,
+		Detail:    fmt.Sprintf("sizePlain=%d purgedFiles=%d", sizePlain, purgedFiles),
+		IP:        admin.IP,
+	})
+	return nil
+}
+
+// AdminPurgeAllSystemTrashMails 管理员一键清空系统邮件回收站。
+func (s *Service) AdminPurgeAllSystemTrashMails(ctx context.Context, admin Principal) (AdminPurgeMailAllResult, error) {
+	if admin.IsGuest {
+		return AdminPurgeMailAllResult{}, ErrUnauthorized
+	}
+	if err := admin.requirePerm(perm.AdminMail); err != nil {
+		return AdminPurgeMailAllResult{}, err
+	}
+	var out AdminPurgeMailAllResult
+	for {
+		ids, err := s.DB.ListAllSystemTrashedMailIDs(ctx, 200)
+		if err != nil {
+			return out, err
+		}
+		if len(ids) == 0 {
+			break
+		}
+		for _, id := range ids {
+			sizePlain, checksums, perr := s.DB.PurgeSystemTrashedMailMessage(ctx, id)
+			if perr != nil {
+				continue
+			}
+			out.Purged++
+			out.FreedBytes += sizePlain
+			out.PurgedFiles += s.purgeReleasedMailFiles(ctx, checksums)
+		}
+	}
+	s.DB.WriteAuditLog(ctx, store.AuditLog{
+		ActorID:   admin.User.ID,
+		ActorName: admin.User.Account,
+		Action:    "admin.mail.purge_all",
+		Target:    "system_mail_trash",
+		Detail:    fmt.Sprintf("purged=%d freedBytes=%d purgedFiles=%d", out.Purged, out.FreedBytes, out.PurgedFiles),
+		IP:        admin.IP,
+	})
+	return out, nil
+}
+
+// PurgeDueSystemTrashedMails 后台定时清理已到期的系统邮件回收站邮件及其无引用物理对象。
+func (s *Service) PurgeDueSystemTrashedMails(ctx context.Context, now int64) {
+	ids, err := s.DB.ListDueSystemTrashedMailIDs(ctx, now, 100)
+	if err != nil {
+		return
+	}
+	for _, id := range ids {
+		_, checksums, perr := s.DB.PurgeSystemTrashedMailMessage(ctx, id)
+		if perr != nil {
+			continue
+		}
+		s.purgeReleasedMailFiles(ctx, checksums)
+	}
 }

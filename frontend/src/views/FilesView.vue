@@ -1595,7 +1595,7 @@ const canvasScroll = useOverlayScroll(canvasEl, 'y')
       :open="deleteOpen"
       title="删除项目"
       :message="deleteMessage"
-      detail="删除后将移入个人回收站（仍占用存储配额），保留期内可随时还原或手动删除释放配额。"
+      detail="删除后将移入回收站，仍计入已用空间；保留期内可随时还原，或前往回收站删除以释放空间。"
       confirm-text="删除项目"
       danger
       :busy="deleteBusy"

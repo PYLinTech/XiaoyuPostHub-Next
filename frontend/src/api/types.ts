@@ -730,3 +730,18 @@ export interface UploadCacheConfigRequest {
   dir: string
   maxBytes: number
 }
+
+export interface SystemTrashedMail {
+  id: string
+  messageId: string
+  fromName: string
+  fromAddress: string
+  recipients: string
+  subject: string
+  snippet: string
+  sentAt: number
+  sizePlain: number
+  attachmentCount: number
+  systemDeletedAt: number
+  systemPurgeAt: number
+}

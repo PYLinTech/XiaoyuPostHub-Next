@@ -150,7 +150,7 @@ const adminGroups = computed<AdminNavGroup[]>(() => {
     accountsData.push({ label: '用户与用户组', to: '/admin/users', icon: 'users' })
   }
   if (session.can(Perm.AdminFiles)) {
-    accountsData.push({ label: '文件池与系统回收站', to: '/admin/files', icon: 'folder' })
+    accountsData.push({ label: '文件池与回收站', to: '/admin/files', icon: 'folder' })
   }
   if (session.canAny(Perm.AdminMail, Perm.AdminUnbind)) {
     accountsData.push({ label: '全局邮箱管理', to: '/admin/mail', icon: 'mail' })

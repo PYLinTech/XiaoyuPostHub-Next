@@ -382,7 +382,7 @@ func (s *Service) AdminPurgePhysicalFile(ctx context.Context, admin Principal, c
 			return ErrNotFound
 		}
 		if errors.Is(err, store.ErrConflict) {
-			return fmt.Errorf("%w: 文件仍有活动引用（含个人回收站）或正在上传中", ErrConflict)
+			return fmt.Errorf("%w: 文件仍被引用（含用户回收站）或正在上传中，暂不可删除", ErrConflict)
 		}
 		return err
 	}
@@ -494,6 +494,7 @@ func (s *Service) RunMaintenanceTick(ctx context.Context) {
 	}
 
 	_, _ = s.DB.PurgeDueMailboxes(ctx, now, rt.Archive.SystemPurgeDays)
+	s.PurgeDueSystemTrashedMails(ctx, now)
 	_, _ = s.DB.PurgeOldMailInboundLogs(ctx, now-30*86400)
 	s.cleanupStaleMailTempFiles(now - 3600)
 

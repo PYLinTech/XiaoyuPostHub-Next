@@ -118,6 +118,17 @@ func ensureSchemaUpgrades(ctx context.Context, writeDB *sql.DB) error {
 		`ALTER TABLE mail_messages ADD COLUMN remote_ip TEXT NOT NULL DEFAULT ''`); err != nil {
 		return err
 	}
+	if err := ensureColumn(ctx, writeDB, "mail_messages", "system_deleted_at",
+		`ALTER TABLE mail_messages ADD COLUMN system_deleted_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, writeDB, "mail_messages", "system_purge_at",
+		`ALTER TABLE mail_messages ADD COLUMN system_purge_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	if _, err := writeDB.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_mail_messages_sys_purge ON mail_messages(system_deleted_at, system_purge_at)`); err != nil {
+		return err
+	}
 	if err := reconcileTwoTierArchiveRefs(ctx, writeDB); err != nil {
 		return err
 	}

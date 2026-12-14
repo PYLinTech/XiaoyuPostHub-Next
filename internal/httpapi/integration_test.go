@@ -2449,3 +2449,201 @@ func TestTwoTierRecycleBinHTTPFlow(t *testing.T) {
 		t.Fatalf("expected RunMaintenanceTick to auto-purge due system archive file, got %+v", sysResp)
 	}
 }
+
+func TestArchivedMailBatchAndClear(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	master := make([]byte, 32)
+	_, _ = rand.Read(master)
+	box, err := secretbox.New(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(tmp, "mailbatch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st := settings.NewStore(db, box)
+	svc, err := service.NewService(ctx, db, st, box, service.Options{
+		TempDir:          filepath.Join(tmp, "tmp"),
+		MailAuthResolver: stubTXTResolver{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appSrv := httptest.NewServer(httpapi.New(svc, nil))
+	defer appSrv.Close()
+
+	setupTok := svc.SetupToken(ctx)
+	code, res := doReq(t, "POST", appSrv.URL+"/api/setup", "", map[string]any{
+		"token": setupTok, "account": "admin", "password": "Password123!", "displayName": "Root", "siteName": "MailBatch", "systemMode": "both",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("setup failed: %d %+v", code, res.Error)
+	}
+	var authRes service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &authRes)
+	adminTok := authRes.Token
+
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/storages", adminTok, map[string]any{
+		"name": "Local", "driver": "local", "status": "active", "isDefault": true, "priority": 10,
+		"local": map[string]any{"rootDir": filepath.Join(tmp, "objects"), "atomicWrite": true},
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("create storage failed: %d %+v", code, res.Error)
+	}
+
+	_, _ = doReq(t, "POST", appSrv.URL+"/api/admin/mail/domains", adminTok, map[string]any{"domain": "pylin.cn"})
+	_, _ = doReq(t, "PUT", appSrv.URL+"/api/admin/mail/group-domains", adminTok, map[string]any{"groupName": "admin", "domain": "pylin.cn", "receiveEnabled": true})
+	for _, lp := range []string{"a", "b"} {
+		if c, r := doReq(t, "POST", appSrv.URL+"/api/mail/addresses", adminTok, map[string]any{"localPart": lp, "domain": "pylin.cn"}); c != 200 {
+			t.Fatalf("bind %s@pylin.cn failed: %d %+v", lp, c, r.Error)
+		}
+	}
+
+	deliver := func(to, id, body string) {
+		t.Helper()
+		raw := fmt.Sprintf("From: <sender@example.com>\r\nTo: <%s>\r\nSubject: %s\r\nMessage-ID: <%s@example.com>\r\nContent-Type: text/plain\r\n\r\n%s\r\n", to, id, id, body)
+		env := mailin.Envelope{RemoteIP: "1.2.3.4", Helo: "example.com", MailFrom: "sender@example.com", Recipients: []string{to}, SPFResult: "pass"}
+		if err := svc.Receive(ctx, env, strings.NewReader(raw)); err != nil {
+			t.Fatalf("deliver %s failed: %v", id, err)
+		}
+	}
+	deliver("a@pylin.cn", "m1", "body-one-unique")
+	deliver("a@pylin.cn", "m2", "body-two-unique")
+	deliver("a@pylin.cn", "m3", "body-three-unique")
+	deliver("b@pylin.cn", "m4", "body-four-unique")
+	deliver("a@pylin.cn", "m5-normal", "body-five-stay-inbox")
+
+	code, res = doReq(t, "GET", appSrv.URL+"/api/mail/messages?status=normal", adminTok, nil)
+	var listResp struct {
+		Items []store.MailboxItem `json:"items"`
+		Total int64               `json:"total"`
+	}
+	_ = json.Unmarshal(res.Data, &listResp)
+	if code != 200 || listResp.Total != 5 {
+		t.Fatalf("expected 5 inbox mails, got %d total=%d", code, listResp.Total)
+	}
+	bySubj := map[string]string{}
+	for _, it := range listResp.Items {
+		bySubj[it.Message.Subject] = it.MessageID
+	}
+
+	// 将 m1..m4 归档，m5-normal 留在收件箱
+	for _, subj := range []string{"m1", "m2", "m3", "m4"} {
+		if c, _ := doReq(t, "PATCH", appSrv.URL+"/api/mail/messages/"+bySubj[subj], adminTok, map[string]any{"status": "archived"}); c != 200 {
+			t.Fatalf("archive %s failed: %d", subj, c)
+		}
+	}
+
+	// 批量操作不应对收件箱普通邮件 (m5-normal) 生效；同时批量移回 m1 到收件箱
+	code, res = doReq(t, "POST", appSrv.URL+"/api/mail/messages/batch", adminTok, map[string]any{
+		"messageIds": []string{bySubj["m1"], bySubj["m5-normal"]},
+		"action":     "restore",
+	})
+	var batchWrap struct {
+		Updated int64 `json:"updated"`
+	}
+	_ = json.Unmarshal(res.Data, &batchWrap)
+	if code != 200 || batchWrap.Updated != 1 {
+		t.Fatalf("expected batch restore updated=1, code=%d resp=%+v", code, batchWrap)
+	}
+
+	// 批量删除 m2（同时传入 m5-normal 应被忽略，不删收件箱邮件）
+	code, res = doReq(t, "POST", appSrv.URL+"/api/mail/messages/batch", adminTok, map[string]any{
+		"messageIds": []string{bySubj["m2"], bySubj["m5-normal"]},
+		"action":     "release",
+	})
+	_ = json.Unmarshal(res.Data, &batchWrap)
+	if code != 200 || batchWrap.Updated != 1 {
+		t.Fatalf("expected batch release updated=1, code=%d resp=%+v", code, batchWrap)
+	}
+
+	// m2 应进入系统邮件回收站（而不是立刻删掉 mail_messages），底层正文对象受邮件回收站保护
+	code, res = doReq(t, "GET", appSrv.URL+"/api/admin/mail/trash", adminTok, nil)
+	var mailTrash struct {
+		Items      []store.SystemTrashedMail `json:"items"`
+		Total      int64                     `json:"total"`
+		TotalBytes int64                     `json:"totalBytes"`
+	}
+	_ = json.Unmarshal(res.Data, &mailTrash)
+	if code != 200 || mailTrash.Total != 1 || len(mailTrash.Items) != 1 || mailTrash.Items[0].Subject != "m2" {
+		t.Fatalf("expected m2 in system mail trash after batch release, code=%d resp=%+v", code, mailTrash)
+	}
+
+	// 按地址清空 a@pylin.cn 的已归档邮件 -> 仅清除 m3，保留 b@pylin.cn 的 m4
+	code, res = doReq(t, "POST", appSrv.URL+"/api/mail/messages/archived/clear", adminTok, map[string]any{
+		"address": "a@pylin.cn",
+	})
+	var clearWrap struct {
+		Cleared int64 `json:"cleared"`
+	}
+	_ = json.Unmarshal(res.Data, &clearWrap)
+	if code != 200 || clearWrap.Cleared != 1 {
+		t.Fatalf("expected address-scoped clear=1, code=%d resp=%+v", code, clearWrap)
+	}
+
+	// 清空剩余全部已归档邮件 -> 清除 m4
+	code, res = doReq(t, "POST", appSrv.URL+"/api/mail/messages/archived/clear", adminTok, nil)
+	_ = json.Unmarshal(res.Data, &clearWrap)
+	if code != 200 || clearWrap.Cleared != 1 {
+		t.Fatalf("expected full clear=1 (m4), code=%d resp=%+v", code, clearWrap)
+	}
+
+	// 验证最终状态：用户已归档=0，收件箱=2 (m1 + m5-normal)，系统邮件回收站=3 (m2 + m3 + m4)
+	code, res = doReq(t, "GET", appSrv.URL+"/api/mail/messages?status=archived", adminTok, nil)
+	_ = json.Unmarshal(res.Data, &listResp)
+	if code != 200 || listResp.Total != 0 {
+		t.Fatalf("expected 0 archived mails left, got %+v", listResp)
+	}
+	code, res = doReq(t, "GET", appSrv.URL+"/api/mail/messages?status=normal", adminTok, nil)
+	_ = json.Unmarshal(res.Data, &listResp)
+	if code != 200 || listResp.Total != 2 {
+		t.Fatalf("expected 2 normal inbox mails (m1 + m5-normal), got %+v", listResp)
+	}
+	code, res = doReq(t, "GET", appSrv.URL+"/api/admin/mail/trash", adminTok, nil)
+	_ = json.Unmarshal(res.Data, &mailTrash)
+	if code != 200 || mailTrash.Total != 3 || mailTrash.TotalBytes <= 0 {
+		t.Fatalf("expected 3 mails in system mail trash, got %+v", mailTrash)
+	}
+
+	// 管理员单条彻底删除 m2，再一键清空剩余 2 封（m3 + m4）
+	if c, r := doReq(t, "DELETE", appSrv.URL+"/api/admin/mail/trash/"+bySubj["m2"], adminTok, nil); c != 200 {
+		t.Fatalf("admin single mail trash purge failed: %d %+v", c, r.Error)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/mail/trash/purge-all", adminTok, nil)
+	var purgeAllMail service.AdminPurgeMailAllResult
+	_ = json.Unmarshal(res.Data, &purgeAllMail)
+	if code != 200 || purgeAllMail.Purged != 2 || purgeAllMail.PurgedFiles < 2 {
+		t.Fatalf("expected purge-all system mail trash=2, code=%d resp=%+v", code, purgeAllMail)
+	}
+	code, res = doReq(t, "GET", appSrv.URL+"/api/admin/mail/trash", adminTok, nil)
+	_ = json.Unmarshal(res.Data, &mailTrash)
+	if code != 200 || mailTrash.Total != 0 {
+		t.Fatalf("expected empty system mail trash after purge-all, got %+v", mailTrash)
+	}
+
+	// 验证定时任务自动彻底删除到期系统回收站邮件（system_purge_days = 0）
+	if c, r := doReq(t, "PUT", appSrv.URL+"/api/admin/settings", adminTok, map[string]string{
+		"archive.system_purge_days": "0",
+	}); c != 200 {
+		t.Fatalf("set system_purge_days=0 failed: %d %+v", c, r.Error)
+	}
+	deliver("a@pylin.cn", "m6-auto", "body-six-auto-purge")
+	code, res = doReq(t, "GET", appSrv.URL+"/api/mail/messages?status=normal&q=m6-auto", adminTok, nil)
+	_ = json.Unmarshal(res.Data, &listResp)
+	if len(listResp.Items) != 1 {
+		t.Fatalf("expected m6-auto in inbox, got %+v", listResp)
+	}
+	m6ID := listResp.Items[0].MessageID
+	_, _ = doReq(t, "PATCH", appSrv.URL+"/api/mail/messages/"+m6ID, adminTok, map[string]any{"status": "archived"})
+	_, _ = doReq(t, "POST", appSrv.URL+"/api/mail/messages/archived/clear", adminTok, nil)
+	svc.RunMaintenanceTick(ctx)
+	code, res = doReq(t, "GET", appSrv.URL+"/api/admin/mail/trash", adminTok, nil)
+	_ = json.Unmarshal(res.Data, &mailTrash)
+	if code != 200 || mailTrash.Total != 0 {
+		t.Fatalf("expected RunMaintenanceTick to auto-purge due system mail trash, got %+v", mailTrash)
+	}
+}

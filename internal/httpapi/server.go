@@ -121,6 +121,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/mail/messages", s.handleListMyMessages)
 	s.mux.HandleFunc("GET /api/mail/messages/{id}", s.handleGetMyMessageDetail)
 	s.mux.HandleFunc("PATCH /api/mail/messages/{id}", s.handleUpdateMyMessage)
+	s.mux.HandleFunc("POST /api/mail/messages/batch", s.handleBatchUpdateArchivedMail)
+	s.mux.HandleFunc("POST /api/mail/messages/archived/clear", s.handleClearArchivedMail)
 	s.mux.HandleFunc("POST /api/mail/messages/{id}/parts/{partId}/delivery", s.handleMailPartDelivery)
 	s.mux.HandleFunc("POST /api/mail/messages/{id}/parts/{partId}/save", s.handleMailPartSave)
 
@@ -168,6 +170,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/admin/mail/unbind-requests", s.handleAdminListUnbinds)
 	s.mux.HandleFunc("POST /api/admin/mail/unbind-requests/{id}/review", s.handleAdminReviewUnbind)
 	s.mux.HandleFunc("GET /api/admin/mail/inbound-logs", s.handleAdminListMailInboundLogs)
+	s.mux.HandleFunc("GET /api/admin/mail/trash", s.handleAdminListMailTrash)
+	s.mux.HandleFunc("DELETE /api/admin/mail/trash/{id}", s.handleAdminPurgeMailTrash)
+	s.mux.HandleFunc("POST /api/admin/mail/trash/purge-all", s.handleAdminPurgeAllMailTrash)
 	s.mux.HandleFunc("GET /api/admin/traffic/daily", s.handleAdminTrafficDaily)
 	s.mux.HandleFunc("GET /api/admin/traffic/logs", s.handleAdminTrafficLogs)
 	s.mux.HandleFunc("GET /api/admin/audit", s.handleAdminAuditLogs)

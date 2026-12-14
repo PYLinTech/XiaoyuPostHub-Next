@@ -87,6 +87,7 @@ function selectFilterAddress(address: string): void {
   if (selectedAddress.value === address) return
   selectedAddress.value = address
   savedListScrollTop.value = 0
+  clearChecked()
   clearSelection()
   void loadMessages(false)
 }
@@ -150,6 +151,7 @@ async function loadMessages(append = false): Promise<void> {
     if (!append) {
       savedListScrollTop.value = 0
     }
+    pruneCheckedToVisible()
     if (selectedId.value && !items.value.some((it) => it.messageId === selectedId.value)) {
       clearSelection()
     }
@@ -170,6 +172,7 @@ function switchTab(next: MailTab): void {
   tab.value = next
   if (next === 'archived') unreadOnly.value = false
   savedListScrollTop.value = 0
+  clearChecked()
   clearSelection()
   void loadMessages(false)
 }
@@ -188,6 +191,7 @@ function clearSearch(): void {
   searchInput.value = ''
   if (activeQuery.value) {
     activeQuery.value = ''
+    clearChecked()
     void loadMessages(false)
   }
 }
@@ -209,12 +213,14 @@ watch(searchInput, (val) => {
   if (!trimmed) {
     if (activeQuery.value) {
       activeQuery.value = ''
+      clearChecked()
       void loadMessages(false)
     }
     return
   }
   searchTimer = window.setTimeout(() => {
     activeQuery.value = trimmed
+    clearChecked()
     void loadMessages(false)
   }, 280)
 })
@@ -582,7 +588,7 @@ async function doPurge(): Promise<void> {
     await api.patch(`/api/mail/messages/${encodeURIComponent(target.messageId)}`, {
       status: 'released',
     })
-    toasts.success('已彻底删除邮件')
+    toasts.success('已彻底删除邮件', '邮箱空间已释放')
     purgeOpen.value = false
     purgeTarget.value = null
     if (selectedId.value === target.messageId) {
@@ -598,6 +604,189 @@ async function doPurge(): Promise<void> {
     toasts.error('删除失败', describeError(err))
   } finally {
     purgeBusy.value = false
+  }
+}
+
+// ---------------------------------------------------------------- 已归档批量选择与清空
+
+const checkedIds = ref<Set<string>>(new Set())
+const lastCheckedId = ref<string | null>(null)
+const batchRestoreBusy = ref(false)
+const batchPurgeOpen = ref(false)
+const batchPurgeBusy = ref(false)
+const clearArchivedOpen = ref(false)
+const clearArchivedBusy = ref(false)
+
+const checkedCount = computed(() => checkedIds.value.size)
+const allArchivedChecked = computed(
+  () => tab.value === 'archived' && items.value.length > 0 && checkedIds.value.size === items.value.length,
+)
+const someArchivedChecked = computed(
+  () => tab.value === 'archived' && checkedIds.value.size > 0 && checkedIds.value.size < items.value.length,
+)
+const anyArchiveBatchBusy = computed(
+  () => purgeBusy.value || batchRestoreBusy.value || batchPurgeBusy.value || clearArchivedBusy.value,
+)
+
+const clearArchivedMessage = computed(() => {
+  if (selectedAddress.value) {
+    return `确定清空「${selectedAddress.value}」下的全部已归档邮件吗？`
+  }
+  if (activeQuery.value) {
+    return '确定清空全部已归档邮件吗？（不仅限于当前搜索结果）'
+  }
+  return `确定清空全部 ${total.value} 封已归档邮件吗？`
+})
+
+function clearChecked(): void {
+  if (checkedIds.value.size > 0) {
+    checkedIds.value = new Set()
+  }
+  lastCheckedId.value = null
+}
+
+function pruneCheckedToVisible(): void {
+  if (tab.value !== 'archived' || checkedIds.value.size === 0) {
+    clearChecked()
+    return
+  }
+  const visible = new Set(items.value.map((it) => it.messageId))
+  const next = new Set<string>()
+  for (const id of checkedIds.value) {
+    if (visible.has(id)) next.add(id)
+  }
+  if (next.size !== checkedIds.value.size) {
+    checkedIds.value = next
+  }
+  if (lastCheckedId.value && !visible.has(lastCheckedId.value)) {
+    lastCheckedId.value = null
+  }
+}
+
+function toggleChecked(messageId: string, event?: MouseEvent): void {
+  if (tab.value !== 'archived' || anyArchiveBatchBusy.value) return
+  const next = new Set(checkedIds.value)
+  const shouldCheck = !next.has(messageId)
+
+  if (event?.shiftKey && lastCheckedId.value) {
+    const anchorIdx = items.value.findIndex((it) => it.messageId === lastCheckedId.value)
+    const curIdx = items.value.findIndex((it) => it.messageId === messageId)
+    if (anchorIdx >= 0 && curIdx >= 0) {
+      const [start, end] = anchorIdx < curIdx ? [anchorIdx, curIdx] : [curIdx, anchorIdx]
+      for (let i = start; i <= end; i += 1) {
+        const id = items.value[i].messageId
+        if (shouldCheck) next.add(id)
+        else next.delete(id)
+      }
+      checkedIds.value = next
+      lastCheckedId.value = messageId
+      return
+    }
+  }
+
+  if (shouldCheck) next.add(messageId)
+  else next.delete(messageId)
+  checkedIds.value = next
+  lastCheckedId.value = messageId
+}
+
+function toggleAllChecked(): void {
+  if (tab.value !== 'archived' || anyArchiveBatchBusy.value || items.value.length === 0) return
+  if (allArchivedChecked.value) {
+    clearChecked()
+  } else {
+    checkedIds.value = new Set(items.value.map((it) => it.messageId))
+    lastCheckedId.value = items.value[items.value.length - 1]?.messageId ?? null
+  }
+}
+
+async function doBatchRestore(): Promise<void> {
+  if (anyArchiveBatchBusy.value || checkedIds.value.size === 0) return
+  const ids = Array.from(checkedIds.value)
+  batchRestoreBusy.value = true
+  try {
+    const res = await api.post<{ updated: number }>('/api/mail/messages/batch', {
+      messageIds: ids,
+      action: 'restore',
+    })
+    const count = res?.updated ?? ids.length
+    if (selectedId.value && checkedIds.value.has(selectedId.value)) {
+      clearSelection()
+    }
+    clearChecked()
+    toasts.success(`已将 ${count} 封邮件移回收件箱`)
+    await Promise.all([loadMessages(false), mailStore.refreshUnreadCount()])
+  } catch (err) {
+    logError('mail.batch.restore', err)
+    toasts.error('批量移回收件箱失败', describeError(err))
+  } finally {
+    batchRestoreBusy.value = false
+  }
+}
+
+function openBatchPurgeConfirm(): void {
+  if (anyArchiveBatchBusy.value || checkedIds.value.size === 0) return
+  closeContextMenu()
+  batchPurgeOpen.value = true
+}
+
+async function doBatchPurge(): Promise<void> {
+  if (batchPurgeBusy.value || checkedIds.value.size === 0) return
+  const ids = Array.from(checkedIds.value)
+  batchPurgeBusy.value = true
+  try {
+    const res = await api.post<{ updated: number }>('/api/mail/messages/batch', {
+      messageIds: ids,
+      action: 'release',
+    })
+    const count = res?.updated ?? ids.length
+    batchPurgeOpen.value = false
+    if (selectedId.value && checkedIds.value.has(selectedId.value)) {
+      clearSelection()
+    }
+    clearChecked()
+    toasts.success(`已彻底删除 ${count} 封邮件`, '邮箱空间已释放')
+    await Promise.all([
+      loadMessages(false),
+      mailStore.refreshUnreadCount(),
+      session.refreshProfile().catch(() => undefined),
+    ])
+  } catch (err) {
+    logError('mail.batch.purge', err)
+    toasts.error('批量删除失败', describeError(err))
+  } finally {
+    batchPurgeBusy.value = false
+  }
+}
+
+function openClearArchivedConfirm(): void {
+  if (anyArchiveBatchBusy.value || total.value === 0) return
+  closeContextMenu()
+  clearArchivedOpen.value = true
+}
+
+async function doClearArchived(): Promise<void> {
+  if (clearArchivedBusy.value) return
+  clearArchivedBusy.value = true
+  try {
+    const res = await api.post<{ cleared: number }>('/api/mail/messages/archived/clear', {
+      address: selectedAddress.value || '',
+    })
+    const count = res?.cleared ?? 0
+    clearArchivedOpen.value = false
+    clearChecked()
+    clearSelection()
+    toasts.success(`已清空已归档邮件（共 ${count} 封）`, '邮箱空间已释放')
+    await Promise.all([
+      loadMessages(false),
+      mailStore.refreshUnreadCount(),
+      session.refreshProfile().catch(() => undefined),
+    ])
+  } catch (err) {
+    logError('mail.archived.clear', err)
+    toasts.error('清空已归档失败', describeError(err))
+  } finally {
+    clearArchivedBusy.value = false
   }
 }
 
@@ -751,8 +940,14 @@ function stepSelection(offset: 1 | -1): void {
 
 function onDocumentKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
-    addrFilterOpen.value = false
-    closeContextMenu()
+    if (addrFilterOpen.value || contextMenu.value) {
+      addrFilterOpen.value = false
+      closeContextMenu()
+      return
+    }
+    if (checkedCount.value > 0 && !batchPurgeOpen.value && !clearArchivedOpen.value) {
+      clearChecked()
+    }
     return
   }
   if (event.ctrlKey || event.metaKey || event.altKey) {
@@ -770,6 +965,8 @@ function onDocumentKeydown(event: KeyboardEvent): void {
     addressModalOpen.value ||
     saveModalOpen.value ||
     purgeOpen.value ||
+    batchPurgeOpen.value ||
+    clearArchivedOpen.value ||
     previewOpen.value ||
     hasOpenOverlay()
   ) {
@@ -934,7 +1131,59 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
         >
           <span>仅看未读</span>
         </button>
-        <span class="mail-subbar__total">共 {{ total }} 封</span>
+
+        <template v-else-if="checkedCount > 0">
+          <div class="mail-batch-bar">
+            <span class="mail-batch-pill">
+              <span>已选 {{ checkedCount }} 封</span>
+              <button
+                type="button"
+                class="mail-batch-pill__clear"
+                title="取消选择"
+                aria-label="取消选择"
+                :disabled="anyArchiveBatchBusy"
+                @click="clearChecked"
+              >
+                <AppIcon name="close" :size="12" />
+              </button>
+            </span>
+            <AppButton
+              size="sm"
+              icon="ri-inbox-unarchive-line"
+              :loading="batchRestoreBusy"
+              :disabled="anyArchiveBatchBusy"
+              @click="doBatchRestore"
+            >
+              移回收件箱
+            </AppButton>
+            <AppButton
+              size="sm"
+              variant="danger"
+              icon="trash"
+              :loading="batchPurgeBusy"
+              :disabled="anyArchiveBatchBusy"
+              @click="openBatchPurgeConfirm"
+            >
+              彻底删除
+            </AppButton>
+          </div>
+        </template>
+
+        <template v-else>
+          <span class="mail-subbar__total">共 {{ total }} 封</span>
+          <AppButton
+            size="sm"
+            variant="danger"
+            icon="trash"
+            :disabled="total === 0 || anyArchiveBatchBusy"
+            :loading="clearArchivedBusy"
+            @click="openClearArchivedConfirm"
+          >
+            清空已归档
+          </AppButton>
+        </template>
+
+        <span v-if="tab !== 'archived'" class="mail-subbar__total">共 {{ total }} 封</span>
       </div>
     </div>
 
@@ -973,12 +1222,64 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
           </div>
 
           <template v-else>
+            <div v-if="tab === 'archived'" class="mail-selectbar">
+              <label class="mail-selectbar__all">
+                <span
+                  class="mcheck"
+                  :class="{
+                    'mcheck--checked': allArchivedChecked,
+                    'mcheck--indeterminate': someArchivedChecked,
+                    'mcheck--disabled': anyArchiveBatchBusy,
+                  }"
+                >
+                  <input
+                    type="checkbox"
+                    class="mcheck__native"
+                    :checked="allArchivedChecked"
+                    :indeterminate.prop="someArchivedChecked"
+                    :disabled="anyArchiveBatchBusy"
+                    aria-label="全选当前已加载的已归档邮件"
+                    @change="toggleAllChecked"
+                  />
+                  <AppIcon
+                    v-if="allArchivedChecked"
+                    name="check"
+                    :size="11"
+                    class="mcheck__icon"
+                  />
+                  <span v-else-if="someArchivedChecked" class="mcheck__dash" />
+                </span>
+                <span class="mail-selectbar__label">
+                  {{
+                    checkedCount > 0
+                      ? `已选 ${checkedCount} / ${items.length} 封`
+                      : items.length < total
+                        ? `全选已加载 (${items.length})`
+                        : '全选'
+                  }}
+                </span>
+              </label>
+
+              <button
+                v-if="checkedCount > 0"
+                type="button"
+                class="mail-selectbar__cancel"
+                :disabled="anyArchiveBatchBusy"
+                @click="clearChecked"
+              >
+                取消选择
+              </button>
+              <span v-else class="mail-selectbar__hint">Shift 可连选</span>
+            </div>
+
             <div
               v-for="item in items"
               :key="item.messageId"
               class="mrow"
               :class="{
                 'mrow--active': selectedId === item.messageId,
+                'mrow--archived': tab === 'archived',
+                'mrow--checked': tab === 'archived' && checkedIds.has(item.messageId),
                 'mrow--unread': !item.isRead,
               }"
               tabindex="0"
@@ -987,7 +1288,43 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
               @keydown.space.self.prevent="selectMessage(item)"
               @contextmenu="onRowContextMenu(item, $event)"
             >
-              <span class="mrow__avatar" :class="senderTone(item)" aria-hidden="true">
+              <span
+                v-if="tab === 'archived'"
+                class="mrow__check"
+                title="勾选（按住 Shift 可区间连选）"
+                @click.stop="toggleChecked(item.messageId, $event)"
+              >
+                <span
+                  class="mcheck"
+                  :class="{
+                    'mcheck--checked': checkedIds.has(item.messageId),
+                    'mcheck--disabled': anyArchiveBatchBusy,
+                  }"
+                >
+                  <input
+                    type="checkbox"
+                    class="mcheck__native"
+                    :checked="checkedIds.has(item.messageId)"
+                    :disabled="anyArchiveBatchBusy"
+                    :aria-label="`选择邮件 ${item.message.subject || '(无主题)'}`"
+                    @click.prevent
+                    @keydown.space.stop.prevent="toggleChecked(item.messageId)"
+                  />
+                  <AppIcon
+                    v-if="checkedIds.has(item.messageId)"
+                    name="check"
+                    :size="11"
+                    class="mcheck__icon"
+                  />
+                </span>
+              </span>
+
+              <span
+                v-else
+                class="mrow__avatar"
+                :class="senderTone(item)"
+                aria-hidden="true"
+              >
                 {{ senderInitial(item) }}
               </span>
 
@@ -1495,12 +1832,38 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
       :open="purgeOpen"
       title="彻底删除邮件"
       :message="`确定彻底删除「${purgeTarget?.message.subject || '(无主题)'}」吗？`"
-      detail="删除后无法从归档恢复。"
-      confirm-text="彻底删除邮件"
+      detail="删除后无法还原，对应邮箱空间将立即释放。"
+      confirm-text="彻底删除"
       danger
       :busy="purgeBusy"
       @close="purgeOpen = false"
       @confirm="doPurge"
+    />
+
+    <!-- 批量删除确认 -->
+    <ConfirmDialog
+      :open="batchPurgeOpen"
+      title="批量删除邮件"
+      :message="`确定彻底删除选中的 ${checkedCount} 封已归档邮件吗？`"
+      detail="删除后无法还原，占用的邮箱空间将立即释放。"
+      confirm-text="彻底删除"
+      danger
+      :busy="batchPurgeBusy"
+      @close="batchPurgeOpen = false"
+      @confirm="doBatchPurge"
+    />
+
+    <!-- 清空已归档确认 -->
+    <ConfirmDialog
+      :open="clearArchivedOpen"
+      title="清空已归档"
+      :message="clearArchivedMessage"
+      detail="清空后无法还原，占用的邮箱空间将立即释放。"
+      confirm-text="清空已归档"
+      danger
+      :busy="clearArchivedBusy"
+      @close="clearArchivedOpen = false"
+      @confirm="doClearArchived"
     />
 
     <FilePreviewModal
@@ -1742,7 +2105,48 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
 .mail-subbar__right {
   display: flex;
   align-items: center;
-  gap: var(--sp-3);
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  padding: 5px 0;
+}
+
+.mail-batch-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mail-batch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 6px 0 10px;
+  border-radius: var(--r-pill);
+  background: var(--c-accent-weak);
+  color: var(--c-accent);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mail-batch-pill__clear {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--c-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.mail-batch-pill__clear:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--c-accent) 18%, transparent);
 }
 
 .mail-filter-chip {
@@ -1834,6 +2238,118 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
   color: var(--c-text);
 }
 
+.mail-selectbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 36px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-4);
+  border-left: 3px solid transparent;
+  border-bottom: 1px solid var(--c-border-line);
+  background: var(--c-surface-2);
+}
+
+.mail-selectbar__all {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  cursor: pointer;
+  user-select: none;
+}
+
+.mail-selectbar__label {
+  font-size: var(--fs-xs);
+  font-weight: 550;
+  color: var(--c-text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mail-selectbar__hint {
+  font-size: 11px;
+  color: var(--c-text-faint);
+  white-space: nowrap;
+}
+
+.mail-selectbar__cancel {
+  border: 0;
+  padding: 2px 6px;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--c-accent);
+  font-size: var(--fs-xs);
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mail-selectbar__cancel:hover:not(:disabled) {
+  background: var(--c-hover);
+}
+
+.mcheck {
+  position: relative;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 4px;
+  border: 1.5px solid var(--c-border-strong);
+  background: var(--c-surface);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.mcheck:hover:not(.mcheck--disabled) {
+  border-color: var(--c-accent);
+}
+
+.mcheck:has(.mcheck__native:focus-visible) {
+  outline: 2px solid color-mix(in srgb, var(--c-accent) 45%, transparent);
+  outline-offset: 1px;
+}
+
+.mcheck--checked,
+.mcheck--indeterminate {
+  border-color: var(--c-accent);
+  background: var(--c-accent);
+}
+
+.mcheck--disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.mcheck__native {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.mcheck__icon {
+  pointer-events: none;
+}
+
+.mcheck__dash {
+  width: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background: #fff;
+  pointer-events: none;
+}
+
 .mrow {
   padding: 13px var(--sp-4);
   border-bottom: 1px solid var(--c-border-line);
@@ -1844,7 +2360,26 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
   gap: var(--sp-3);
   cursor: pointer;
   user-select: none;
-  transition: background-color 0.1s ease;
+  transition: background-color 0.1s ease, border-color 0.1s ease;
+}
+
+.mrow--archived {
+  gap: 10px;
+}
+
+.mrow__check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  padding-top: 2px;
+  flex: none;
+  cursor: pointer;
+}
+
+.mrow--checked:not(.mrow--active) {
+  background: color-mix(in srgb, var(--c-accent) 7%, var(--c-surface));
+  border-left-color: color-mix(in srgb, var(--c-accent) 45%, transparent);
 }
 
 .mrow__avatar {
@@ -2627,7 +3162,8 @@ const readerScroll = useOverlayScroll(readerEl, 'y')
     padding: 0 var(--sp-2);
   }
 
-  .mail-subbar__total {
+  .mail-subbar__total,
+  .mail-selectbar__hint {
     display: none;
   }
 }
