@@ -63,11 +63,18 @@ const (
 	API
 )
 
+// AdminAll 是全部后台管理中心权限位的并集。
+//
+// 后台管理权限与普通业务能力（上传/下载/直链/API/邮箱/免配额等）严格分离：
+// - 系统管理员组（admin）始终锁定持有全部 AdminAll，防止误操作自锁；业务能力可按需开关。
+// - 访客组（guest）禁止持有任何 AdminAll。
+// - 非顶层委托管理员编辑下级组时，业务能力不限制，仅 AdminAll 不可超出自身已有管理权限。
+const AdminAll Bit = AdminFiles | AdminUsers | AdminGroups | AdminAnnouncements |
+	AdminInvites | AdminStorage | AdminSystem | AdminAudit | AdminMail | AdminUnbind
+
 // All 是全部已定义权限的并集。
 const All Bit = Upload | Download | Preview | Share | Pickup | ManageOwnNodes |
-	BypassQuota | AdminFiles | AdminUsers | AdminGroups | AdminAnnouncements |
-	AdminInvites | AdminStorage | AdminSystem | AdminAudit |
-	MailAccess | AdminMail | AdminUnbind | DirectLink | API
+	BypassQuota | AdminAll | MailAccess | DirectLink | API
 
 // Has 判断掩码中是否包含指定权限。
 func Has(mask int64, bit Bit) bool {
@@ -83,6 +90,18 @@ func Of(bits ...Bit) int64 {
 	return mask
 }
 
+// AdminBits 提取掩码中的后台管理权限部分。
+func AdminBits(mask int64) int64 {
+	return mask & int64(AdminAll)
+}
+
+// CanGrantAdminPerms 判断操作者是否可以授予或管理包含 targetMask 中后台管理权限的目标。
+// 普通业务能力权限不参与此校验。
+func CanGrantAdminPerms(actorMask, targetMask int64) bool {
+	req := AdminBits(targetMask)
+	return (AdminBits(actorMask) & req) == req
+}
+
 // 预设组的名称（也是 user_groups 主键）。这三个组不可删除、不可改名。
 const (
 	// GroupGuest 是访客组。访客没有账号，"属于访客组"由"无有效会话"隐式推出。
@@ -91,6 +110,20 @@ const (
 	GroupNormal = "normal"
 	// GroupAdmin 是管理员组。
 	GroupAdmin = "admin"
+)
+
+// 用户组级别边界（复用 user_groups.priority，数值越大级别越高）。
+const (
+	// LevelGuest 访客组固定级别（最低）。
+	LevelGuest = 0
+	// LevelMinCustom 普通组与自定义组的最低允许级别。
+	LevelMinCustom = 1
+	// LevelNormal 默认普通用户组级别。
+	LevelNormal = 100
+	// LevelMaxCustom 普通组与自定义组的最高允许级别（严格低于 admin）。
+	LevelMaxCustom = 999
+	// LevelAdmin 系统管理员组固定级别（唯一最高）。
+	LevelAdmin = 1000
 )
 
 // IsBuiltinGroup 判断给定组名是否为不可删除、不可改名的系统预设用户组。
@@ -113,26 +146,27 @@ type BuiltinGroup struct {
 
 // BuiltinGroups 返回预设组及其默认权限。
 //
-// Permissions 只是初始值：预设组的约束是"不可删除、不可改名"，权限仍可被管理员调整。
+// Permissions 只是初始值：预设组不可删除、不可改名；其中 admin 锁定最高级别与全部后台管理权限，
+// guest 锁定最低级别且禁止授予后台管理权限。
 func BuiltinGroups() []BuiltinGroup {
 	return []BuiltinGroup{
 		{
 			Name:        GroupGuest,
 			DisplayName: "访客",
 			Permissions: Of(Download, Preview),
-			Priority:    0,
+			Priority:    LevelGuest,
 		},
 		{
 			Name:        GroupNormal,
 			DisplayName: "普通用户",
 			Permissions: Of(Upload, Download, Preview, Share, Pickup, DirectLink, ManageOwnNodes, MailAccess),
-			Priority:    100,
+			Priority:    LevelNormal,
 		},
 		{
 			Name:        GroupAdmin,
 			DisplayName: "管理员",
 			Permissions: int64(All),
-			Priority:    1000,
+			Priority:    LevelAdmin,
 		},
 	}
 }

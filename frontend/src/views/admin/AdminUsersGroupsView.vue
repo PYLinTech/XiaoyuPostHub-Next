@@ -20,9 +20,18 @@ import { useContextMenu } from '@/composables/useContextMenu'
 import { createRequestGate, describeError, logError } from '@/lib/async'
 import { validateAccount, validatePassword } from '@/lib/credentials'
 import { formatBytes, formatRelative } from '@/lib/format'
-import { pickDefaultGroupName } from '@/lib/groups'
+import {
+  ADMIN_PERM_MASK,
+  canManageGroup,
+  canManageUser,
+  GroupLevel,
+  isAdminPermBit,
+  isBuiltinGroup,
+  pickDefaultGroupName,
+  type GroupActorContext,
+} from '@/lib/groups'
 import { useOverlayScroll } from '@/lib/overlayScroll'
-import { useSession } from '@/stores/session'
+import { refreshProfile, useSession } from '@/stores/session'
 import { toggleDrawer } from '@/stores/shell'
 import { useToasts } from '@/stores/toast'
 
@@ -35,7 +44,7 @@ const PERM_GROUPS = [
       { bit: Perm.Upload, label: '上传文件' },
       { bit: Perm.Download, label: '下载文件' },
       { bit: Perm.Preview, label: '在线预览' },
-      { bit: Perm.ManageOwnNodes, label: '管理目录与归档' },
+      { bit: Perm.ManageOwnNodes, label: '管理目录与回收站' },
       { bit: Perm.Share, label: '创建分享' },
       { bit: Perm.Pickup, label: '使用/签发取件码' },
       { bit: Perm.DirectLink, label: '创建直链' },
@@ -50,7 +59,7 @@ const PERM_GROUPS = [
   {
     title: '管理中心权限',
     items: [
-      { bit: Perm.AdminFiles, label: '文件池与归档' },
+      { bit: Perm.AdminFiles, label: '文件池与回收站' },
       { bit: Perm.AdminUsers, label: '用户管理' },
       { bit: Perm.AdminGroups, label: '用户组管理' },
       { bit: Perm.AdminStorage, label: '存储池管理' },
@@ -124,10 +133,47 @@ const groups = ref<GroupWithQuotas[]>([])
 const groupsLoading = ref(false)
 const storagePools = ref<StoragePoolView[]>([])
 
+const actorCtx = computed<GroupActorContext>(() => ({
+  id: session.state.user?.id,
+  groupName: session.state.user?.groupName,
+  groupPriority:
+    session.state.user?.groupPriority ??
+    (session.state.user?.groupName === 'admin' ? GroupLevel.Admin : 0),
+  permissions: session.state.permissions,
+}))
+
+const isTopAdmin = computed(() => session.state.user?.groupName === 'admin')
+
+const maxEditableGroupLevel = computed(() =>
+  isTopAdmin.value ? GroupLevel.MaxCustom : Math.max(0, (actorCtx.value.groupPriority ?? 0) - 1),
+)
+
+const canCreateGroup = computed(() => maxEditableGroupLevel.value >= GroupLevel.MinCustom)
+
+function canEditGroup(g: GroupWithQuotas): boolean {
+  return canManageGroup(actorCtx.value, g)
+}
+
+function canDeleteGroup(g: GroupWithQuotas): boolean {
+  return !isBuiltinGroup(g.Name) && canManageGroup(actorCtx.value, g)
+}
+
+function canEditUser(u: PublicUserView): boolean {
+  return canManageUser(actorCtx.value, u)
+}
+
+function isSelfUser(u: PublicUserView): boolean {
+  return session.state.user?.id !== undefined && u.id === session.state.user.id
+}
+
+const assignableGroups = computed(() =>
+  groups.value.filter((g) => g.Name !== 'guest' && canManageGroup(actorCtx.value, g)),
+)
+
 const groupOptions = computed<SelectOption[]>(() =>
-  groups.value.map((g) => ({
+  assignableGroups.value.map((g) => ({
     value: g.Name,
-    label: `${g.DisplayName || g.Name} (${g.Name})`,
+    label: `${g.DisplayName || g.Name} (${g.Name} · Lv.${g.Priority})`,
   })),
 )
 
@@ -231,7 +277,7 @@ function openCreateUser(): void {
   createUserForm.account = ''
   createUserForm.password = ''
   createUserForm.displayName = ''
-  createUserForm.groupName = pickDefaultGroupName(groups.value)
+  createUserForm.groupName = pickDefaultGroupName(assignableGroups.value)
   createUserOpen.value = true
 }
 
@@ -273,8 +319,12 @@ const editUserForm = reactive({
   password: '',
 })
 
+const isEditingSelf = computed(
+  () => editingUser.value !== null && isSelfUser(editingUser.value),
+)
+
 function openEditUser(u: PublicUserView): void {
-  if (editUserBusy.value) return
+  if (editUserBusy.value || !canEditUser(u)) return
   closeUserMenu()
   editingUser.value = u
   editUserForm.displayName = u.displayName || ''
@@ -296,8 +346,10 @@ async function submitEditUser(): Promise<void> {
   }
   const body: Record<string, unknown> = {
     displayName: editUserForm.displayName.trim(),
-    groupName: editUserForm.groupName,
-    status: Number.parseInt(editUserForm.status, 10),
+  }
+  if (!isEditingSelf.value) {
+    body.groupName = editUserForm.groupName
+    body.status = Number.parseInt(editUserForm.status, 10)
   }
   if (editUserForm.password) {
     body.password = editUserForm.password
@@ -308,6 +360,9 @@ async function submitEditUser(): Promise<void> {
     editUserOpen.value = false
     toasts.success('用户信息已保存')
     void loadUsers()
+    if (isSelfUser(u)) {
+      void refreshProfile()
+    }
   } catch (err) {
     logError('admin.users.update', err)
     toasts.error('更新用户失败', describeError(err))
@@ -321,7 +376,7 @@ const userStatusTarget = ref<PublicUserView | null>(null)
 const userStatusBusy = ref(false)
 
 function toggleUserStatus(u: PublicUserView): void {
-  if (userStatusBusy.value) return
+  if (userStatusBusy.value || !canEditUser(u) || isSelfUser(u)) return
   closeUserMenu()
   userStatusTarget.value = u
   userStatusOpen.value = true
@@ -357,6 +412,7 @@ const {
 } = useContextMenu<{ item: PublicUserView; x: number; y: number }>()
 
 function openUserBtnMenu(item: PublicUserView, event: MouseEvent): void {
+  if (!canEditUser(item)) return
   if (userMenu.value?.item.id === item.id) {
     closeUserMenu()
     return
@@ -365,6 +421,7 @@ function openUserBtnMenu(item: PublicUserView, event: MouseEvent): void {
 }
 
 function onUserContextMenu(item: PublicUserView, event: MouseEvent): void {
+  if (!canEditUser(item)) return
   openMenuAtEvent(event, ({ x, y }) => ({ item, x, y }))
 }
 
@@ -383,7 +440,7 @@ interface QuotaFieldState {
 const groupForm = reactive({
   name: '',
   displayName: '',
-  priority: 10,
+  priority: GroupLevel.Normal as number,
   defaultStorageId: '',
   permissions: 0,
   quotas: {
@@ -394,13 +451,50 @@ const groupForm = reactive({
   },
 })
 
+const isEditingAdminGroup = computed(() => editingGroupName.value === 'admin')
+const isEditingGuestGroup = computed(() => editingGroupName.value === 'guest')
+const groupLevelDisabled = computed(
+  () => groupSaveBusy.value || isEditingAdminGroup.value || isEditingGuestGroup.value,
+)
+const groupLevelMin = computed(() => {
+  if (isEditingGuestGroup.value) return GroupLevel.Guest
+  if (isEditingAdminGroup.value) return GroupLevel.Admin
+  return GroupLevel.MinCustom
+})
+const groupLevelMax = computed(() => {
+  if (isEditingAdminGroup.value) return GroupLevel.Admin
+  if (isEditingGuestGroup.value) return GroupLevel.Guest
+  return maxEditableGroupLevel.value
+})
+const groupLevelHint = computed(() => {
+  if (isEditingAdminGroup.value) {
+    return `固定最高级别（${GroupLevel.Admin}），不可调整`
+  }
+  if (isEditingGuestGroup.value) {
+    return `固定最低级别（${GroupLevel.Guest}），不可调整`
+  }
+  return `数值越大级别越高，范围 ${GroupLevel.MinCustom}～${maxEditableGroupLevel.value}`
+})
+const adminPermSectionHint = computed(() => {
+  if (isEditingAdminGroup.value) {
+    return '系统管理员不可取消管理权限'
+  }
+  if (isEditingGuestGroup.value) {
+    return '访客不可开启管理权限'
+  }
+  if (!isTopAdmin.value) {
+    return '仅可分配自身已有的管理权限'
+  }
+  return ''
+})
+
 function openCreateGroup(): void {
-  if (groupSaveBusy.value) return
+  if (groupSaveBusy.value || !canCreateGroup.value) return
   editingGroupName.value = null
   editingPermExt.value = ''
   groupForm.name = ''
   groupForm.displayName = ''
-  groupForm.priority = 10
+  groupForm.priority = Math.min(GroupLevel.Normal, maxEditableGroupLevel.value)
   groupForm.defaultStorageId = ''
   groupForm.permissions =
     Perm.Upload | Perm.Download | Perm.Preview | Perm.ManageOwnNodes | Perm.Share | Perm.Pickup
@@ -412,14 +506,24 @@ function openCreateGroup(): void {
 }
 
 function openEditGroup(g: GroupWithQuotas): void {
-  if (groupSaveBusy.value) return
+  if (groupSaveBusy.value || !canEditGroup(g)) return
   editingGroupName.value = g.Name
   editingPermExt.value = g.PermissionExt || ''
   groupForm.name = g.Name
   groupForm.displayName = g.DisplayName
-  groupForm.priority = g.Priority ?? 0
+  groupForm.priority =
+    g.Name === 'admin'
+      ? GroupLevel.Admin
+      : g.Name === 'guest'
+        ? GroupLevel.Guest
+        : Math.max(GroupLevel.MinCustom, g.Priority ?? GroupLevel.Normal)
   groupForm.defaultStorageId = g.DefaultStorageID || ''
-  groupForm.permissions = g.Permissions
+  groupForm.permissions =
+    g.Name === 'admin'
+      ? g.Permissions | ADMIN_PERM_MASK
+      : g.Name === 'guest'
+        ? g.Permissions & ~ADMIN_PERM_MASK
+        : g.Permissions
   for (const m of QUOTA_METRICS) {
     const decoded = decodeQuotaBytes(g.quotas?.[m.key])
     groupForm.quotas[m.key].unit = decoded.unit
@@ -432,7 +536,26 @@ function hasPermBit(bit: number): boolean {
   return (groupForm.permissions & bit) === bit
 }
 
+function isPermDisabled(bit: number): boolean {
+  if (groupSaveBusy.value) return true
+  if (!isAdminPermBit(bit)) return false
+  if (isEditingAdminGroup.value || isEditingGuestGroup.value) return true
+  if (!isTopAdmin.value && (session.state.permissions & bit) !== bit) return true
+  return false
+}
+
+function permDisabledReason(bit: number): string | undefined {
+  if (!isAdminPermBit(bit)) return undefined
+  if (isEditingAdminGroup.value) return '系统管理员不可取消管理权限'
+  if (isEditingGuestGroup.value) return '访客不可开启管理权限'
+  if (!isTopAdmin.value && (session.state.permissions & bit) !== bit) {
+    return '你当前没有此项管理权限'
+  }
+  return undefined
+}
+
 function togglePermBit(bit: number): void {
+  if (isPermDisabled(bit)) return
   groupForm.permissions ^= bit
 }
 
@@ -441,6 +564,11 @@ async function submitGroup(): Promise<void> {
   const gName = (editingGroupName.value ?? groupForm.name).trim()
   if (!gName) {
     toasts.error('请输入用户组标识')
+    return
+  }
+  const priority = Number.isFinite(groupForm.priority) ? Math.floor(groupForm.priority) : Number.NaN
+  if (!Number.isFinite(priority) || priority < groupLevelMin.value || priority > groupLevelMax.value) {
+    toasts.error(`用户组级别需在 ${groupLevelMin.value}～${groupLevelMax.value} 之间`)
     return
   }
   const quotas: Record<string, number | null> = {}
@@ -465,13 +593,16 @@ async function submitGroup(): Promise<void> {
       DisplayName: groupForm.displayName.trim() || gName,
       Permissions: groupForm.permissions,
       PermissionExt: editingPermExt.value,
-      Priority: Number.isFinite(groupForm.priority) ? Math.floor(groupForm.priority) : 0,
+      Priority: priority,
       DefaultStorageID: groupForm.defaultStorageId,
       quotas,
     })
     groupModalOpen.value = false
     toasts.success('用户组配置已保存')
     void loadGroupsAndStorages()
+    if (gName === session.state.user?.groupName) {
+      void refreshProfile()
+    }
   } catch (err) {
     logError('admin.groups.save', err)
     toasts.error('保存用户组失败', describeError(err))
@@ -485,7 +616,7 @@ const deleteGroupTarget = ref<GroupWithQuotas | null>(null)
 const deleteGroupBusy = ref(false)
 
 function openDeleteGroup(g: GroupWithQuotas): void {
-  if (deleteGroupBusy.value) return
+  if (deleteGroupBusy.value || !canDeleteGroup(g)) return
   deleteGroupTarget.value = g
   deleteGroupOpen.value = true
 }
@@ -582,6 +713,8 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
           size="sm"
           variant="primary"
           icon="plus"
+          :disabled="!canCreateGroup"
+          :title="canCreateGroup ? undefined : '当前组级别已为最低，无法新建下级用户组'"
           @click="openCreateGroup"
         >
           新建用户组
@@ -652,8 +785,8 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
             <div
               v-for="u in users"
               :key="u.id"
-              class="ac-trow ac-trow--click u-grid"
-              :class="{ 'ac-trow--menu': userMenu?.item.id === u.id }"
+              class="ac-trow u-grid"
+              :class="{ 'ac-trow--click': canEditUser(u), 'ac-trow--menu': userMenu?.item.id === u.id }"
               @click="openEditUser(u)"
               @contextmenu="onUserContextMenu(u, $event)"
             >
@@ -686,7 +819,8 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
                 <button
                   type="button"
                   class="ac-row-btn"
-                  title="编辑用户"
+                  :disabled="!canEditUser(u)"
+                  :title="canEditUser(u) ? '编辑用户' : '无权操作同级或更高级别的用户'"
                   aria-label="编辑用户"
                   @click="openEditUser(u)"
                 >
@@ -695,7 +829,8 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
                 <button
                   type="button"
                   class="ac-row-btn umenu-trigger"
-                  title="更多"
+                  :disabled="!canEditUser(u)"
+                  :title="canEditUser(u) ? '更多' : '无权操作同级或更高级别的用户'"
                   aria-label="更多操作"
                   @click="openUserBtnMenu(u, $event)"
                 >
@@ -714,21 +849,26 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
           </div>
           <div v-else class="ac-table">
             <div class="ac-thead g-grid">
-              <span>组名称与标识</span>
-              <span class="g-col-prio">优先级</span>
+              <span>用户组</span>
+              <span class="g-col-prio">级别</span>
               <span class="g-col-stg">默认存储池</span>
-              <span class="g-col-quota">配额摘要（网盘 / 邮件 · 日 / 月流量）</span>
+              <span class="g-col-quota">配额（网盘 / 邮件 · 日 / 月流量）</span>
               <span class="ac-cell ac-cell--right" aria-hidden="true" />
             </div>
 
             <div
               v-for="g in groups"
               :key="g.Name"
-              class="ac-trow ac-trow--click g-grid"
+              class="ac-trow g-grid"
+              :class="{ 'ac-trow--click': canEditGroup(g) }"
               @click="openEditGroup(g)"
             >
               <div class="ac-cell g-main">
-                <strong class="truncate">{{ g.DisplayName || g.Name }}</strong>
+                <div class="g-name-row">
+                  <strong class="truncate">{{ g.DisplayName || g.Name }}</strong>
+                  <span v-if="g.Name === 'admin'" class="badge badge--accent">最高</span>
+                  <span v-else-if="isBuiltinGroup(g.Name)" class="badge">预设</span>
+                </div>
                 <code class="mono u-sub">{{ g.Name }}</code>
               </div>
               <div class="ac-cell g-col-prio mono u-num">{{ g.Priority }}</div>
@@ -747,7 +887,8 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
                 <button
                   type="button"
                   class="ac-row-btn"
-                  title="编辑用户组"
+                  :disabled="!canEditGroup(g)"
+                  :title="canEditGroup(g) ? '编辑用户组' : '无权编辑同级或更高级别的用户组'"
                   @click="openEditGroup(g)"
                 >
                   <AppIcon name="edit" :size="15" />
@@ -755,7 +896,14 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
                 <button
                   type="button"
                   class="ac-row-btn ac-row-btn--danger"
-                  title="删除用户组"
+                  :disabled="!canDeleteGroup(g)"
+                  :title="
+                    isBuiltinGroup(g.Name)
+                      ? '预设用户组不可删除'
+                      : canDeleteGroup(g)
+                        ? '删除用户组'
+                        : '无权删除同级或更高级别的用户组'
+                  "
                   @click="openDeleteGroup(g)"
                 >
                   <AppIcon name="trash" :size="15" />
@@ -809,6 +957,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
           <span>编辑用户</span>
         </button>
         <button
+          v-if="!isSelfUser(userMenu.item)"
           type="button"
           class="ac-menu__item"
           :class="{ 'ac-menu__item--danger': userMenu.item.status === 1 }"
@@ -905,12 +1054,15 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
             :disabled="editUserBusy"
           />
         </FormField>
-        <FormField label="用户组">
+        <FormField
+          label="用户组"
+          :hint="isEditingSelf ? '不可修改当前登录账号的用户组' : ''"
+        >
           <AppSelect
             v-if="groupOptions.length > 0"
             v-model="editUserForm.groupName"
             :options="groupOptions"
-            :disabled="editUserBusy"
+            :disabled="editUserBusy || isEditingSelf"
           />
           <input
             v-else
@@ -918,14 +1070,17 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
             type="text"
             class="input mono ac-input"
             placeholder="输入用户组标识"
-            :disabled="editUserBusy"
+            :disabled="editUserBusy || isEditingSelf"
           />
         </FormField>
-        <FormField label="账号状态">
+        <FormField
+          label="账号状态"
+          :hint="isEditingSelf ? '不可禁用当前登录的账号' : ''"
+        >
           <AppSelect
             v-model="editUserForm.status"
             :options="userStatusOptions"
-            :disabled="editUserBusy"
+            :disabled="editUserBusy || isEditingSelf"
           />
         </FormField>
         <FormField label="重置密码（留空不改）">
@@ -956,12 +1111,12 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
     >
       <form id="admin-group-form" class="stack" @submit.prevent="submitGroup">
         <div class="ac-form-grid">
-          <FormField label="组标识 (Name)" required>
+          <FormField label="用户组标识" required>
             <input
               v-model="groupForm.name"
               type="text"
               class="input mono ac-input"
-              placeholder="输入组标识"
+              placeholder="例如 vip、svip"
               :disabled="groupSaveBusy || editingGroupName !== null"
             />
           </FormField>
@@ -984,8 +1139,13 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
               :disabled="groupSaveBusy"
             />
           </FormField>
-          <FormField label="优先级">
-            <NumberStepperInput v-model="groupForm.priority" :min="0" :disabled="groupSaveBusy" />
+          <FormField label="级别" :hint="groupLevelHint">
+            <NumberStepperInput
+              v-model="groupForm.priority"
+              :min="groupLevelMin"
+              :max="groupLevelMax"
+              :disabled="groupLevelDisabled"
+            />
           </FormField>
         </div>
 
@@ -1002,7 +1162,15 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
         </div>
 
         <div v-for="pg in PERM_GROUPS" :key="pg.title" class="ug-perm-group">
-          <div class="ug-perm-title">{{ pg.title }}</div>
+          <div class="ug-perm-title">
+            <span>{{ pg.title }}</span>
+            <span
+              v-if="pg.title === '管理中心权限' && adminPermSectionHint"
+              class="ug-perm-hint"
+            >
+              {{ adminPermSectionHint }}
+            </span>
+          </div>
           <div class="ug-perm-grid">
             <button
               v-for="item in pg.items"
@@ -1010,7 +1178,8 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
               type="button"
               class="ug-perm"
               :class="{ 'ug-perm--on': hasPermBit(item.bit) }"
-              :disabled="groupSaveBusy"
+              :disabled="isPermDisabled(item.bit)"
+              :title="permDisabledReason(item.bit)"
               @click="togglePermBit(item.bit)"
             >
               <span class="ug-perm__box">
@@ -1122,6 +1291,14 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
   max-width: 100%;
 }
 
+.g-name-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
 .u-sub {
   font-size: 11px;
   color: var(--c-text-faint);
@@ -1186,9 +1363,18 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
 }
 
 .ug-perm-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
   font-size: var(--fs-xs);
   font-weight: 600;
   color: var(--c-text-muted);
+}
+
+.ug-perm-hint {
+  font-weight: 400;
+  color: var(--c-text-faint);
 }
 
 .ug-perm-grid {
@@ -1222,6 +1408,16 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
   border-color: var(--c-accent);
   color: var(--c-accent);
   font-weight: 550;
+}
+
+.ug-perm:disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+.ac-row-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 .ug-perm__box {

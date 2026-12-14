@@ -73,6 +73,7 @@ type PublicUserView struct {
 	Account          string           `json:"account"`
 	DisplayName      string           `json:"displayName"`
 	GroupName        string           `json:"groupName"`
+	GroupPriority    int              `json:"groupPriority"`
 	Permissions      int64            `json:"permissions"`
 	PermissionExt    string           `json:"permissionExt"`
 	DefaultStorageID string           `json:"defaultStorageId,omitempty"`
@@ -530,6 +531,7 @@ func BuildUserViewWithUsage(u store.User, g store.UserGroup, quotas map[string]*
 		Account:          u.Account,
 		DisplayName:      u.DisplayName,
 		GroupName:        u.GroupName,
+		GroupPriority:    g.Priority,
 		Permissions:      g.Permissions,
 		PermissionExt:    g.PermissionExt,
 		DefaultStorageID: g.DefaultStorageID,

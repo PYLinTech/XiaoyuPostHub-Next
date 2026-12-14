@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/perm"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/storage"
 )
 
@@ -821,5 +822,86 @@ func TestTwoTierRecycleBinQuotaAndMigration(t *testing.T) {
 	defer dbReopen.Close()
 	if f, ferr := dbReopen.GetFile(ctx, "cs-solo"); ferr != nil || f.RefCount != 1 || f.Status != FileNormal || f.ArchivePurgeAt != 0 {
 		t.Fatalf("expected startup reconciliation to restore staged recycle bin file ref=1/FileNormal, got %+v err=%v", f, ferr)
+	}
+}
+
+func TestGroupLevelReconciliationAndOrdering(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "xph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := EnsureBuiltinGroups(ctx, db.W()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟历史旧库异常数据：
+	// 1. admin 被改成 priority=500 且少了 AdminSystem 和 DirectLink
+	// 2. guest 被误加 priority=50 和 AdminUsers
+	// 3. svip 历史 priority=0，overtop 历史 priority=1500
+	now := time.Now().Unix()
+	adminDegraded := int64(perm.All) &^ int64(perm.AdminSystem|perm.DirectLink)
+	if _, err := db.W().ExecContext(ctx, `UPDATE user_groups SET priority = 500, permissions = ? WHERE name = 'admin'`, adminDegraded); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().ExecContext(ctx, `UPDATE user_groups SET priority = 50, permissions = ? WHERE name = 'guest'`, perm.Of(perm.Download, perm.AdminUsers)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().ExecContext(ctx, `
+		INSERT INTO user_groups (name, display_name, permissions, permission_ext, priority, created_at, updated_at)
+		VALUES ('svip', 'SVIP', ?, '', 0, ?, ?), ('overtop', 'OverTop', ?, '', 1500, ?, ?)`,
+		perm.Of(perm.Upload, perm.DirectLink, perm.API), now, now,
+		perm.Of(perm.Upload), now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// 启动校准
+	if err := EnsureBuiltinGroups(ctx, db.W()); err != nil {
+		t.Fatal(err)
+	}
+
+	// admin: priority=1000, 补齐 AdminAll（AdminSystem 恢复），但保留用户关掉的业务位 DirectLink
+	adminG, err := db.GetUserGroup(ctx, perm.GroupAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adminG.Priority != perm.LevelAdmin {
+		t.Fatalf("admin priority = %d, want %d", adminG.Priority, perm.LevelAdmin)
+	}
+	if perm.AdminBits(adminG.Permissions) != int64(perm.AdminAll) {
+		t.Fatalf("admin should have full AdminAll bits, got %d", adminG.Permissions)
+	}
+	if perm.Has(adminG.Permissions, perm.DirectLink) {
+		t.Fatal("admin optional business bit DirectLink should remain off if previously disabled")
+	}
+
+	// guest: priority=0, 清除 AdminUsers，保留 Download
+	guestG, err := db.GetUserGroup(ctx, perm.GroupGuest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if guestG.Priority != perm.LevelGuest || perm.AdminBits(guestG.Permissions) != 0 || !perm.Has(guestG.Permissions, perm.Download) {
+		t.Fatalf("guest reconcile failed: %+v", guestG)
+	}
+
+	// svip: priority 0 -> 100; overtop: priority 1500 -> 999
+	svipG, _ := db.GetUserGroup(ctx, "svip")
+	overG, _ := db.GetUserGroup(ctx, "overtop")
+	if svipG.Priority != perm.LevelNormal {
+		t.Fatalf("svip priority = %d, want %d", svipG.Priority, perm.LevelNormal)
+	}
+	if overG.Priority != perm.LevelMaxCustom {
+		t.Fatalf("overtop priority = %d, want %d", overG.Priority, perm.LevelMaxCustom)
+	}
+
+	// 列表按级别降序排列：admin(1000) 排最前，overtop(999) 次之，guest(0) 排最后
+	listed, err := db.ListUserGroups(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) < 5 || listed[0].Name != perm.GroupAdmin || listed[1].Name != "overtop" || listed[len(listed)-1].Name != perm.GroupGuest {
+		t.Fatalf("unexpected group order (want DESC by priority): %+v", listed)
 	}
 }

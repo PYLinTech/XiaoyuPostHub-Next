@@ -536,6 +536,10 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 	if groupName == "" {
 		groupName = perm.GroupNormal
 	}
+	if groupName == perm.GroupGuest {
+		writeErr(w, fmt.Errorf("%w: 不可为访客组创建邀请码", service.ErrBadRequest))
+		return
+	}
 	g, err := s.svc.DB.GetUserGroup(r.Context(), groupName)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -545,8 +549,8 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 		writeErr(w, err)
 		return
 	}
-	if (p.Group.Permissions & g.Permissions) != g.Permissions {
-		writeErr(w, fmt.Errorf("%w: 不可签发权限高于当前管理员的用户组邀请码", service.ErrForbidden))
+	if err := service.CheckCanManageGroup(p.Group, g); err != nil {
+		writeErr(w, err)
 		return
 	}
 	code := strings.TrimSpace(req.Code)

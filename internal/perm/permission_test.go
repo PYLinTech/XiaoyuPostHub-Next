@@ -69,3 +69,40 @@ func TestBuiltinGroupDirectLinkDefaults(t *testing.T) {
 		t.Fatal("管理员应通过 All 具备 DirectLink")
 	}
 }
+
+func TestAdminAllAndCanGrantAdminPerms(t *testing.T) {
+	// 所有 Admin* 位均应在 AdminAll 中，且业务位不在 AdminAll 中。
+	adminBits := []Bit{
+		AdminFiles, AdminUsers, AdminGroups, AdminAnnouncements, AdminInvites,
+		AdminStorage, AdminSystem, AdminAudit, AdminMail, AdminUnbind,
+	}
+	for _, b := range adminBits {
+		if !Has(int64(AdminAll), b) {
+			t.Fatalf("AdminAll 缺少后台管理位 %d", b)
+		}
+	}
+	bizBits := []Bit{Upload, Download, Preview, Share, Pickup, ManageOwnNodes, BypassQuota, MailAccess, DirectLink, API}
+	for _, b := range bizBits {
+		if Has(int64(AdminAll), b) {
+			t.Fatalf("AdminAll 不应包含普通业务位 %d", b)
+		}
+	}
+	if All != (AdminAll | Upload | Download | Preview | Share | Pickup | ManageOwnNodes | BypassQuota | MailAccess | DirectLink | API) {
+		t.Fatal("AdminAll 与业务权限位并集必须等于 All")
+	}
+
+	// 委托管理员不持有 DirectLink / API / BypassQuota，但仍可授予目标组全部业务能力。
+	opsMask := Of(AdminUsers, AdminGroups, AdminInvites)
+	svipMask := Of(Upload, Download, Preview, Share, Pickup, ManageOwnNodes, MailAccess, DirectLink, API, BypassQuota)
+	if !CanGrantAdminPerms(opsMask, svipMask) {
+		t.Fatal("业务能力不应受 CanGrantAdminPerms 限制")
+	}
+	// 委托管理员不可授予自身没有的后台管理权限（如 AdminSystem）。
+	if CanGrantAdminPerms(opsMask, Of(Upload, AdminSystem)) {
+		t.Fatal("缺少 AdminSystem 的操作者不应通过 CanGrantAdminPerms")
+	}
+	// 委托管理员可授予自身已持有的后台管理权限子集。
+	if !CanGrantAdminPerms(opsMask, Of(Upload, DirectLink, AdminUsers)) {
+		t.Fatal("持有 AdminUsers 的操作者应允许授予 AdminUsers + 任意业务权限")
+	}
+}

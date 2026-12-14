@@ -1832,7 +1832,7 @@ func TestRound3SecurityAndLifecycleRegressions(t *testing.T) {
 		t.Fatalf("expected 404 on invisible announcement read, got %d", c)
 	}
 	if c, _ := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/r3custom", adminTok, map[string]any{
-		"name": "r3custom", "displayName": "R3 Custom", "permissions": 1,
+		"name": "r3custom", "displayName": "R3 Custom", "permissions": 1, "priority": 100,
 	}); c != 200 {
 		t.Fatalf("create group failed: %d", c)
 	}
@@ -2645,5 +2645,260 @@ func TestArchivedMailBatchAndClear(t *testing.T) {
 	_ = json.Unmarshal(res.Data, &mailTrash)
 	if code != 200 || mailTrash.Total != 0 {
 		t.Fatalf("expected RunMaintenanceTick to auto-purge due system mail trash, got %+v", mailTrash)
+	}
+}
+
+func TestGroupLevelHierarchyAndPermissions(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	master := make([]byte, 32)
+	_, _ = rand.Read(master)
+	box, err := secretbox.New(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(tmp, "xph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st := settings.NewStore(db, box)
+	svc, err := service.NewService(ctx, db, st, box, service.Options{
+		TempDir: filepath.Join(tmp, "tmp"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appSrv := httptest.NewServer(httpapi.New(svc, nil))
+	defer appSrv.Close()
+
+	setupTok := svc.SetupToken(ctx)
+	code, res := doReq(t, "POST", appSrv.URL+"/api/setup", "", map[string]any{
+		"token": setupTok, "account": "rootadmin", "password": "Password123!", "displayName": "Root", "siteName": "GroupHierarchy", "systemMode": "both",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("setup failed: %d %+v", code, res.Error)
+	}
+	var setupRes service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &setupRes)
+	adminTok := setupRes.Token
+	if setupRes.User.GroupPriority != perm.LevelAdmin {
+		t.Fatalf("expected admin user groupPriority=%d, got %d", perm.LevelAdmin, setupRes.User.GroupPriority)
+	}
+
+	// 1. admin 组可关闭普通业务权限（如 DirectLink），但不允许降低级别或移除后台管理权限
+	adminNoDL := int64(perm.All) &^ int64(perm.DirectLink)
+	if c, r := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/admin", adminTok, map[string]any{
+		"DisplayName": "管理员", "Permissions": adminNoDL, "Priority": perm.LevelAdmin, "quotas": map[string]any{},
+	}); c != 200 {
+		t.Fatalf("admin should be able to toggle off business perm DirectLink: %d %+v", c, r.Error)
+	}
+	if c, _ := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/admin", adminTok, map[string]any{
+		"DisplayName": "管理员", "Permissions": adminNoDL, "Priority": 999, "quotas": map[string]any{},
+	}); c != 400 {
+		t.Fatalf("expected 400 changing admin level away from 1000, got %d", c)
+	}
+	if c, _ := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/admin", adminTok, map[string]any{
+		"DisplayName": "管理员", "Permissions": int64(perm.All) &^ int64(perm.AdminSystem), "Priority": perm.LevelAdmin, "quotas": map[string]any{},
+	}); c != 400 {
+		t.Fatalf("expected 400 stripping AdminSystem from admin, got %d", c)
+	}
+
+	// 2. admin 即便没开 DirectLink，仍能自由创建/编辑带 DirectLink + API + BypassQuota 的 svip 组、svip 用户与邀请码
+	svipPerms := perm.Of(perm.Upload, perm.Download, perm.Preview, perm.Share, perm.Pickup, perm.ManageOwnNodes, perm.MailAccess, perm.DirectLink, perm.API, perm.BypassQuota)
+	if c, r := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/svip", adminTok, map[string]any{
+		"DisplayName": "SVIP", "Permissions": svipPerms, "Priority": 300, "quotas": map[string]any{},
+	}); c != 200 {
+		t.Fatalf("admin without DirectLink should manage svip: %d %+v", c, r.Error)
+	}
+	// admin 再次编辑 svip（对应原线上卡死场景）必须成功
+	if c, r := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/svip", adminTok, map[string]any{
+		"DisplayName": "SVIP Pro", "Permissions": svipPerms, "Priority": 320, "quotas": map[string]any{},
+	}); c != 200 {
+		t.Fatalf("admin re-editing svip failed: %d %+v", c, r.Error)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/users", adminTok, map[string]any{
+		"account": "svipuser", "password": "Password123!", "groupName": "svip",
+	})
+	if code != 200 {
+		t.Fatalf("create svip user failed: %d %+v", code, res.Error)
+	}
+	var svipUser service.PublicUserView
+	_ = json.Unmarshal(res.Data, &svipUser)
+	if c, r := doReq(t, "PATCH", fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, svipUser.ID), adminTok, map[string]any{
+		"displayName": "SVIP Updated",
+	}); c != 200 {
+		t.Fatalf("admin updating svip user failed: %d %+v", c, r.Error)
+	}
+	if c, r := doReq(t, "POST", appSrv.URL+"/api/admin/invites", adminTok, map[string]any{
+		"groupName": "svip", "maxUses": 1,
+	}); c != 200 {
+		t.Fatalf("admin creating svip invite failed: %d %+v", c, r.Error)
+	}
+
+	// 3. admin 不可禁用自己或移出 admin 组，但可修改自己的昵称
+	if c, _ := doReq(t, "PATCH", fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, setupRes.User.ID), adminTok, map[string]any{
+		"status": 0,
+	}); c != 400 {
+		t.Fatalf("expected 400 disabling self admin, got %d", c)
+	}
+	if c, _ := doReq(t, "PATCH", fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, setupRes.User.ID), adminTok, map[string]any{
+		"groupName": "normal",
+	}); c != 400 {
+		t.Fatalf("expected 400 demoting self admin, got %d", c)
+	}
+	if c, _ := doReq(t, "PATCH", fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, setupRes.User.ID), adminTok, map[string]any{
+		"displayName": "Root Admin",
+	}); c != 200 {
+		t.Fatalf("expected 200 updating self displayName, got %d", c)
+	}
+
+	// 4. guest 与级别边界保护
+	if c, _ := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/guest", adminTok, map[string]any{
+		"DisplayName": "访客", "Permissions": perm.Of(perm.Download), "Priority": 10, "quotas": map[string]any{},
+	}); c != 400 {
+		t.Fatalf("expected 400 changing guest level, got %d", c)
+	}
+	if c, _ := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/guest", adminTok, map[string]any{
+		"DisplayName": "访客", "Permissions": perm.Of(perm.Download, perm.AdminUsers), "Priority": 0, "quotas": map[string]any{},
+	}); c != 400 {
+		t.Fatalf("expected 400 granting admin perm to guest, got %d", c)
+	}
+	if c, _ := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/badzero", adminTok, map[string]any{
+		"DisplayName": "BadZero", "Permissions": perm.Of(perm.Download), "Priority": 0, "quotas": map[string]any{},
+	}); c != 400 {
+		t.Fatalf("expected 400 custom group priority=0, got %d", c)
+	}
+	if c, _ := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/badtop", adminTok, map[string]any{
+		"DisplayName": "BadTop", "Permissions": perm.Of(perm.Download), "Priority": 1000, "quotas": map[string]any{},
+	}); c != 400 {
+		t.Fatalf("expected 400 custom group priority=1000, got %d", c)
+	}
+	if c, _ := doReq(t, "POST", appSrv.URL+"/api/admin/users", adminTok, map[string]any{
+		"account": "guestuser", "password": "Password123!", "groupName": "guest",
+	}); c != 400 {
+		t.Fatalf("expected 400 assigning guest group to user, got %d", c)
+	}
+	if c, _ := doReq(t, "POST", appSrv.URL+"/api/admin/invites", adminTok, map[string]any{
+		"groupName": "guest", "maxUses": 1,
+	}); c != 400 {
+		t.Fatalf("expected 400 creating invite for guest group, got %d", c)
+	}
+
+	// 5. 委托子管理员 (ops=600) 仅有 AdminUsers|AdminGroups|AdminInvites（不含 DirectLink/API/BypassQuota/AdminSystem）
+	opsPerms := perm.Of(perm.AdminUsers, perm.AdminGroups, perm.AdminInvites)
+	for _, g := range []struct {
+		name  string
+		prio  int
+		perms int64
+	}{
+		{"ops", 600, opsPerms},
+		{"peer_ops", 600, opsPerms},
+		{"senior_ops", 800, opsPerms},
+		{"junior_ops", 400, perm.Of(perm.AdminUsers, perm.Upload)},
+		{"sys_helper", 400, perm.Of(perm.AdminSystem)},
+	} {
+		if c, r := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/"+g.name, adminTok, map[string]any{
+			"DisplayName": g.name, "Permissions": g.perms, "Priority": g.prio, "quotas": map[string]any{},
+		}); c != 200 {
+			t.Fatalf("setup group %s failed: %d %+v", g.name, c, r.Error)
+		}
+	}
+	_, _ = doReq(t, "POST", appSrv.URL+"/api/admin/users", adminTok, map[string]any{
+		"account": "ops1", "password": "Password123!", "groupName": "ops",
+	})
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/users", adminTok, map[string]any{
+		"account": "peer1", "password": "Password123!", "groupName": "peer_ops",
+	})
+	var peerUser service.PublicUserView
+	_ = json.Unmarshal(res.Data, &peerUser)
+	code, res = doReq(t, "POST", appSrv.URL+"/api/admin/users", adminTok, map[string]any{
+		"account": "sys1", "password": "Password123!", "groupName": "sys_helper",
+	})
+	var sysUser service.PublicUserView
+	_ = json.Unmarshal(res.Data, &sysUser)
+
+	_, res = doReq(t, "POST", appSrv.URL+"/api/auth/login", "", map[string]any{
+		"account": "ops1", "password": "Password123!",
+	})
+	var opsAuth service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &opsAuth)
+	opsTok := opsAuth.Token
+
+	// ops(600) 无业务权限，仍能编辑 svip(320)、修改 svip 用户、签发 svip 邀请码，且能编辑下级 junior_ops(400)
+	if c, r := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/svip", opsTok, map[string]any{
+		"DisplayName": "SVIP by Ops", "Permissions": svipPerms, "Priority": 350, "quotas": map[string]any{},
+	}); c != 200 {
+		t.Fatalf("ops(600) should edit lower svip(320) despite lacking business perms: %d %+v", c, r.Error)
+	}
+	if c, r := doReq(t, "PATCH", fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, svipUser.ID), opsTok, map[string]any{
+		"displayName": "SVIP Edited by Ops",
+	}); c != 200 {
+		t.Fatalf("ops(600) should edit svip user: %d %+v", c, r.Error)
+	}
+	if c, r := doReq(t, "POST", appSrv.URL+"/api/admin/invites", opsTok, map[string]any{
+		"groupName": "svip", "maxUses": 2,
+	}); c != 200 {
+		t.Fatalf("ops(600) should create svip invite: %d %+v", c, r.Error)
+	}
+	if c, r := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/junior_ops", opsTok, map[string]any{
+		"DisplayName": "Junior Ops", "Permissions": perm.Of(perm.AdminUsers, perm.DirectLink, perm.API), "Priority": 450, "quotas": map[string]any{},
+	}); c != 200 {
+		t.Fatalf("ops(600) should edit junior_ops(400) with subset admin perm + any biz perms: %d %+v", c, r.Error)
+	}
+
+	// ops(600) 不可操作同级 peer_ops(600)、上级 senior_ops(800)、admin(1000)，也不可把 svip 升到 >=600
+	for _, blocked := range []struct {
+		name string
+		prio int
+	}{
+		{"peer_ops", 500},
+		{"senior_ops", 500},
+		{"admin", 1000},
+		{"ops", 600},
+		{"svip", 600},
+		{"svip", 700},
+	} {
+		if c, _ := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/"+blocked.name, opsTok, map[string]any{
+			"DisplayName": blocked.name, "Permissions": perm.Of(perm.Upload), "Priority": blocked.prio, "quotas": map[string]any{},
+		}); c != 403 {
+			t.Fatalf("expected 403 for ops(600) upserting %s prio=%d, got %d", blocked.name, blocked.prio, c)
+		}
+	}
+	// ops(600) 不可编辑同级用户 peer1
+	if c, _ := doReq(t, "PATCH", fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, peerUser.ID), opsTok, map[string]any{
+		"displayName": "Hacked Peer",
+	}); c != 403 {
+		t.Fatalf("expected 403 for ops(600) editing peer user, got %d", c)
+	}
+
+	// ops(600) 不可通过下级组绕道授予/接管自己没有的 AdminSystem 后台管理权
+	if c, _ := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/svip", opsTok, map[string]any{
+		"DisplayName": "Escalate", "Permissions": perm.Of(perm.Upload, perm.AdminSystem), "Priority": 350, "quotas": map[string]any{},
+	}); c != 403 {
+		t.Fatalf("expected 403 granting AdminSystem by ops lacking it, got %d", c)
+	}
+	if c, _ := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/sys_helper", opsTok, map[string]any{
+		"DisplayName": "Hijack Sys", "Permissions": perm.Of(perm.Upload), "Priority": 300, "quotas": map[string]any{},
+	}); c != 403 {
+		t.Fatalf("expected 403 editing lower group holding higher admin perm AdminSystem, got %d", c)
+	}
+	if c, _ := doReq(t, "PATCH", fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, sysUser.ID), opsTok, map[string]any{
+		"password": "HackedPassword123!",
+	}); c != 403 {
+		t.Fatalf("expected 403 resetting password of lower-level user holding AdminSystem, got %d", c)
+	}
+	if c, _ := doReq(t, "POST", appSrv.URL+"/api/admin/invites", opsTok, map[string]any{
+		"groupName": "sys_helper", "maxUses": 1,
+	}); c != 403 {
+		t.Fatalf("expected 403 issuing invite for group holding AdminSystem, got %d", c)
+	}
+
+	// 6. admin 可自由把自己的 DirectLink 重新打开，不受历史自锁限制
+	if c, r := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/admin", adminTok, map[string]any{
+		"DisplayName": "管理员", "Permissions": int64(perm.All), "Priority": perm.LevelAdmin, "quotas": map[string]any{},
+	}); c != 200 {
+		t.Fatalf("admin should be able to re-enable DirectLink on itself: %d %+v", c, r.Error)
 	}
 }

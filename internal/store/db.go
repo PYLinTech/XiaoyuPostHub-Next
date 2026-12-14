@@ -329,7 +329,7 @@ func (d *DB) Stats(ctx context.Context) (DBStats, error) {
 	return st, nil
 }
 
-// EnsureBuiltinGroups 初始化 guest / normal / admin 预设用户组。
+// EnsureBuiltinGroups 初始化 guest / normal / admin 预设用户组，并校准用户组级别与管理权限不变量。
 func EnsureBuiltinGroups(ctx context.Context, exec interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }) error {
@@ -342,6 +342,39 @@ func EnsureBuiltinGroups(ctx context.Context, exec interface {
 			g.Name, g.DisplayName, g.Permissions, g.Priority, now, now); err != nil {
 			return fmt.Errorf("初始化预设组 %s 失败: %w", g.Name, err)
 		}
+	}
+	adminMask := int64(perm.AdminAll)
+	nonAdminMask := ^adminMask
+	// 1. admin 始终固定最高级别 (1000) 并持有全部后台管理权限（业务能力保留既有开关）。
+	if _, err := exec.ExecContext(ctx, `
+		UPDATE user_groups
+		SET priority = ?, permissions = (permissions | ?), updated_at = ?
+		WHERE name = ? AND (priority != ? OR (permissions & ?) != ?)`,
+		perm.LevelAdmin, adminMask, now, perm.GroupAdmin, perm.LevelAdmin, adminMask, adminMask); err != nil {
+		return fmt.Errorf("校准管理员组失败: %w", err)
+	}
+	// 2. guest 始终固定最低级别 (0) 且清除任何后台管理权限位。
+	if _, err := exec.ExecContext(ctx, `
+		UPDATE user_groups
+		SET priority = ?, permissions = (permissions & ?), updated_at = ?
+		WHERE name = ? AND (priority != ? OR (permissions & ?) != 0)`,
+		perm.LevelGuest, nonAdminMask, now, perm.GroupGuest, perm.LevelGuest, adminMask); err != nil {
+		return fmt.Errorf("校准访客组失败: %w", err)
+	}
+	// 3. 非 admin / guest 组：历史 priority <= 0 归正到 100（guest 独享 0），>= 1000 钳制到 999（admin 独享 1000）。
+	if _, err := exec.ExecContext(ctx, `
+		UPDATE user_groups
+		SET priority = ?, updated_at = ?
+		WHERE name NOT IN (?, ?) AND priority <= ?`,
+		perm.LevelNormal, now, perm.GroupAdmin, perm.GroupGuest, perm.LevelGuest); err != nil {
+		return fmt.Errorf("归正低级别用户组失败: %w", err)
+	}
+	if _, err := exec.ExecContext(ctx, `
+		UPDATE user_groups
+		SET priority = ?, updated_at = ?
+		WHERE name NOT IN (?, ?) AND priority >= ?`,
+		perm.LevelMaxCustom, now, perm.GroupAdmin, perm.GroupGuest, perm.LevelAdmin); err != nil {
+		return fmt.Errorf("归正越界用户组失败: %w", err)
 	}
 	return nil
 }

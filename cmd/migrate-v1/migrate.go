@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/auth"
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/perm"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/secretbox"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/service"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/settings"
@@ -453,6 +454,20 @@ func migrateTablesTx(ctx context.Context, srcDB *sql.DB, dstDB *store.DB, storag
 		if err := gRows.Scan(&name, &disp, &perms, &prio, &createdAt); err != nil {
 			_ = gRows.Close()
 			return nil, err
+		}
+		switch name {
+		case perm.GroupAdmin:
+			prio = perm.LevelAdmin
+			perms |= int64(perm.AdminAll)
+		case perm.GroupGuest:
+			prio = perm.LevelGuest
+			perms &^= int64(perm.AdminAll)
+		default:
+			if prio <= perm.LevelGuest {
+				prio = perm.LevelNormal
+			} else if prio > perm.LevelMaxCustom {
+				prio = perm.LevelMaxCustom
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO user_groups (name, display_name, permissions, permission_ext, priority, default_storage_id, created_at, updated_at)

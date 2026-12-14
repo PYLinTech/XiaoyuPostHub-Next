@@ -13,7 +13,12 @@ import OverlayScrollTrack from '@/components/ui/OverlayScrollTrack.vue'
 import { useContextMenu } from '@/composables/useContextMenu'
 import { copyWithToast, createRequestGate, describeError, logError } from '@/lib/async'
 import { formatTime } from '@/lib/format'
-import { pickDefaultGroupName } from '@/lib/groups'
+import {
+  canManageGroup,
+  GroupLevel,
+  pickDefaultGroupName,
+  type GroupActorContext,
+} from '@/lib/groups'
 import { useOverlayScroll } from '@/lib/overlayScroll'
 import { useSession } from '@/stores/session'
 import { toggleDrawer } from '@/stores/shell'
@@ -77,8 +82,24 @@ const expiryOptions: SelectOption[] = [
   { value: '2592000', label: '30 天' },
 ]
 
+const actorCtx = computed<GroupActorContext>(() => ({
+  id: session.state.user?.id,
+  groupName: session.state.user?.groupName,
+  groupPriority:
+    session.state.user?.groupPriority ??
+    (session.state.user?.groupName === 'admin' ? GroupLevel.Admin : 0),
+  permissions: session.state.permissions,
+}))
+
+const assignableGroups = computed(() =>
+  groups.value.filter((g) => g.Name !== 'guest' && canManageGroup(actorCtx.value, g)),
+)
+
 const groupOptions = computed<SelectOption[]>(() =>
-  groups.value.map((g) => ({ value: g.Name, label: `${g.DisplayName || g.Name} (${g.Name})` })),
+  assignableGroups.value.map((g) => ({
+    value: g.Name,
+    label: `${g.DisplayName || g.Name} (${g.Name} · Lv.${g.Priority})`,
+  })),
 )
 
 const tabCounts = computed(() => {
@@ -119,8 +140,8 @@ async function loadInvites(): Promise<void> {
     invites.value = Array.isArray(invRes) ? invRes : []
     if (Array.isArray(grpRes)) {
       groups.value = grpRes
-      if (!grpRes.some((g) => g.Name === form.groupName)) {
-        form.groupName = pickDefaultGroupName(grpRes)
+      if (!assignableGroups.value.some((g) => g.Name === form.groupName)) {
+        form.groupName = pickDefaultGroupName(assignableGroups.value)
       }
     }
   } catch (err) {
@@ -137,7 +158,7 @@ async function loadInvites(): Promise<void> {
 function openCreateModal(): void {
   if (createBusy.value) return
   form.code = ''
-  form.groupName = pickDefaultGroupName(groups.value)
+  form.groupName = pickDefaultGroupName(assignableGroups.value)
   form.usesMode = 'limited'
   form.maxUses = 1
   form.expiry = '604800'

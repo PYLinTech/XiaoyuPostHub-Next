@@ -132,6 +132,25 @@ func (s *Service) UpdateAPIKey(ctx context.Context, p Principal, id string, name
 	return updated, nil
 }
 
+// CheckCanManageGroup 按「用户组级别 + 后台管理权限防提权」判断操作者是否可管理目标用户组。
+//
+// 规则：
+//   - 顶层系统管理员组（admin）可管理所有用户组（不受普通业务权限位差异限制）。
+//   - 非顶层委托管理员仅可管理级别严格低于自身（target.Priority < actor.Priority）的用户组，
+//     且目标组的后台管理权限（perm.AdminAll）不得超出操作者自身已持有的后台管理权限。
+func CheckCanManageGroup(actor, target store.UserGroup) error {
+	if actor.Name == perm.GroupAdmin {
+		return nil
+	}
+	if target.Priority >= actor.Priority {
+		return fmt.Errorf("%w: 无权操作同级或更高级别的用户组", ErrForbidden)
+	}
+	if !perm.CanGrantAdminPerms(actor.Permissions, target.Permissions) {
+		return fmt.Errorf("%w: 该用户组包含你未持有的管理权限，无法操作", ErrForbidden)
+	}
+	return nil
+}
+
 func (s *Service) AdminCreateUser(ctx context.Context, admin Principal, account, password, displayName, groupName string) (PublicUserView, error) {
 	if err := admin.requirePerm(perm.AdminUsers); err != nil {
 		return PublicUserView{}, err
@@ -140,15 +159,19 @@ func (s *Service) AdminCreateUser(ctx context.Context, admin Principal, account,
 	if err := validateAccount(account); err != nil {
 		return PublicUserView{}, err
 	}
+	groupName = strings.TrimSpace(groupName)
 	if groupName == "" {
 		groupName = perm.GroupNormal
+	}
+	if groupName == perm.GroupGuest {
+		return PublicUserView{}, fmt.Errorf("%w: 访客组仅限未登录访问，不可分配给账号", ErrBadRequest)
 	}
 	g, err := s.DB.GetUserGroup(ctx, groupName)
 	if err != nil {
 		return PublicUserView{}, fmt.Errorf("%w: 用户组不存在", ErrBadRequest)
 	}
-	if (admin.Group.Permissions & g.Permissions) != g.Permissions {
-		return PublicUserView{}, fmt.Errorf("%w: 不能分配高于自身权限的用户组", ErrForbidden)
+	if err := CheckCanManageGroup(admin.Group, g); err != nil {
+		return PublicUserView{}, err
 	}
 	displayName = strings.TrimSpace(displayName)
 	if displayName == "" {
@@ -187,8 +210,15 @@ func (s *Service) AdminUpdateUser(ctx context.Context, admin Principal, userID i
 	if err != nil {
 		return PublicUserView{}, err
 	}
-	if (admin.Group.Permissions & curGroup.Permissions) != curGroup.Permissions {
-		return PublicUserView{}, fmt.Errorf("%w: 无权修改高于自身权限的用户", ErrForbidden)
+	isSelf := u.ID == admin.User.ID
+	if isSelf {
+		if admin.Group.Name != perm.GroupAdmin {
+			return PublicUserView{}, fmt.Errorf("%w: 无权操作同级或更高级别的用户", ErrForbidden)
+		}
+	} else {
+		if err := CheckCanManageGroup(admin.Group, curGroup); err != nil {
+			return PublicUserView{}, err
+		}
 	}
 	if displayName != nil {
 		dn := strings.TrimSpace(*displayName)
@@ -197,20 +227,30 @@ func (s *Service) AdminUpdateUser(ctx context.Context, admin Principal, userID i
 		}
 		u.DisplayName = dn
 	}
-	if groupName != nil && *groupName != "" {
-		targetGroup, err := s.DB.GetUserGroup(ctx, *groupName)
+	if groupName != nil && strings.TrimSpace(*groupName) != "" {
+		targetName := strings.TrimSpace(*groupName)
+		if isSelf && targetName != u.GroupName {
+			return PublicUserView{}, fmt.Errorf("%w: 不可修改当前登录账号的用户组", ErrBadRequest)
+		}
+		if targetName == perm.GroupGuest {
+			return PublicUserView{}, fmt.Errorf("%w: 访客组仅限未登录访问，不可分配给账号", ErrBadRequest)
+		}
+		targetGroup, err := s.DB.GetUserGroup(ctx, targetName)
 		if err != nil {
 			return PublicUserView{}, ErrBadRequest
 		}
-		if (admin.Group.Permissions & targetGroup.Permissions) != targetGroup.Permissions {
-			return PublicUserView{}, fmt.Errorf("%w: 不能分配高于自身权限的用户组", ErrForbidden)
+		if err := CheckCanManageGroup(admin.Group, targetGroup); err != nil {
+			return PublicUserView{}, err
 		}
-		u.GroupName = *groupName
+		u.GroupName = targetName
 	}
 	var shouldRevokeSessions bool
 	if status != nil {
 		if *status != store.UserEnabled && *status != store.UserDisabled {
 			return PublicUserView{}, fmt.Errorf("%w: 非法用户状态", ErrBadRequest)
+		}
+		if isSelf && *status == store.UserDisabled {
+			return PublicUserView{}, fmt.Errorf("%w: 不可禁用当前登录的账号", ErrBadRequest)
 		}
 		u.Status = *status
 		if *status == store.UserDisabled {
@@ -281,16 +321,55 @@ func (s *Service) AdminUpsertGroup(ctx context.Context, admin Principal, req Gro
 	if utf8.RuneCountInString(req.DisplayName) > 64 {
 		return fmt.Errorf("%w: 显示名称不能超过 64 个字符", ErrBadRequest)
 	}
-	if (admin.Group.Permissions & req.Permissions) != req.Permissions {
-		return fmt.Errorf("%w: 不能授予高于自身权限的用户组权限", ErrForbidden)
-	}
-	if existing, err := s.DB.GetUserGroup(ctx, req.Name); err == nil {
-		if (admin.Group.Permissions & existing.Permissions) != existing.Permissions {
-			return fmt.Errorf("%w: 无权修改高于自身权限的用户组", ErrForbidden)
+	req.Permissions &= int64(perm.All)
+
+	switch req.Name {
+	case perm.GroupAdmin:
+		if admin.Group.Name != perm.GroupAdmin {
+			return fmt.Errorf("%w: 仅管理员组可编辑此配置", ErrForbidden)
 		}
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return err
+		if req.Priority != perm.LevelAdmin {
+			return fmt.Errorf("%w: 管理员组级别固定为 %d，不可调整", ErrBadRequest, perm.LevelAdmin)
+		}
+		if perm.AdminBits(req.Permissions) != int64(perm.AdminAll) {
+			return fmt.Errorf("%w: 系统管理员不可取消管理权限", ErrBadRequest)
+		}
+	case perm.GroupGuest:
+		if existing, err := s.DB.GetUserGroup(ctx, req.Name); err == nil {
+			if err := CheckCanManageGroup(admin.Group, existing); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if req.Priority != perm.LevelGuest {
+			return fmt.Errorf("%w: 访客组级别固定为 %d，不可调整", ErrBadRequest, perm.LevelGuest)
+		}
+		if perm.AdminBits(req.Permissions) != 0 {
+			return fmt.Errorf("%w: 访客组不可开启管理权限", ErrBadRequest)
+		}
+	default:
+		if req.Priority < perm.LevelMinCustom || req.Priority > perm.LevelMaxCustom {
+			return fmt.Errorf("%w: 用户组级别需在 %d～%d 之间（%d 为访客，%d 为管理员）",
+				ErrBadRequest, perm.LevelMinCustom, perm.LevelMaxCustom, perm.LevelGuest, perm.LevelAdmin)
+		}
+		if existing, err := s.DB.GetUserGroup(ctx, req.Name); err == nil {
+			if err := CheckCanManageGroup(admin.Group, existing); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if admin.Group.Name != perm.GroupAdmin {
+			if req.Priority >= admin.Group.Priority {
+				return fmt.Errorf("%w: 用户组级别须低于当前所在组（当前 %d）", ErrForbidden, admin.Group.Priority)
+			}
+			if !perm.CanGrantAdminPerms(admin.Group.Permissions, req.Permissions) {
+				return fmt.Errorf("%w: 不能分配自身未持有的管理权限", ErrForbidden)
+			}
+		}
 	}
+
 	for metric, limit := range req.Quotas {
 		switch metric {
 		case "storage", "traffic_daily", "traffic_monthly", "mail_storage":
@@ -325,7 +404,7 @@ func (s *Service) AdminDeleteGroup(ctx context.Context, admin Principal, name st
 		return ErrBadRequest
 	}
 	if perm.IsBuiltinGroup(name) {
-		return ErrConflict
+		return fmt.Errorf("%w: 预设用户组不可删除", ErrConflict)
 	}
 	existing, err := s.DB.GetUserGroup(ctx, name)
 	if err != nil {
@@ -334,8 +413,8 @@ func (s *Service) AdminDeleteGroup(ctx context.Context, admin Principal, name st
 		}
 		return err
 	}
-	if (admin.Group.Permissions & existing.Permissions) != existing.Permissions {
-		return fmt.Errorf("%w: 无权删除高于自身权限的用户组", ErrForbidden)
+	if err := CheckCanManageGroup(admin.Group, existing); err != nil {
+		return err
 	}
 	if err := s.DB.DeleteUserGroup(ctx, name); err != nil {
 		if errors.Is(err, store.ErrConflict) {

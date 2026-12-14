@@ -78,7 +78,7 @@ func (db *DB) ListUserGroups(ctx context.Context) ([]UserGroup, error) {
 	rows, err := db.read.QueryContext(ctx, `
 		SELECT name, display_name, permissions, permission_ext, priority, default_storage_id, created_at, updated_at
 		FROM user_groups
-		ORDER BY priority ASC, name ASC`)
+		ORDER BY priority DESC, name ASC`)
 	if err != nil {
 		return nil, err
 	}
