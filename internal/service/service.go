@@ -16,6 +16,7 @@ import (
 
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/auth"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/mailauth"
+	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/safenet"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/secretbox"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/settings"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/smtpd"
@@ -38,15 +39,16 @@ type CryptoKeyring struct {
 
 // Service 是 XiaoyuPostHub-Next v2 的核心业务编排层。
 type Service struct {
-	DB       *store.DB
-	Settings *settings.Store
-	Box      *secretbox.Box
-	Storage  *storage.Registry
-	Throttle         *auth.LoginThrottle
-	TempDir          string
-	SMTPTempDir      string
-	SMTP             *smtpd.Supervisor
-	MailAuthResolver mailauth.TXTResolver
+	DB                   *store.DB
+	Settings             *settings.Store
+	Box                  *secretbox.Box
+	Storage              *storage.Registry
+	Throttle             *auth.LoginThrottle
+	TempDir              string
+	SMTPTempDir          string
+	SMTP                 *smtpd.Supervisor
+	MailAuthResolver     mailauth.TXTResolver
+	CloudDownloadFetcher safenet.Fetcher
 
 	kekMu    sync.RWMutex
 	cryptoMu sync.Mutex
@@ -61,13 +63,18 @@ type Service struct {
 	cachePendingAdmitBytes int64
 	cacheReserveFree       int64
 	syncWake               chan struct{}
+
+	cloudWake      chan struct{}
+	cloudCancelsMu sync.Mutex
+	cloudCancels   map[string]context.CancelFunc
 }
 
 // Options 配置 Service 初始化参数。
 type Options struct {
-	TempDir          string
-	SMTPTempDir      string
-	MailAuthResolver mailauth.TXTResolver
+	TempDir              string
+	SMTPTempDir          string
+	MailAuthResolver     mailauth.TXTResolver
+	CloudDownloadFetcher safenet.Fetcher
 }
 
 // NewService 初始化核心服务：初始化内置用户组、加载加密密钥环、装载全部持久化存储池。
@@ -88,18 +95,25 @@ func NewService(ctx context.Context, db *store.DB, st *settings.Store, box *secr
 	if err != nil {
 		return nil, fmt.Errorf("加载系统配置失败: %w", err)
 	}
+	fetcher := opts.CloudDownloadFetcher
+	if fetcher == nil {
+		fetcher = safenet.NewSafeClient(safenet.Config{})
+	}
 	svc := &Service{
-		DB:               db,
-		Settings:         st,
-		Box:              box,
-		Storage:          storage.NewRegistry(),
-		Throttle:         auth.NewLoginThrottle(rt.Auth.MaxFailDelay),
-		TempDir:          tempDir,
-		SMTPTempDir:      strings.TrimSpace(opts.SMTPTempDir),
-		MailAuthResolver: opts.MailAuthResolver,
-		keks:             make(map[int64][]byte),
-		nameKeys:         make(map[int64][]byte),
-		syncWake:         make(chan struct{}, 1),
+		DB:                   db,
+		Settings:             st,
+		Box:                  box,
+		Storage:              storage.NewRegistry(),
+		Throttle:             auth.NewLoginThrottle(rt.Auth.MaxFailDelay),
+		TempDir:              tempDir,
+		SMTPTempDir:          strings.TrimSpace(opts.SMTPTempDir),
+		MailAuthResolver:     opts.MailAuthResolver,
+		CloudDownloadFetcher: fetcher,
+		keks:                 make(map[int64][]byte),
+		nameKeys:             make(map[int64][]byte),
+		syncWake:             make(chan struct{}, 1),
+		cloudWake:            make(chan struct{}, 1),
+		cloudCancels:         make(map[string]context.CancelFunc),
 	}
 
 	userCount, err := db.CountUsers(ctx)

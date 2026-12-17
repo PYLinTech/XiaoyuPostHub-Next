@@ -595,6 +595,9 @@ func (s *Service) RunMaintenanceTick(ctx context.Context) {
 			}
 		}
 	}
+
+	_, _ = s.DB.PurgeFinishedCloudDownloadTasks(ctx, now-int64(cloudDownloadRetention/time.Second))
+	s.cleanupStaleCloudDownloadTempFiles(now - 3600)
 }
 
 func (s *Service) cleanupStaleMailTempFiles(cutoffUnix int64) {

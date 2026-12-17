@@ -89,8 +89,8 @@ func TestV1SDKFullCompatibility(t *testing.T) {
 	}
 	var ver map[string]string
 	_ = json.Unmarshal(res.Data, &ver)
-	if ver["version"] != "v5" {
-		t.Fatalf("expected v5 sdk version, got %+v", ver)
+	if ver["version"] != "v6" {
+		t.Fatalf("expected v6 sdk version, got %+v", ver)
 	}
 
 	sdkReq, _ := http.NewRequest(http.MethodGet, appSrv.URL+"/api/api-keys/sdk", nil)
@@ -107,13 +107,13 @@ func TestV1SDKFullCompatibility(t *testing.T) {
 	}
 	foundNodeSDK := false
 	for _, f := range zr.File {
-		if f.Name == "node/xiaoyuposthub-next-sdk-v5.mjs" {
+		if f.Name == "node/xiaoyuposthub-next-sdk-v6.mjs" {
 			foundNodeSDK = true
 			break
 		}
 	}
 	if !foundNodeSDK {
-		t.Fatalf("sdk zip missing node/xiaoyuposthub-next-sdk-v5.mjs")
+		t.Fatalf("sdk zip missing node/xiaoyuposthub-next-sdk-v6.mjs")
 	}
 
 	// 2. Create API Key scoped to /sdk & verify v1 /api/auth/profile + /api/fs/*
@@ -297,7 +297,7 @@ func TestV1SDKFullCompatibility(t *testing.T) {
 	if plan.ContentForm != "ciphertext" || plan.Encryption == nil || plan.StreamURL == "" {
 		t.Fatalf("unexpected ciphertext delivery plan: %+v", plan)
 	}
-	// Open stream & decrypt locally just like SDK v5 does
+	// Open stream & decrypt locally just like SDK v6 does
 	stResp, err := http.Get(appSrv.URL + plan.StreamURL)
 	if err != nil || stResp.StatusCode != 200 {
 		t.Fatalf("stream failed: %v %v", err, stResp)

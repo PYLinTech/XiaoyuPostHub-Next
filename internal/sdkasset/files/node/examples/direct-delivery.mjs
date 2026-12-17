@@ -10,7 +10,7 @@ import http from "node:http";
 import net from "node:net";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { Client } from "../xiaoyuposthub-next-sdk-v5.mjs";
+import { Client } from "../xiaoyuposthub-next-sdk-v6.mjs";
 
 const port = Number(process.env.PORT || 8082);
 const pagePath = fileURLToPath(new URL("../../web/direct-delivery.html", import.meta.url));

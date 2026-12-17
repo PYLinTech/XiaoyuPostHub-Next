@@ -24,7 +24,7 @@ import FileKindIcon from '@/components/ui/FileKindIcon.vue'
 import OverlayScrollTrack from '@/components/ui/OverlayScrollTrack.vue'
 import { useContextMenu } from '@/composables/useContextMenu'
 import { hasOpenOverlay } from '@/composables/useOverlayStack'
-import { buildDeliveryParams, downloadWithPlan, resolveInlineImageUrl } from '@/delivery/client'
+import { buildDeliveryParams, downloadDelivery, resolveInlineImageUrl } from '@/delivery/client'
 import { copyWithToast, createRequestGate, describeError, logError } from '@/lib/async'
 import { formatBytes, formatTime, pad } from '@/lib/format'
 import { useOverlayScroll } from '@/lib/overlayScroll'
@@ -849,12 +849,16 @@ async function downloadPart(part: MailPart, messageId?: string): Promise<void> {
   if (!msgId || isPartBusy(part.id)) return
   setPartBusy(part.id, true)
   try {
-    const params = await buildDeliveryParams({ requireStream: true })
-    const plan = await api.post<DeliveryPlan>(
-      `/api/mail/messages/${encodeURIComponent(msgId)}/parts/${part.id}/delivery`,
-      { purpose: 'download', ...params },
-    )
-    await downloadWithPlan(plan, part.fileName || `attachment-${part.id}`, true)
+    await downloadDelivery({
+      fileName: part.fileName || `attachment-${part.id}`,
+      plainSize: part.sizePlain,
+      clearSessionOn401: true,
+      requestPlan: (params) =>
+        api.post<DeliveryPlan>(
+          `/api/mail/messages/${encodeURIComponent(msgId)}/parts/${part.id}/delivery`,
+          { purpose: 'download', ...params },
+        ),
+    })
   } catch (err) {
     logError('mail.part.delivery', err)
     toasts.error('下载失败', describeError(err))

@@ -13,6 +13,7 @@ import (
 type browserPlanRequest struct {
 	Path            string `json:"path"`
 	ClientPublicKey string `json:"clientPublicKey"`
+	PreferMode      string `json:"preferMode"`
 }
 
 type browserSettleRequest struct {
@@ -55,26 +56,42 @@ func runDirectDeliveryServer(addr string) {
 		}
 		req.Path = strings.TrimSpace(req.Path)
 		req.ClientPublicKey = strings.TrimSpace(req.ClientPublicKey)
+		preferMode := strings.TrimSpace(req.PreferMode)
 		if req.Path == "" {
 			exampleError(w, http.StatusBadRequest, "path 不能为空")
 			return
 		}
-		if req.ClientPublicKey == "" {
+		switch preferMode {
+		case "":
+			preferMode = "direct"
+		case "direct", "proxy_decrypt":
+		default:
+			exampleError(w, http.StatusBadRequest, "preferMode 仅支持 direct 或 proxy_decrypt")
+			return
+		}
+		if preferMode == "direct" && req.ClientPublicKey == "" {
 			exampleError(w, http.StatusBadRequest, "clientPublicKey 不能为空")
 			return
 		}
 		// 代传终端用户真实地址：站点看到的是本后端 IP，而实际直出下载的是浏览器用户，
 		// 传 clientIp 可将票据绑定至访客网段并记录访客地址。
-		plan, err := client.PrepareDownloadWithMode(r.Context(), req.Path, req.ClientPublicKey, false, "direct", visitorIP(r))
+		plan, err := client.PrepareDownloadWithMode(r.Context(), req.Path, req.ClientPublicKey, false, preferMode, visitorIP(r))
 		if err != nil {
 			exampleUpstreamError(w, err)
+			return
+		}
+		if plan.Mode == "proxy_decrypt" && plan.ContentForm == "plaintext" {
+			if base := strings.TrimRight(client.BaseURL, "/"); base != "" && strings.HasPrefix(plan.StreamURL, "/") {
+				plan.StreamURL = base + plan.StreamURL
+			}
+			exampleJSON(w, http.StatusOK, plan)
 			return
 		}
 		if plan.Mode != "direct" || plan.ContentForm != "ciphertext" {
 			// 不回执：密文票据一旦回执即按预扣全额结算，不回执则到期退款；
 			// proxy_decrypt 由服务端结算，回执也会被拒绝。
 			exampleError(w, http.StatusConflict,
-				"本次交付被降级为站点中转，浏览器无法直接从对象存储取密文；请确认目标对象存储池已开启公网直出并配置 public endpoint，且交付策略不为 proxy_decrypt_only（例如 direct_preferred，或 proxy_preferred 配合 preferMode=\"direct\"）")
+				"本次交付被降级为站点密文中转，浏览器无法直接从对象存储取密文；请确认目标对象存储池已开启公网直出并配置 public endpoint，或改用方式 1 后端中转，或传入 preferMode=\"proxy_decrypt\" 申请服务端明文流计划")
 			return
 		}
 		exampleJSON(w, http.StatusOK, plan)

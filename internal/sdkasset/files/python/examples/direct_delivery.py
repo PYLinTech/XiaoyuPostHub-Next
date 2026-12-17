@@ -25,7 +25,7 @@ PAGE = Path(__file__).resolve().parents[2] / "web" / "direct-delivery.html"
 MODULE = Path(__file__).resolve().parents[2] / "web" / "browser-delivery.mjs"
 sys.path.insert(0, str(SDK_DIR))
 
-from xiaoyuposthub_next_sdk_v5 import Client  # noqa: E402
+from xiaoyuposthub_next_sdk_v6 import Client  # noqa: E402
 
 PORT = int(os.environ.get("PORT", "8082"))
 MAX_BODY = 1 << 20

@@ -29,23 +29,24 @@ import (
 
 // DeliveryPlan 描述一次文件/附件/分享的交付方案（direct / proxy / proxy_decrypt）。
 type DeliveryPlan struct {
-	TicketID      string             `json:"ticketId"`
-	Purpose       store.Purpose      `json:"purpose"`
-	Mode          store.DeliveryMode `json:"mode"`
-	FileName      string             `json:"fileName"`
-	MimeType      string             `json:"mimeType"`
-	Checksum      string             `json:"checksum"`
-	SizePlain     int64              `json:"sizePlain"`
-	SizeWire      int64              `json:"sizeWire"`
-	ChunkLog2     int                `json:"chunkLog2"`
-	NoncePrefix   uint32             `json:"noncePrefix"`
-	ReservedBytes int64              `json:"reservedBytes"`
-	ContentForm   string             `json:"contentForm"`
-	DirectURL     string             `json:"directUrl,omitempty"`
-	StreamURL     string             `json:"streamUrl,omitempty"`
-	SettleURL     string             `json:"settleUrl"`
-	KeyEnvelope   string             `json:"keyEnvelope,omitempty"`
-	ExpiresAt     int64              `json:"expiresAt"`
+	TicketID             string             `json:"ticketId"`
+	Purpose              store.Purpose      `json:"purpose"`
+	Mode                 store.DeliveryMode `json:"mode"`
+	FileName             string             `json:"fileName"`
+	MimeType             string             `json:"mimeType"`
+	Checksum             string             `json:"checksum"`
+	SizePlain            int64              `json:"sizePlain"`
+	SizeWire             int64              `json:"sizeWire"`
+	ChunkLog2            int                `json:"chunkLog2"`
+	NoncePrefix          uint32             `json:"noncePrefix"`
+	ReservedBytes        int64              `json:"reservedBytes"`
+	ContentForm          string             `json:"contentForm"`
+	DirectURL            string             `json:"directUrl,omitempty"`
+	StreamURL            string             `json:"streamUrl,omitempty"`
+	SettleURL            string             `json:"settleUrl"`
+	KeyEnvelope          string             `json:"keyEnvelope,omitempty"`
+	LocalDecryptMaxBytes int64              `json:"localDecryptMaxBytes"`
+	ExpiresAt            int64              `json:"expiresAt"`
 }
 
 type DeliveryRequest struct {
@@ -193,6 +194,8 @@ func (s *Service) PrepareDelivery(ctx context.Context, p Principal, req Delivery
 		billingUserID = p.User.ID
 	}
 
+	rt := s.Settings.Runtime(ctx)
+
 	hasClientKey := strings.TrimSpace(req.ClientPublicKey) != ""
 	policy := managed.Config.EffectiveDeliveryPolicy()
 	canDirect := managed.Config.CanPresign() && req.File.SyncState != store.FileSyncCached
@@ -211,6 +214,12 @@ func (s *Service) PrepareDelivery(ctx context.Context, p Principal, req Delivery
 		mode = store.DeliveryDirect
 	default:
 		mode = store.DeliveryProxy
+	}
+	if req.Purpose == store.PurposeDownload &&
+		mode != store.DeliveryProxyDecrypt &&
+		rt.Delivery.LocalDecryptMaxBytes > 0 &&
+		req.File.SizePlain > rt.Delivery.LocalDecryptMaxBytes {
+		mode = store.DeliveryProxyDecrypt
 	}
 
 	var keyEnvelope string
@@ -252,7 +261,6 @@ func (s *Service) PrepareDelivery(ctx context.Context, p Principal, req Delivery
 		shareDownReserved = true
 	}
 
-	rt := s.Settings.Runtime(ctx)
 	ttl := rt.Delivery.TicketTTL
 	if ttl <= 0 {
 		ttl = 15 * time.Minute
@@ -317,23 +325,24 @@ func (s *Service) PrepareDelivery(ctx context.Context, p Principal, req Delivery
 		contentForm = "plaintext"
 	}
 	plan := DeliveryPlan{
-		TicketID:      ticket.ID,
-		Purpose:       req.Purpose,
-		Mode:          mode,
-		FileName:      req.FileName,
-		MimeType:      mimeType,
-		Checksum:      req.File.Checksum,
-		SizePlain:     req.File.SizePlain,
-		SizeWire:      req.File.SizeWire,
-		ChunkLog2:     chunkLog2,
-		NoncePrefix:   uint32(req.File.EncNoncePrefix),
-		ReservedBytes: reserved,
-		ContentForm:   contentForm,
-		DirectURL:     directURL,
-		StreamURL:     "/api/fs/stream?ticket=" + ticket.ID,
-		SettleURL:     "/api/fs/settle",
-		KeyEnvelope:   keyEnvelope,
-		ExpiresAt:     exp,
+		TicketID:             ticket.ID,
+		Purpose:              req.Purpose,
+		Mode:                 mode,
+		FileName:             req.FileName,
+		MimeType:             mimeType,
+		Checksum:             req.File.Checksum,
+		SizePlain:            req.File.SizePlain,
+		SizeWire:             req.File.SizeWire,
+		ChunkLog2:            chunkLog2,
+		NoncePrefix:          uint32(req.File.EncNoncePrefix),
+		ReservedBytes:        reserved,
+		ContentForm:          contentForm,
+		DirectURL:            directURL,
+		StreamURL:            "/api/fs/stream?ticket=" + ticket.ID,
+		SettleURL:            "/api/fs/settle",
+		KeyEnvelope:          keyEnvelope,
+		LocalDecryptMaxBytes: rt.Delivery.LocalDecryptMaxBytes,
+		ExpiresAt:            exp,
 	}
 	if mode == store.DeliveryDirect {
 		plan.StreamURL = ""
@@ -373,7 +382,7 @@ func (s *Service) streamFileResponse(
 		w.Header().Set("Content-Disposition", mime.FormatMediaType(disp, map[string]string{"filename": fileName}))
 	}
 
-	if r.Method == http.MethodHead {
+	writeStatus := func() {
 		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 		if isRange {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, totalSize))
@@ -381,6 +390,10 @@ func (s *Service) streamFileResponse(
 		} else {
 			w.WriteHeader(http.StatusOK)
 		}
+	}
+
+	if r.Method == http.MethodHead {
+		writeStatus()
 		return 0, nil, nil
 	}
 
@@ -409,13 +422,7 @@ func (s *Service) streamFileResponse(
 	}
 	defer body.Close()
 
-	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-	if isRange {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, totalSize))
-		w.WriteHeader(http.StatusPartialContent)
-	} else {
-		w.WriteHeader(http.StatusOK)
-	}
+	writeStatus()
 
 	written, copyErr = io.Copy(w, body)
 	return written, copyErr, nil

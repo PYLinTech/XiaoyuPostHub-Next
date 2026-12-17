@@ -41,28 +41,35 @@ const (
 
 	KeyCryptoKeys Key = "crypto.keys"
 
-	KeyDeliveryTicketTTL     Key = "delivery.ticket_ttl"
-	KeyDeliveryTicketMaxUses Key = "delivery.ticket_max_uses"
+	KeyDeliveryTicketTTL            Key = "delivery.ticket_ttl"
+	KeyDeliveryTicketMaxUses        Key = "delivery.ticket_max_uses"
+	KeyDeliveryLocalDecryptMaxBytes Key = "delivery.local_decrypt_max_bytes"
 
-	KeyUploadMaxFileBytes   Key = "upload.max_file_bytes"
-	KeyUploadSessionTTL     Key = "upload.session_ttl"
-	KeyUploadCacheEnabled   Key = "upload.cache_enabled"
-	KeyUploadCacheDir       Key = "upload.cache_dir"
-	KeyUploadCacheMaxBytes  Key = "upload.cache_max_bytes"
+	KeyUploadMaxFileBytes  Key = "upload.max_file_bytes"
+	KeyUploadSessionTTL    Key = "upload.session_ttl"
+	KeyUploadCacheEnabled  Key = "upload.cache_enabled"
+	KeyUploadCacheDir      Key = "upload.cache_dir"
+	KeyUploadCacheMaxBytes Key = "upload.cache_max_bytes"
 
 	KeyArchiveRetentionDays   Key = "archive.retention_days"
 	KeyArchiveSystemPurgeDays Key = "archive.system_purge_days"
 
-	KeyMailReceiveEnabled    Key = "mail.receive_enabled"
-	KeyMailMaxMessageBytes   Key = "mail.max_message_bytes"
-	KeyMailArchivePurgeDays  Key = "mail.archive_purge_days"
-	KeyMailAuthPolicy        Key = "mail.auth_policy"
+	KeyMailReceiveEnabled   Key = "mail.receive_enabled"
+	KeyMailMaxMessageBytes  Key = "mail.max_message_bytes"
+	KeyMailArchivePurgeDays Key = "mail.archive_purge_days"
+	KeyMailAuthPolicy       Key = "mail.auth_policy"
 )
 
 const (
 	MailAuthMark         = "mark"
 	MailAuthRejectDMARC  = "reject_dmarc"
 	MailAuthRejectStrict = "reject_strict"
+)
+
+const (
+	DefaultLocalDecryptMaxBytes int64 = 300 << 20 // 314572800 (300 MiB)
+	MinLocalDecryptMaxBytes     int64 = 1 << 20   // 1048576 (1 MiB)
+	MaxLocalDecryptMaxBytes     int64 = 2 << 30   // 2147483648 (2 GiB)
 )
 
 const (
@@ -132,8 +139,9 @@ type Runtime struct {
 		KeysJSON string
 	}
 	Delivery struct {
-		TicketTTL     time.Duration
-		TicketMaxUses int
+		TicketTTL            time.Duration
+		TicketMaxUses        int
+		LocalDecryptMaxBytes int64
 	}
 	Upload struct {
 		MaxFileBytes  *int64
@@ -160,7 +168,7 @@ func (r Runtime) MailEnabled() bool {
 }
 
 var registry = map[Key]Descriptor{
-	KeySiteName: {Key: KeySiteName, Type: TypeString, Default: "XiaoyuPostHub"},
+	KeySiteName:          {Key: KeySiteName, Type: TypeString, Default: "XiaoyuPostHub"},
 	KeySiteGuestDownload: {Key: KeySiteGuestDownload, Type: TypeBool, Default: "true", Validator: validateBool},
 	KeySiteGuestPreview:  {Key: KeySiteGuestPreview, Type: TypeBool, Default: "true", Validator: validateBool},
 	KeySiteSystemMode: {
@@ -188,8 +196,9 @@ var registry = map[Key]Descriptor{
 
 	KeyCryptoKeys: {Key: KeyCryptoKeys, Type: TypeSecret, Default: ""},
 
-	KeyDeliveryTicketTTL:     {Key: KeyDeliveryTicketTTL, Type: TypeDuration, Default: "15m", Validator: validateDurationPos},
-	KeyDeliveryTicketMaxUses: {Key: KeyDeliveryTicketMaxUses, Type: TypeInt, Default: "4096", Validator: validateIntRange(1, 1000000)},
+	KeyDeliveryTicketTTL:            {Key: KeyDeliveryTicketTTL, Type: TypeDuration, Default: "15m", Validator: validateDurationPos},
+	KeyDeliveryTicketMaxUses:        {Key: KeyDeliveryTicketMaxUses, Type: TypeInt, Default: "4096", Validator: validateIntRange(1, 1000000)},
+	KeyDeliveryLocalDecryptMaxBytes: {Key: KeyDeliveryLocalDecryptMaxBytes, Type: TypeInt, Default: strconv.FormatInt(DefaultLocalDecryptMaxBytes, 10), Validator: validateLocalDecryptMaxBytes},
 
 	KeyUploadMaxFileBytes:  {Key: KeyUploadMaxFileBytes, Type: TypeInt, Default: Unlimited, Validator: validateIntRangeOrUnlimited(1, 1<<45)},
 	KeyUploadSessionTTL:    {Key: KeyUploadSessionTTL, Type: TypeDuration, Default: "24h", Validator: validateDurationPos},
@@ -493,6 +502,12 @@ func buildRuntime(m map[Key]string) Runtime {
 
 	rt.Delivery.TicketTTL = parseDuration(m[KeyDeliveryTicketTTL], 15*time.Minute)
 	rt.Delivery.TicketMaxUses = parseInt(m[KeyDeliveryTicketMaxUses], 4096)
+	rt.Delivery.LocalDecryptMaxBytes = parseInt64Range(
+		m[KeyDeliveryLocalDecryptMaxBytes],
+		MinLocalDecryptMaxBytes,
+		MaxLocalDecryptMaxBytes,
+		DefaultLocalDecryptMaxBytes,
+	)
 
 	rt.Upload.MaxFileBytes = parsePositiveInt64Ptr(m[KeyUploadMaxFileBytes])
 	rt.Upload.SessionTTL = parseDuration(m[KeyUploadSessionTTL], 24*time.Hour)
@@ -537,6 +552,14 @@ func parseInt(s string, def int) int {
 func parseInt64(s string, def int64) int64 {
 	v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 	if err != nil {
+		return def
+	}
+	return v
+}
+
+func parseInt64Range(s string, minV, maxV, def int64) int64 {
+	v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil || v < minV || v > maxV {
 		return def
 	}
 	return v
@@ -630,6 +653,17 @@ func validateIntRange(minV, maxV int64) func(string) error {
 		}
 		return nil
 	}
+}
+
+func validateLocalDecryptMaxBytes(s string) error {
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return fmt.Errorf("必须是整数，且在 %d 到 %d 字节之间（1 MiB ~ 2 GiB）", MinLocalDecryptMaxBytes, MaxLocalDecryptMaxBytes)
+	}
+	if v < MinLocalDecryptMaxBytes || v > MaxLocalDecryptMaxBytes {
+		return fmt.Errorf("必须在 %d 到 %d 字节之间（1 MiB ~ 2 GiB）", MinLocalDecryptMaxBytes, MaxLocalDecryptMaxBytes)
+	}
+	return nil
 }
 
 func validateIntRangeOrUnlimited(minV, maxV int64) func(string) error {

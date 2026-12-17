@@ -44,15 +44,16 @@ func validateAccount(account string) error {
 }
 
 type SetupStatus struct {
-	NeedsSetup        bool   `json:"needsSetup"`
-	SiteName          string `json:"siteName"`
-	SystemMode        string `json:"systemMode"`
-	MailEnabled       bool   `json:"mailEnabled"`
-	RegisterMode      string `json:"registerMode"`
-	GuestDownload     bool   `json:"guestDownload"`
-	GuestPreview      bool   `json:"guestPreview"`
-	DirectLinkEnabled bool   `json:"directLinkEnabled"`
-	APIEnabled        bool   `json:"apiEnabled"`
+	NeedsSetup           bool                         `json:"needsSetup"`
+	SiteName             string                       `json:"siteName"`
+	SystemMode           string                       `json:"systemMode"`
+	MailEnabled          bool                         `json:"mailEnabled"`
+	RegisterMode         string                       `json:"registerMode"`
+	GuestDownload        bool                         `json:"guestDownload"`
+	GuestPreview         bool                         `json:"guestPreview"`
+	DirectLinkEnabled    bool                         `json:"directLinkEnabled"`
+	APIEnabled           bool                         `json:"apiEnabled"`
+	LocalDecryptMaxBytes int64                        `json:"localDecryptMaxBytes"`
 	StorageConfigured    bool                         `json:"storageConfigured"`
 	StorageCount         int                          `json:"storageCount"`
 	EncryptionConfigured bool                         `json:"encryptionConfigured"`
@@ -69,20 +70,20 @@ type AuthSessionResult struct {
 }
 
 type PublicUserView struct {
-	ID               int64            `json:"id"`
-	Account          string           `json:"account"`
-	DisplayName      string           `json:"displayName"`
-	GroupName        string           `json:"groupName"`
-	GroupPriority    int              `json:"groupPriority"`
-	Permissions      int64            `json:"permissions"`
-	PermissionExt    string           `json:"permissionExt"`
-	DefaultStorageID string           `json:"defaultStorageId,omitempty"`
+	ID               int64             `json:"id"`
+	Account          string            `json:"account"`
+	DisplayName      string            `json:"displayName"`
+	GroupName        string            `json:"groupName"`
+	GroupPriority    int               `json:"groupPriority"`
+	Permissions      int64             `json:"permissions"`
+	PermissionExt    string            `json:"permissionExt"`
+	DefaultStorageID string            `json:"defaultStorageId,omitempty"`
 	Quotas           map[string]*int64 `json:"quotas"`
-	StorageUsed      int64            `json:"storageUsed"`
-	MailStorageUsed  int64            `json:"mailStorageUsed"`
-	Status           store.UserStatus `json:"status"`
-	CreatedAt        int64            `json:"createdAt"`
-	LastLoginAt      int64            `json:"lastLoginAt"`
+	StorageUsed      int64             `json:"storageUsed"`
+	MailStorageUsed  int64             `json:"mailStorageUsed"`
+	Status           store.UserStatus  `json:"status"`
+	CreatedAt        int64             `json:"createdAt"`
+	LastLoginAt      int64             `json:"lastLoginAt"`
 }
 
 func (s *Service) SetupStatus(ctx context.Context) (SetupStatus, error) {
@@ -99,15 +100,16 @@ func (s *Service) SetupStatus(ctx context.Context) (SetupStatus, error) {
 		}
 	}
 	return SetupStatus{
-		NeedsSetup:        cnt == 0,
-		SiteName:          rt.Site.Name,
-		SystemMode:        rt.Site.SystemMode,
-		MailEnabled:       rt.MailEnabled(),
-		RegisterMode:      rt.Auth.RegisterMode,
-		GuestDownload:     rt.Site.GuestDownload,
-		GuestPreview:      rt.Site.GuestPreview,
-		DirectLinkEnabled: rt.Site.DirectLinkEnabled,
-		APIEnabled:        rt.Site.APIEnabled,
+		NeedsSetup:           cnt == 0,
+		SiteName:             rt.Site.Name,
+		SystemMode:           rt.Site.SystemMode,
+		MailEnabled:          rt.MailEnabled(),
+		RegisterMode:         rt.Auth.RegisterMode,
+		GuestDownload:        rt.Site.GuestDownload,
+		GuestPreview:         rt.Site.GuestPreview,
+		DirectLinkEnabled:    rt.Site.DirectLinkEnabled,
+		APIEnabled:           rt.Site.APIEnabled,
+		LocalDecryptMaxBytes: rt.Delivery.LocalDecryptMaxBytes,
 		StorageConfigured:    activeCount > 0,
 		StorageCount:         len(pools),
 		EncryptionConfigured: s.hasAnyKEK(),

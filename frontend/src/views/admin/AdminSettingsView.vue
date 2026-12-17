@@ -127,6 +127,12 @@ const SETTING_GROUPS: Array<{ title: string; items: SettingFieldDef[] }> = [
         kind: 'text',
       },
       {
+        key: 'delivery.local_decrypt_max_bytes',
+        label: '最大本地解密大小',
+        desc: '单位为字节（默认 314572800，即 300 MiB；范围 1 MiB ~ 2 GiB）；明文超过该值的下载由服务端自动改走服务端明文流，浏览器不再本地解密；保存后立即对新建交付计划生效（已打开页面中用于提示的缓存值会在刷新/重新加载站点信息后更新）',
+        kind: 'text',
+      },
+      {
         key: 'upload.max_file_bytes',
         label: '单文件体积上限',
         desc: '单位为字节，填 unlimited 表示不限制',

@@ -175,6 +175,12 @@ func main() {
 		defer wg.Done()
 		waitSync()
 	}()
+	waitCloud := svc.StartCloudDownloadWorker(stopCtx)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		waitCloud()
+	}()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()

@@ -211,6 +211,35 @@ CREATE INDEX IF NOT EXISTS idx_upload_tasks_user_state ON upload_tasks(user_id, 
 CREATE INDEX IF NOT EXISTS idx_upload_tasks_exp        ON upload_tasks(expires_at);
 CREATE INDEX IF NOT EXISTS idx_upload_tasks_storage    ON upload_tasks(storage_id);
 
+CREATE TABLE IF NOT EXISTS cloud_download_tasks (
+    id                 TEXT PRIMARY KEY,
+    user_id            INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    source_url         TEXT NOT NULL,
+    final_url          TEXT NOT NULL DEFAULT '',
+    target_parent_path TEXT NOT NULL,
+    requested_name     TEXT NOT NULL DEFAULT '',
+    resolved_name      TEXT NOT NULL DEFAULT '',
+    conflict_action    TEXT NOT NULL DEFAULT 'rename' CHECK (conflict_action IN ('rename', 'overwrite', 'skip')),
+    state              TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'downloading', 'saving', 'done', 'failed', 'canceled')),
+    downloaded_bytes   INTEGER NOT NULL DEFAULT 0 CHECK (downloaded_bytes >= 0),
+    total_bytes        INTEGER NOT NULL DEFAULT -1 CHECK (total_bytes >= -1),
+    content_type       TEXT NOT NULL DEFAULT '',
+    error_code         TEXT NOT NULL DEFAULT '',
+    error_message      TEXT NOT NULL DEFAULT '',
+    attempts           INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    result_path        TEXT NOT NULL DEFAULT '',
+    file_checksum      TEXT NOT NULL DEFAULT '',
+    created_at         INTEGER NOT NULL,
+    started_at         INTEGER NOT NULL DEFAULT 0,
+    finished_at        INTEGER NOT NULL DEFAULT 0,
+    updated_at         INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_cdl_user_created  ON cloud_download_tasks(user_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_cdl_state_created ON cloud_download_tasks(state, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_cdl_user_state    ON cloud_download_tasks(user_id, state);
+CREATE INDEX IF NOT EXISTS idx_cdl_finished      ON cloud_download_tasks(state, finished_at);
+
 CREATE TABLE IF NOT EXISTS shares (
     id             TEXT PRIMARY KEY,
     user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

@@ -6,7 +6,7 @@ import FileKindIcon from '@/components/ui/FileKindIcon.vue'
 import FilePreviewModal from '@/components/FilePreviewModal.vue'
 import { api, ApiError } from '@/api/client'
 import type { DeliveryPlan, PickupCodeInfo, PickupResolveResult, ShareNodeItem, SharePublicMeta } from '@/api/types'
-import { buildDeliveryParams, downloadWithPlan } from '@/delivery/client'
+import { buildDeliveryParams, downloadDelivery } from '@/delivery/client'
 import { createRequestGate, describeError, logError } from '@/lib/async'
 import { baseName, formatBytes, formatTime } from '@/lib/format'
 import { detectPreviewKind, isStreamPreviewKind } from '@/lib/previewKind'
@@ -252,32 +252,6 @@ async function resolve(input?: string): Promise<void> {
   }
 }
 
-async function requestDownloadDelivery(): Promise<{
-  plan: DeliveryPlan
-  shareId: string
-  pickupCode: string
-} | null> {
-  const current = meta.value
-  const activePickup = pickup.value
-  if (!current || !activePickup) return null
-  try {
-    const params = await buildDeliveryParams({ requireStream: true })
-    const plan = await api.post<DeliveryPlan>(
-      `/api/p/${encodeURIComponent(activePickup.code)}/download`,
-      {
-        targetPath: primaryNode.value?.path ?? '',
-        ...params,
-      },
-      false,
-    )
-    return { plan, shareId: current.id, pickupCode: activePickup.code }
-  } catch (err) {
-    logError('pickup-delivery', err)
-    toasts.error(describeError(err))
-    return null
-  }
-}
-
 async function loadPickupPreviewPlan(opts?: { forceProxyDecrypt?: boolean }): Promise<DeliveryPlan> {
   const current = meta.value
   const activePickup = pickup.value
@@ -306,15 +280,37 @@ function openPreview(): void {
 
 async function download(): Promise<void> {
   if (downloading.value || !canDownload.value || deliveryLimitReached.value) return
+  const initialMeta = meta.value
+  const initialPickup = pickup.value
+  if (!initialMeta || !initialPickup) return
+  const shareId = initialMeta.id
+  const pickupCode = initialPickup.code
   downloading.value = true
   try {
-    const delivered = await requestDownloadDelivery()
-    if (!delivered) return
-    await downloadWithPlan(delivered.plan, fileName.value || 'download', false)
-    if (meta.value?.id === delivered.shareId) {
+    await downloadDelivery({
+      fileName: fileName.value || 'download',
+      plainSize: primaryNode.value?.size,
+      clearSessionOn401: false,
+      requestPlan: async (params) => {
+        const current = meta.value
+        const activePickup = pickup.value
+        if (!current || !activePickup) {
+          throw new Error('分享信息已失效')
+        }
+        return api.post<DeliveryPlan>(
+          `/api/p/${encodeURIComponent(activePickup.code)}/download`,
+          {
+            targetPath: primaryNode.value?.path ?? '',
+            ...params,
+          },
+          false,
+        )
+      },
+    })
+    if (meta.value?.id === shareId) {
       meta.value.downloads += 1
     }
-    if (pickup.value?.code === delivered.pickupCode) {
+    if (pickup.value?.code === pickupCode) {
       pickup.value.usedCount += 1
     }
   } catch (err) {

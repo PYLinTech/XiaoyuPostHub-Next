@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""XiaoyuPostHub-Next Python SDK 示例。
+"""XiaoyuPostHub-Next Python SDK 示例（v6）。
 
 站点地址默认从 ../config.json 读取，可在 Client 的 base_url 参数覆盖；
 API Key 只来自参数或 XIAOYU_API_KEY。
@@ -8,7 +8,7 @@ API Key 只来自参数或 XIAOYU_API_KEY。
 只做存储集成时直接使用 upload/download，无需创建分享或直链。
 密文计划在客户端本地做 XPH 解密并核对文件头与交付记录；
 明文计划同样核对长度和 SHA-256，校验通过后才替换目标文件。
-覆盖文件树、上传任务、下载/预览、分享与取件码、直链、归档和公告等用户侧操作。
+覆盖文件树、上传任务、下载/预览、云下载、分享与取件码、直链、归档和公告等用户侧操作。
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -35,12 +36,14 @@ CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
 
 
 class APIError(Exception):
-    def __init__(self, status: int, message: str, detail: str = "", retry_after: int | None = None):
+    def __init__(self, status: int, message: str, detail: str = "",
+                 retry_after: int | None = None, code: str = ""):
         super().__init__(message)
         self.status = status
         self.message = message
         self.detail = detail
         self.retry_after = retry_after
+        self.code = code
 
 
 def load_base_url() -> str:
@@ -60,12 +63,36 @@ def _path(value: str) -> str:
     return urllib.parse.quote(str(value), safe="")
 
 
-def _open_url(url: str, headers: dict[str, str] | None = None) -> Any:
+def _sanitize_file_name(raw: Any, fallback: str = "download.bin") -> str:
+    """清洗服务端交付计划中的文件名，剔除控制字符、路径分隔符与首尾空白/点。"""
+    text = "" if raw is None else str(raw)
+    cleaned = re.sub(r"[\x00-\x1f\x7f/\\]", "", text)
+    cleaned = re.sub(r"^[\s.]+|[\s.]+$", "", cleaned)
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned
+
+
+def _resolve_download_dest(dest: str, plan_file_name: Any) -> str:
+    """当目标为目录时按清洗后的计划文件名落盘，并确保不越出目标目录。"""
+    target = Path(dest)
+    is_dir = dest.endswith(("/", "\\")) or target.is_dir()
+    if not is_dir:
+        return dest
+    base_dir = target.resolve()
+    safe_name = _sanitize_file_name(plan_file_name)
+    resolved = (base_dir / safe_name).resolve()
+    if resolved.parent != base_dir or resolved == base_dir:
+        raise APIError(0, "非法的下载目标文件名", str(plan_file_name or ""))
+    return str(resolved)
+
+
+def _open_url(url: str, headers: dict[str, str] | None = None, timeout: float = 60.0) -> Any:
     """只允许 http(s)：交付计划里的地址来自服务端，但配置文件也可能被改坏。"""
     scheme = urllib.parse.urlsplit(url).scheme.lower()
     if scheme not in ("http", "https"):
         raise ValueError(f"不支持的地址协议：{scheme or '空'}")
-    return urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}))
+    return urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=timeout)
 
 
 def _retry_after(headers) -> int | None:
@@ -81,14 +108,15 @@ def _retry_after(headers) -> int | None:
 
 def _http_error(exc: urllib.error.HTTPError) -> APIError:
     raw = exc.read().decode("utf-8", "replace")
-    message, detail = f"HTTP {exc.code}", raw[:500]
+    message, detail, code = f"HTTP {exc.code}", raw[:500], ""
     try:
         err = json.loads(raw).get("error") or {}
         message = err.get("message") or message
         detail = err.get("detail") or detail
+        code = str(err.get("code") or "")
     except Exception:
         pass
-    return APIError(exc.code, message, detail, _retry_after(exc.headers))
+    return APIError(exc.code, message, detail, _retry_after(exc.headers), code)
 
 
 def _network_error(exc: urllib.error.URLError) -> APIError:
@@ -100,18 +128,24 @@ def _parse_envelope(resp: Any, default_data: Any = None) -> Any:
     if payload.get("error"):
         err = payload["error"]
         status = getattr(resp, "status", 0) or 0
-        raise APIError(status, err.get("message", "请求失败"), err.get("detail", ""))
+        raise APIError(
+            status,
+            err.get("message", "请求失败"),
+            err.get("detail", ""),
+            None,
+            str(err.get("code") or ""),
+        )
     data = payload.get("data")
     if data is not None:
         return data
     return {} if default_data is None else default_data
 
 
-def sdk_version(base_url: str = "") -> str:
+def sdk_version(base_url: str = "", timeout: float = 60.0) -> str:
     """查询站点公开的示例 SDK 版本；不需要 API Key。"""
     base = _normalize_base_url(base_url or load_base_url())
     try:
-        with _open_url(base + "/api/sdk/version") as resp:
+        with _open_url(base + "/api/sdk/version", timeout=timeout) as resp:
             data = _parse_envelope(resp, {})
     except urllib.error.HTTPError as exc:
         raise _http_error(exc) from None
@@ -123,16 +157,17 @@ def sdk_version(base_url: str = "") -> str:
 class Client:
     UPLOAD_WORKERS = 3
 
-    def __init__(self, api_key: str = "", base_url: str = ""):
+    def __init__(self, api_key: str = "", base_url: str = "", timeout: float = 60.0):
         self.api_key = api_key or os.environ.get("XIAOYU_API_KEY", "")
         if not self.api_key:
             raise ValueError("缺少 API Key：设置 XIAOYU_API_KEY 或传入 api_key")
         self.base_url = _normalize_base_url(base_url or load_base_url())
+        self.timeout = timeout
 
     # ---------------------------------------------------------------- 版本
     def sdk_version(self) -> str:
         """返回站点当前的示例 SDK 版本；该公开接口不发送 API Key。"""
-        return sdk_version(self.base_url)
+        return sdk_version(self.base_url, timeout=self.timeout)
 
     # ---------------------------------------------------------------- HTTP
     def _open(self, method: str, path: str, data: bytes | None = None,
@@ -141,7 +176,7 @@ class Client:
         merged.update(headers or {})
         req = urllib.request.Request(self.base_url + path, data=data, method=method, headers=merged)
         try:
-            return urllib.request.urlopen(req)
+            return urllib.request.urlopen(req, timeout=self.timeout)
         except urllib.error.HTTPError as exc:
             raise _http_error(exc) from None
         except urllib.error.URLError as exc:
@@ -172,7 +207,7 @@ class Client:
         target = self._site_url(url) if auth else self._resolve_url(url)
         headers = {"Authorization": f"Bearer {self.api_key}"} if auth else {}
         try:
-            with _open_url(target, headers) as src, open(dest, "wb") as out:
+            with _open_url(target, headers, timeout=self.timeout) as src, open(dest, "wb") as out:
                 while True:
                     chunk = src.read(1 << 20)
                     if not chunk:
@@ -327,6 +362,9 @@ class Client:
                          client_ip: str = "", prefer_mode: str = "") -> dict:
         """请求交付计划：只协商通道与密钥，不下载任何字节。
 
+        返回计划包含 localDecryptMaxBytes（单位字节），其阈值由服务端动态配置
+        （delivery.local_decrypt_max_bytes）决定，表示客户端本地解密的明文大小上限；
+        下载用途下明文体积超过该上限时，服务端会自动降级为 proxy_decrypt 明文流计划。
         client_public_key 是 base64 SPKI DER；密文计划会附带用该公钥封装的内容密钥。
         prefer_mode 可选 "direct" | "proxy" | "proxy_decrypt"，覆盖默认调度策略。
         client_ip 可选，代传终端用户真实地址（仅 API Key 身份生效），将票据绑定至访客网段。
@@ -351,6 +389,7 @@ class Client:
         })
 
     def _fetch_plain(self, plan: dict, dest: str) -> None:
+        dest = _resolve_download_dest(dest, plan.get("fileName"))
         target = Path(dest)
         temp = tempfile.NamedTemporaryFile(
             prefix=f".{target.name}.", dir=str(target.parent), delete=False)
@@ -360,7 +399,7 @@ class Client:
         try:
             digest = hashlib.sha256()
             done = 0
-            with _open_url(self._site_url(plan["streamUrl"]), headers) as src, \
+            with _open_url(self._site_url(plan["streamUrl"]), headers, timeout=self.timeout) as src, \
                     open(temp_path, "wb") as out:
                 while True:
                     chunk = src.read(1 << 20)
@@ -392,13 +431,52 @@ class Client:
         private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         pub = private_key.public_key().public_bytes(
             serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        pub_b64 = base64.b64encode(pub).decode("ascii")
         plan = self.prepare_download(
-            path, base64.b64encode(pub).decode("ascii"), preview, prefer_mode=prefer_mode)
+            path, pub_b64, preview, prefer_mode=prefer_mode)
+        raw_limit = plan.get("localDecryptMaxBytes")
+        raw_plain_size = plan.get("plainSize")
+        limit = (
+            int(raw_limit)
+            if isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool)
+            else 0
+        )
+        plain_size = (
+            int(raw_plain_size)
+            if isinstance(raw_plain_size, (int, float)) and not isinstance(raw_plain_size, bool)
+            else 0
+        )
+        if plan.get("contentForm") != "plaintext" and limit > 0 and plain_size > limit:
+            plan = self.prepare_download(
+                path, pub_b64, preview, prefer_mode="proxy_decrypt")
+            retry_raw_limit = plan.get("localDecryptMaxBytes")
+            retry_raw_plain_size = plan.get("plainSize")
+            retry_limit = (
+                int(retry_raw_limit)
+                if isinstance(retry_raw_limit, (int, float)) and not isinstance(retry_raw_limit, bool)
+                else 0
+            )
+            retry_plain_size = (
+                int(retry_raw_plain_size)
+                if isinstance(retry_raw_plain_size, (int, float)) and not isinstance(retry_raw_plain_size, bool)
+                else 0
+            )
+            if (
+                plan.get("contentForm") != "plaintext"
+                and retry_limit > 0
+                and retry_plain_size > retry_limit
+            ):
+                raise APIError(
+                    0,
+                    f"明文大小超过服务端配置的本地解密上限（明文 {retry_plain_size} 字节，上限 {retry_limit} 字节），且服务端未返回明文流计划",
+                    "",
+                )
+        target_dest = _resolve_download_dest(dest, plan.get("fileName"))
         mode, meta = plan.get("mode"), plan.get("encryption") or {}
         if plan.get("contentForm") == "plaintext":
             if not plan.get("streamUrl"):
                 raise APIError(0, "交付计划缺少可下载地址", "")
-            self._fetch_plain(plan, dest)
+            self._fetch_plain(plan, target_dest)
             return plan
         if not meta.get("keyEnvelope"):
             raise APIError(0, "交付计划缺少解密材料", "")
@@ -413,7 +491,7 @@ class Client:
                 self._fetch(plan["streamUrl"], temp_path, auth=True)
             else:
                 raise APIError(0, "交付计划缺少可下载地址", "")
-            self._decrypt_file(temp_path, dest, plan, private_key)
+            self._decrypt_file(temp_path, target_dest, plan, private_key)
         finally:
             # 失败时不回执：密文票据一旦回执即按预扣全额结算，不回执则到期退款。
             Path(temp_path).unlink(missing_ok=True)
@@ -427,6 +505,7 @@ class Client:
         return plan
 
     def _decrypt_file(self, cipher_path: str, dest: str, plan: dict, private_key) -> None:
+        dest = _resolve_download_dest(dest, plan.get("fileName"))
         meta = plan.get("encryption") or {}
         if not meta.get("keyEnvelope"):
             raise APIError(0, "交付计划缺少解密材料", "")
@@ -550,9 +629,12 @@ class Client:
             f"/api/share/{_path(share_id)}/accesses?{urllib.parse.urlencode(query)}",
         )
 
-    def create_pickup(self, share_id: str, max_uses: int = 1) -> dict:
+    def create_pickup(self, share_id: str, max_uses: int = 1, ttl_sec: int = 0) -> dict:
+        body: dict[str, Any] = {"maxUses": max_uses}
+        if ttl_sec and ttl_sec > 0:
+            body["ttlSec"] = int(ttl_sec)
         return self.request(
-            "POST", f"/api/share/{_path(share_id)}/pickup", {"maxUses": max_uses},
+            "POST", f"/api/share/{_path(share_id)}/pickup", body,
         )["pickup"]
 
     def list_pickups(self, share_id: str) -> dict:
@@ -651,6 +733,53 @@ class Client:
     def clear_all_archive(self) -> dict:
         return self.request("POST", "/api/archive/clear-all")
 
+    # ---------------------------------------------------------------- 云下载
+    def create_cloud_download(self, url: str, *, parent_path: str = "/",
+                              file_name: str = "", conflict_action: str = "rename") -> dict:
+        body: dict[str, Any] = {
+            "url": url,
+            "parentPath": parent_path or "/",
+            "conflictAction": conflict_action or "rename",
+        }
+        if file_name:
+            body["fileName"] = file_name
+        return self.request("POST", "/api/cloud-download", body)["task"]
+
+    def list_cloud_downloads(self, *, status: str = "all", limit: int = 50,
+                             offset: int = 0) -> dict:
+        query = urllib.parse.urlencode({
+            "status": status or "all",
+            "limit": limit,
+            "offset": offset,
+        })
+        return self.request("GET", f"/api/cloud-download?{query}")
+
+    def get_cloud_download(self, task_id: str) -> dict:
+        return self.request("GET", f"/api/cloud-download/{_path(task_id)}")["task"]
+
+    def cancel_cloud_download(self, task_id: str) -> dict:
+        return self.request("POST", f"/api/cloud-download/{_path(task_id)}/cancel")["task"]
+
+    def retry_cloud_download(self, task_id: str) -> dict:
+        return self.request("POST", f"/api/cloud-download/{_path(task_id)}/retry")["task"]
+
+    def delete_cloud_download(self, task_id: str) -> dict:
+        return self.request("DELETE", f"/api/cloud-download/{_path(task_id)}")
+
+    def wait_cloud_download(self, task_id: str, *, poll_interval: float = 1.0,
+                            timeout: float = 1800.0) -> dict:
+        interval = poll_interval if poll_interval > 0 else 1.0
+        limit_sec = timeout if timeout > 0 else 1800.0
+        deadline = time.monotonic() + limit_sec
+        while True:
+            task = self.get_cloud_download(task_id)
+            if task.get("state") in ("done", "failed", "canceled"):
+                return task
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("等待云下载超时")
+            time.sleep(min(interval, remaining))
+
     # ---------------------------------------------------------------- 公告
     def list_announcements(self, kinds: list[str] | None = None) -> dict:
         query = urllib.parse.urlencode({"kinds": ",".join(kinds)}) if kinds else ""
@@ -658,15 +787,83 @@ class Client:
         return self.request("GET", f"/api/announcements{suffix}")
 
 
+def _print_usage() -> None:
+    print("用法: python xiaoyuposthub_next_sdk_v6.py --version")
+    print("      python xiaoyuposthub_next_sdk_v6.py <本地文件> [目标目录]")
+    print("      python xiaoyuposthub_next_sdk_v6.py --cloud-download <url> [parentPath] "
+          "[--name <name>] [--conflict <rename|overwrite|skip>] [--poll-ms <ms>]")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) == 2 and sys.argv[1] == "--version":
+    args = sys.argv[1:]
+    if len(args) == 1 and args[0] == "--version":
         print(sdk_version())
         raise SystemExit(0)
-    if len(sys.argv) < 2:
-        print("用法: python xiaoyuposthub_next_sdk_v5.py --version")
-        print("      python xiaoyuposthub_next_sdk_v5.py <本地文件> [目标目录]")
+    if args and args[0] == "--cloud-download":
+        file_name = ""
+        conflict_action = "rename"
+        poll_ms = 1000
+        positional: list[str] = []
+        i = 1
+        while i < len(args):
+            arg = args[i]
+            if arg == "--name" and i + 1 < len(args):
+                file_name = args[i + 1]
+                i += 2
+            elif arg.startswith("--name="):
+                file_name = arg.split("=", 1)[1]
+                i += 1
+            elif arg == "--conflict" and i + 1 < len(args):
+                conflict_action = args[i + 1]
+                i += 2
+            elif arg.startswith("--conflict="):
+                conflict_action = arg.split("=", 1)[1]
+                i += 1
+            elif arg == "--poll-ms" and i + 1 < len(args):
+                try:
+                    poll_ms = int(args[i + 1])
+                except ValueError:
+                    _print_usage()
+                    raise SystemExit(2)
+                i += 2
+            elif arg.startswith("--poll-ms="):
+                try:
+                    poll_ms = int(arg.split("=", 1)[1])
+                except ValueError:
+                    _print_usage()
+                    raise SystemExit(2)
+                i += 1
+            elif arg.startswith("-"):
+                print(f"未知选项: {arg}", file=sys.stderr)
+                _print_usage()
+                raise SystemExit(2)
+            else:
+                positional.append(arg)
+                i += 1
+        if not positional or poll_ms <= 0:
+            _print_usage()
+            raise SystemExit(2)
+        target_url = positional[0]
+        parent_path = positional[1] if len(positional) > 1 else "/"
+        client = Client()
+        created = client.create_cloud_download(
+            target_url,
+            parent_path=parent_path,
+            file_name=file_name,
+            conflict_action=conflict_action,
+        )
+        final_task = client.wait_cloud_download(
+            created["id"],
+            poll_interval=poll_ms / 1000.0,
+        )
+        print(json.dumps(final_task, ensure_ascii=False, indent=2))
+        if final_task.get("state") != "done":
+            sys.exit(1)
+        raise SystemExit(0)
+    if not args or args[0].startswith("-"):
+        _print_usage()
         raise SystemExit(2)
     client = Client()
-    local, parent = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "/"
+    local, parent = args[0], args[1] if len(args) > 1 else "/"
     result = client.upload(local, parent)
     print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -16,11 +16,11 @@ import (
 //go:embed files
 var files embed.FS
 
-// Version 是示例 SDK 的版本号。SDK 仅包含用户态文件、上传、交付、分享、直链与归档接口
+// Version 是示例 SDK 的版本号。SDK 仅包含用户态文件、上传、交付、分享、直链、归档与云下载接口
 // （不包含管理中心接口）。所有路径参数均相对于 API Key 绑定的工作区根目录；交付采用统一
 // 交付计划（direct 预签名对象存储直出密文 / proxy 站点密文中转 / proxy_decrypt 服务端流式解密），
 // 并支持代传访客 clientIp 与规范化票据结算。
-const Version = "v5"
+const Version = "v6"
 
 // isJunkAsset 排除编辑器与解释器留下的文件，避免它们随嵌入资源进入压缩包。
 func isJunkAsset(name string) bool {

@@ -1,4 +1,4 @@
-import { createStreamReader, toArrayBuffer, toArrayBufferBytes } from '@/lib/binary'
+import { createStreamReader, toArrayBufferBytes } from '@/lib/binary'
 
 export const MAGIC = 'XPHCRPT1'
 export const HEADER_SIZE = 64
@@ -161,13 +161,48 @@ export async function decryptAll(
   return out
 }
 
-export async function fetchAndDecryptStream(
-  url: string,
+export interface XphStreamSink {
+  prepare?(hdr: XphHeader): void | Promise<void>
+  write(chunk: Uint8Array): Promise<void>
+}
+
+export interface DecryptXphStreamOptions {
+  maxPlainSize?: number
+  expectedPlainSize?: number
+  expectedCipherSize?: number
+  sameOrigin?: boolean
+  signal?: AbortSignal
+  onProgress?: (decryptedBytes: number) => void
+}
+
+function assertHeaderExpectations(hdr: XphHeader, options: DecryptXphStreamOptions): void {
+  if (options.maxPlainSize !== undefined && hdr.plainSize > options.maxPlainSize) {
+    throw new Error('文件体积超过在线预览上限，请下载后查看')
+  }
+  if (options.expectedPlainSize !== undefined && hdr.plainSize !== options.expectedPlainSize) {
+    throw new Error(
+      `xph: 明文长度不一致 (期望 ${options.expectedPlainSize}, 实际 ${hdr.plainSize})`,
+    )
+  }
+  if (options.expectedCipherSize !== undefined && hdr.cipherSize !== options.expectedCipherSize) {
+    throw new Error(
+      `xph: 密文长度不一致 (期望 ${options.expectedCipherSize}, 实际 ${hdr.cipherSize})`,
+    )
+  }
+}
+
+export async function decryptXphStream(
+  sourceUrl: string,
   rawDek: Uint8Array,
-  options: { maxBytes?: number; signal?: AbortSignal; sameOrigin?: boolean } = {},
-): Promise<ArrayBuffer> {
-  const { maxBytes, signal, sameOrigin = true } = options
-  const resp = await fetch(url, {
+  options: DecryptXphStreamOptions,
+  sink: XphStreamSink,
+): Promise<number> {
+  const { sameOrigin = true, signal, onProgress } = options
+  if (signal?.aborted) {
+    throw new DOMException('已取消', 'AbortError')
+  }
+
+  const resp = await fetch(sourceUrl, {
     mode: sameOrigin ? 'same-origin' : 'cors',
     credentials: sameOrigin ? 'include' : 'omit',
     signal,
@@ -175,76 +210,130 @@ export async function fetchAndDecryptStream(
   if (!resp.ok) {
     throw new Error(`拉取密文失败（HTTP ${resp.status}）`)
   }
+
   if (!resp.body) {
     const raw = new Uint8Array(await resp.arrayBuffer())
     const hdr = parseHeader(raw)
-    if (maxBytes !== undefined && hdr.plainSize > maxBytes) {
-      throw new Error('文件体积超过在线预览上限，请下载后查看')
+    assertHeaderExpectations(hdr, options)
+    if (raw.byteLength !== hdr.cipherSize) {
+      throw new Error(`xph: 密文长度不一致 (期望 ${hdr.cipherSize}, 实际 ${raw.byteLength})`)
+    }
+    await sink.prepare?.(hdr)
+    if (hdr.plainSize === 0) {
+      return 0
     }
     const plain = await decryptAll(raw, rawDek, signal)
-    return toArrayBuffer(plain)
+    if (plain.byteLength !== hdr.plainSize) {
+      throw new Error(`xph: 解密字节数不一致 (期望 ${hdr.plainSize}, 实际 ${plain.byteLength})`)
+    }
+    if (signal?.aborted) {
+      throw new DOMException('已取消', 'AbortError')
+    }
+    await sink.write(plain)
+    onProgress?.(plain.byteLength)
+    return plain.byteLength
   }
 
   const stream = createStreamReader(resp.body.getReader())
-
   let succeeded = false
   try {
+    if (signal?.aborted) {
+      throw new DOMException('已取消', 'AbortError')
+    }
     const hdrBuf = await stream.readExact(HEADER_SIZE)
     if (!hdrBuf) {
       throw new Error('xph: 文件头不足 64 字节')
     }
     const hdr = parseHeader(hdrBuf)
-    if (maxBytes !== undefined && hdr.plainSize > maxBytes) {
-      throw new Error('文件体积超过在线预览上限，请下载后查看')
-    }
+    assertHeaderExpectations(hdr, options)
+    await sink.prepare?.(hdr)
     if (hdr.plainSize === 0) {
       succeeded = true
-      return new ArrayBuffer(0)
+      return 0
     }
 
     const key = await importAesGcmKey(rawDek, ['decrypt'])
-    const out = new Uint8Array(hdr.plainSize)
-    const inFlight = new Set<Promise<void>>()
-    let firstErr: unknown = null
+    const pending: Array<Promise<Uint8Array>> = []
+    let decryptedBytes = 0
 
     for (let i = 0; i < hdr.blockCount; i++) {
       if (signal?.aborted) {
         throw new DOMException('已取消', 'AbortError')
       }
-      if (firstErr) break
 
       const cLen = payloadLen(hdr, i) + TAG_SIZE
       const blkCipher = await stream.readExact(cLen)
       if (!blkCipher) {
         throw new Error('xph: 密文流意外结束')
       }
-      if (firstErr) break
+      if (signal?.aborted) {
+        throw new DOMException('已取消', 'AbortError')
+      }
 
-      const idx = i
-      const p = decryptBlock(key, hdr, idx, blkCipher)
-        .then((plain) => {
-          out.set(plain, idx * hdr.blockSize)
-        })
-        .catch((err) => {
-          if (!firstErr) firstErr = err
-        })
-        .finally(() => {
-          inFlight.delete(p)
-        })
-      inFlight.add(p)
-      if (inFlight.size >= DECRYPT_CONCURRENCY) {
-        await Promise.race(inFlight)
+      const decryptPromise = decryptBlock(key, hdr, i, blkCipher)
+      decryptPromise.catch(() => {})
+      pending.push(decryptPromise)
+
+      if (pending.length >= DECRYPT_CONCURRENCY) {
+        const orderedPlain = await pending.shift()!
+        if (signal?.aborted) {
+          throw new DOMException('已取消', 'AbortError')
+        }
+        await sink.write(orderedPlain)
+        decryptedBytes += orderedPlain.byteLength
+        onProgress?.(decryptedBytes)
       }
     }
 
-    await Promise.all(inFlight)
-    if (firstErr) throw firstErr
+    while (pending.length > 0) {
+      const orderedPlain = await pending.shift()!
+      if (signal?.aborted) {
+        throw new DOMException('已取消', 'AbortError')
+      }
+      await sink.write(orderedPlain)
+      decryptedBytes += orderedPlain.byteLength
+      onProgress?.(decryptedBytes)
+    }
+
     if (signal?.aborted) {
       throw new DOMException('已取消', 'AbortError')
     }
+    if (decryptedBytes !== hdr.plainSize) {
+      throw new Error(`xph: 解密字节数不一致 (期望 ${hdr.plainSize}, 实际 ${decryptedBytes})`)
+    }
+
     succeeded = true
-    return out.buffer
+    return decryptedBytes
   } finally {
     await stream.drainAndRelease(succeeded)
   }
+}
+
+export async function fetchAndDecryptStream(
+  url: string,
+  rawDek: Uint8Array,
+  options: { maxBytes?: number; signal?: AbortSignal; sameOrigin?: boolean } = {},
+): Promise<ArrayBuffer> {
+  const { maxBytes, signal, sameOrigin = true } = options
+  let out = new Uint8Array(0)
+  let offset = 0
+  await decryptXphStream(
+    url,
+    rawDek,
+    { maxPlainSize: maxBytes, sameOrigin, signal },
+    {
+      prepare(hdr) {
+        out = new Uint8Array(hdr.plainSize)
+        offset = 0
+      },
+      async write(chunk) {
+        out.set(chunk, offset)
+        offset += chunk.byteLength
+      },
+    },
+  )
+  if (offset !== out.byteLength) {
+    throw new Error(`xph: 解密字节数不一致 (期望 ${out.byteLength}, 实际 ${offset})`)
+  }
+  return out.buffer
 }

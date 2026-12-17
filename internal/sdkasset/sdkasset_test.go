@@ -10,8 +10,8 @@ import (
 )
 
 func TestZipContainsCleanUserOnlySDK(t *testing.T) {
-	if Version != "v5" {
-		t.Fatalf("Version = %q, want v5", Version)
+	if Version != "v6" {
+		t.Fatalf("Version = %q, want v6", Version)
 	}
 	raw, err := Zip()
 	if err != nil {
@@ -28,8 +28,8 @@ func TestZipContainsCleanUserOnlySDK(t *testing.T) {
 		"curl/README.md":                      false,
 		"go/go.mod":                           false,
 		"go/main.go":                          false,
-		"node/xiaoyuposthub-next-sdk-v5.mjs":  false,
-		"python/xiaoyuposthub_next_sdk_v5.py": false,
+		"node/xiaoyuposthub-next-sdk-v6.mjs":  false,
+		"python/xiaoyuposthub_next_sdk_v6.py": false,
 		"web/browser-delivery.mjs":            false,
 	}
 	forbiddenTokens := []string{
@@ -43,6 +43,16 @@ func TestZipContainsCleanUserOnlySDK(t *testing.T) {
 		"ph.pylin.cn",
 		"xph_",
 		"/api/admin",
+		"showSaveFilePicker",
+		"tryOpenDiskSink",
+		"File System Access",
+		"createWritable",
+		"savedAs",
+		"DEFAULT_STREAM_THRESHOLD",
+		"streamToDiskAbove",
+		"openDiskSink",
+		"MAX_LOCAL_DECRYPT_BYTES",
+		"300 * 1024 * 1024",
 	}
 
 	for _, f := range zr.File {
@@ -65,6 +75,13 @@ func TestZipContainsCleanUserOnlySDK(t *testing.T) {
 		for _, tok := range forbiddenTokens {
 			if strings.Contains(text, tok) {
 				t.Fatalf("forbidden token %q found in %s", tok, f.Name)
+			}
+		}
+		if f.Name == "web/browser-delivery.mjs" {
+			for _, want := range []string{"localDecryptMaxBytes", "resolveLocalDecryptLimit"} {
+				if !strings.Contains(text, want) {
+					t.Fatalf("expected token %q missing from %s", want, f.Name)
+				}
 			}
 		}
 	}

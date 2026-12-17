@@ -1,12 +1,12 @@
 import { api } from '@/api/client'
 import type { DeliveryPlan } from '@/api/types'
 import { getClientPublicKey, hasWebCrypto, unwrapDEK } from '@/crypto/clientkey'
-import { decryptAll, fetchAndDecryptStream } from '@/crypto/xph'
-import { toArrayBuffer } from '@/lib/binary'
+import { decryptXphStream, fetchAndDecryptStream } from '@/crypto/xph'
+import { toArrayBufferBytes } from '@/lib/binary'
+import { resolvePlanLocalDecryptLimit } from '@/lib/deliveryLimits'
 import { formatBytes } from '@/lib/format'
 import { registerSwStream, unregisterSwStream, waitForSwController } from './sw'
 
-const MAX_INMEM_PREVIEW_BYTES = 300 * 1024 * 1024
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024
 const BLOB_REVOKE_DELAY_MS = 60 * 1000
 
@@ -56,17 +56,11 @@ export function downloadBlob(blob: Blob, fileName: string): void {
   }, BLOB_REVOKE_DELAY_MS)
 }
 
-async function fetchCipherBytes(url: string, signal?: AbortSignal): Promise<Uint8Array> {
-  const sameOrigin = isSameOriginUrl(url)
-  const resp = await fetch(url, {
-    mode: sameOrigin ? 'same-origin' : 'cors',
-    credentials: sameOrigin ? 'include' : 'omit',
-    signal,
-  })
-  if (!resp.ok) {
-    throw new Error(`拉取密文失败（HTTP ${resp.status}）`)
-  }
-  return new Uint8Array(await resp.arrayBuffer())
+function cipherSourceOf(plan: DeliveryPlan): { sourceUrl: string; keyEnvelope: string } | null {
+  const sourceUrl = plan.mode === 'direct' ? plan.url : plan.streamUrl
+  const keyEnvelope = plan.encryption?.keyEnvelope
+  if (!sourceUrl || !keyEnvelope) return null
+  return { sourceUrl, keyEnvelope }
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {
@@ -195,7 +189,7 @@ export async function resolvePreviewBuffer(
   plan: DeliveryPlan,
   options: { maxBytes?: number; signal?: AbortSignal; clearSessionOn401?: boolean } = {},
 ): Promise<ArrayBuffer> {
-  const maxBytes = options.maxBytes ?? MAX_INMEM_PREVIEW_BYTES
+  const maxBytes = options.maxBytes ?? resolvePlanLocalDecryptLimit(plan)
   if (plan.plainSize > maxBytes) {
     throw new Error(`文件体积超过在线预览上限（${formatBytes(maxBytes)}），请下载后查看`)
   }
@@ -208,17 +202,16 @@ export async function resolvePreviewBuffer(
     return fetchPlainBuffer(url, plan.plainSize, maxBytes, options.signal)
   }
 
-  const sourceUrl = plan.mode === 'direct' ? plan.url : plan.streamUrl
-  const keyEnvelope = plan.encryption?.keyEnvelope
-  if (!sourceUrl || !keyEnvelope) {
+  const src = cipherSourceOf(plan)
+  if (!src) {
     throw new Error('交付计划缺少密文地址或密钥信封')
   }
 
-  const dek = await unwrapDEK(keyEnvelope)
-  const buf = await fetchAndDecryptStream(sourceUrl, dek, {
+  const dek = await unwrapDEK(src.keyEnvelope)
+  const buf = await fetchAndDecryptStream(src.sourceUrl, dek, {
     maxBytes,
     signal: options.signal,
-    sameOrigin: isSameOriginUrl(sourceUrl),
+    sameOrigin: isSameOriginUrl(src.sourceUrl),
   })
   settleDeliveryPlan(plan, options.clearSessionOn401 ?? false)
   return buf
@@ -238,20 +231,19 @@ export async function resolvePreviewStream(
     return { url, mimeType: mime, mode: plan.mode, release: () => {} }
   }
 
-  const sourceUrl = plan.mode === 'direct' ? plan.url : plan.streamUrl
-  const keyEnvelope = plan.encryption?.keyEnvelope
-  if (!sourceUrl || !keyEnvelope) {
+  const src = cipherSourceOf(plan)
+  if (!src) {
     throw new Error('交付计划缺少密文地址或密钥信封')
   }
 
-  const dek = await unwrapDEK(keyEnvelope)
+  const dek = await unwrapDEK(src.keyEnvelope)
   const name = plan.fileName || fallbackName
   const id = makeStreamId()
   const settleUrl = plan.settleUrl || '/api/fs/settle'
 
   const registered = await registerSwStream({
     id,
-    url: sourceUrl,
+    url: src.sourceUrl,
     rawKey: dek,
     sizePlain: plan.plainSize,
     sizeWire: plan.encryption?.cipherSize ?? plan.plainSize,
@@ -277,14 +269,17 @@ export async function resolvePreviewStream(
     }
   }
 
-  if (plan.plainSize > MAX_INMEM_PREVIEW_BYTES) {
+  const localDecryptLimit = resolvePlanLocalDecryptLimit(plan)
+  if (plan.plainSize > localDecryptLimit) {
     throw new Error('当前浏览器不支持流式解密大文件预览，请直接下载')
   }
 
-  const cipher = await fetchCipherBytes(sourceUrl, opts.signal)
-  const plain = await decryptAll(cipher, dek, opts.signal)
-  const blobUrl = URL.createObjectURL(new Blob([toArrayBuffer(plain)], { type: mime }))
-  settleDeliveryPlan(plan, opts.clearSessionOn401 ?? false)
+  const buf = await resolvePreviewBuffer(plan, {
+    maxBytes: localDecryptLimit,
+    signal: opts.signal,
+    clearSessionOn401: opts.clearSessionOn401,
+  })
+  const blobUrl = URL.createObjectURL(new Blob([buf], { type: mime }))
   let released = false
   return {
     url: blobUrl,
@@ -298,58 +293,71 @@ export async function resolvePreviewStream(
   }
 }
 
-export async function downloadWithPlan(
-  plan: DeliveryPlan,
-  fallbackName = 'download',
-  clearSessionOn401 = false,
+export interface DownloadDeliveryOptions {
+  fileName: string
+  /** 调用方已知的明文大小（保留兼容；通道选择由服务端 delivery.local_decrypt_max_bytes 配置与交付计划 localDecryptMaxBytes 决定） */
+  plainSize?: number
+  clearSessionOn401?: boolean
+  requestPlan: (params: DeliveryRequestParams) => Promise<DeliveryPlan>
+}
+
+function triggerPlainPlanDownload(plan: DeliveryPlan, fallbackName: string): void {
+  const url = plan.streamUrl || plan.url
+  if (!url) {
+    throw new Error('服务端未返回下载地址')
+  }
+  triggerAnchorDownload(url, plan.fileName || fallbackName)
+}
+
+async function requestProxyDecryptDownload(
+  options: DownloadDeliveryOptions,
+  fallbackName: string,
 ): Promise<void> {
-  const name = plan.fileName || fallbackName
+  const fallback = await options.requestPlan({ preferMode: 'proxy_decrypt' })
+  triggerPlainPlanDownload(fallback, fallbackName)
+}
+
+// 本地解密上限由服务端 delivery.local_decrypt_max_bytes 配置与交付计划 localDecryptMaxBytes 决定：
+// 未超限时本地解密 Blob 原生下载；超限或无 WebCrypto 时走 proxy_decrypt 服务端明文流原生下载。
+export async function downloadDelivery(options: DownloadDeliveryOptions): Promise<void> {
+  const plan = await options.requestPlan(await buildDeliveryParams())
+  const name = plan.fileName || options.fileName || 'download'
+
   if (plan.mode === 'proxy_decrypt') {
-    const url = plan.streamUrl || plan.url
-    if (!url) {
-      throw new Error('服务端未返回下载地址')
-    }
-    triggerAnchorDownload(url, name)
+    triggerPlainPlanDownload(plan, name)
     return
   }
 
-  const sourceUrl = plan.mode === 'direct' ? plan.url : plan.streamUrl
-  const keyEnvelope = plan.encryption?.keyEnvelope
-  if (!sourceUrl || !keyEnvelope) {
+  if (plan.plainSize > resolvePlanLocalDecryptLimit(plan)) {
+    await requestProxyDecryptDownload(options, name)
+    return
+  }
+
+  const src = cipherSourceOf(plan)
+  if (!src) {
     throw new Error('交付计划缺少下载链接或密钥信封')
   }
 
-  const dek = await unwrapDEK(keyEnvelope)
+  const dek = await unwrapDEK(src.keyEnvelope)
   const mime = plan.mimeType || 'application/octet-stream'
-  const id = makeStreamId()
-  const settleUrl = plan.settleUrl || '/api/fs/settle'
-
-  const registered = await registerSwStream({
-    id,
-    url: sourceUrl,
-    rawKey: dek,
-    sizePlain: plan.plainSize,
-    sizeWire: plan.encryption?.cipherSize ?? plan.plainSize,
-    mimeType: mime,
-    fileName: name,
-    disposition: 'attachment',
-    expiresAt: plan.expiresAt,
-    ticketId: plan.ticketId,
-    settleUrl,
-  })
-
-  if (registered) {
-    triggerAnchorDownload(`/__xph_stream/${encodeURIComponent(id)}`, name)
-    return
-  }
-
-  if (plan.plainSize > MAX_INMEM_PREVIEW_BYTES) {
-    throw new Error('当前浏览器未能启用流式下载，大文件请刷新页面后重试')
-  }
-
-  const cipher = await fetchCipherBytes(sourceUrl)
-  const plain = await decryptAll(cipher, dek)
-  downloadBlob(new Blob([toArrayBuffer(plain)], { type: mime }), name)
+  const sameOrigin = isSameOriginUrl(src.sourceUrl)
+  const clearSessionOn401 = options.clearSessionOn401 ?? false
+  const chunks: BlobPart[] = []
+  await decryptXphStream(
+    src.sourceUrl,
+    dek,
+    {
+      expectedPlainSize: plan.plainSize,
+      expectedCipherSize: plan.encryption?.cipherSize,
+      sameOrigin,
+    },
+    {
+      async write(chunk) {
+        chunks.push(toArrayBufferBytes(chunk))
+      },
+    },
+  )
+  downloadBlob(new Blob(chunks, { type: mime }), name)
   settleDeliveryPlan(plan, clearSessionOn401)
 }
 
@@ -361,28 +369,16 @@ export async function resolveInlineImageUrl(
     return ''
   }
   if (plan.mode === 'proxy_decrypt') {
-    const url = plan.streamUrl || plan.url || ''
-    if (!url) {
+    if (!(plan.streamUrl || plan.url)) {
       return ''
     }
-    const buf = await fetchPlainBuffer(url, plan.plainSize, MAX_INLINE_IMAGE_BYTES)
-    return blobToDataUrl(
-      new Blob([buf], { type: plan.mimeType || 'image/png' }),
-    )
-  }
-
-  const sourceUrl = plan.mode === 'direct' ? plan.url : plan.streamUrl
-  const keyEnvelope = plan.encryption?.keyEnvelope
-  if (!sourceUrl || !keyEnvelope) {
+  } else if (!cipherSourceOf(plan)) {
     return ''
   }
 
-  const dek = await unwrapDEK(keyEnvelope)
-  const cipher = await fetchCipherBytes(sourceUrl)
-  const plain = await decryptAll(cipher, dek)
-  const dataUrl = await blobToDataUrl(
-    new Blob([toArrayBuffer(plain)], { type: plan.mimeType || 'image/png' }),
-  )
-  settleDeliveryPlan(plan, clearSessionOn401)
-  return dataUrl
+  const buf = await resolvePreviewBuffer(plan, {
+    maxBytes: MAX_INLINE_IMAGE_BYTES,
+    clearSessionOn401,
+  })
+  return blobToDataUrl(new Blob([buf], { type: plan.mimeType || 'image/png' }))
 }

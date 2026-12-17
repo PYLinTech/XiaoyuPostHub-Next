@@ -97,7 +97,7 @@ async function downloadSdk(): Promise<void> {
   try {
     const { blob, contentDisposition } = await api.downloadBlob('/api/api-keys/sdk')
     const match = (contentDisposition || '').match(/filename\*?=(?:UTF-8''|"?)([^";]+)/i)
-    const filename = match?.[1]?.replace(/"/g, '').trim() || 'XiaoyuPostHub-Next_SDK_v5.zip'
+    const filename = match?.[1]?.replace(/"/g, '').trim() || 'XiaoyuPostHub-Next_SDK_v6.zip'
     downloadBlob(blob, filename)
   } catch (err) {
     logError('apikey.sdk', err)

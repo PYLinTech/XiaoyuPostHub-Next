@@ -519,17 +519,18 @@ func (s *Server) handleUploadResolve(w http.ResponseWriter, r *http.Request) {
 
 func toDeliveryPlan(plan service.DeliveryPlan) map[string]any {
 	out := map[string]any{
-		"purpose":       plan.Purpose,
-		"fileName":      plan.FileName,
-		"mimeType":      plan.MimeType,
-		"checksum":      plan.Checksum,
-		"mode":          plan.Mode,
-		"contentForm":   plan.ContentForm,
-		"ticketId":      plan.TicketID,
-		"expiresAt":     plan.ExpiresAt,
-		"plainSize":     plan.SizePlain,
-		"reservedBytes": plan.ReservedBytes,
-		"settleUrl":     plan.SettleURL,
+		"purpose":              plan.Purpose,
+		"fileName":             plan.FileName,
+		"mimeType":             plan.MimeType,
+		"checksum":             plan.Checksum,
+		"mode":                 plan.Mode,
+		"contentForm":          plan.ContentForm,
+		"ticketId":             plan.TicketID,
+		"expiresAt":            plan.ExpiresAt,
+		"plainSize":            plan.SizePlain,
+		"reservedBytes":        plan.ReservedBytes,
+		"settleUrl":            plan.SettleURL,
+		"localDecryptMaxBytes": plan.LocalDecryptMaxBytes,
 	}
 	if plan.DirectURL != "" {
 		out["url"] = plan.DirectURL

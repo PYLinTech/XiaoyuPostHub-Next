@@ -13,7 +13,7 @@ export interface ApiKeyScopeGroup {
 
 export const API_KEY_SCOPES: readonly ApiKeyScopeMeta[] = [
   { code: 'fs:read', shortLabel: '文件读取', label: '读取文件与目录' },
-  { code: 'fs:write', shortLabel: '文件写入', label: '上传、移动与删除' },
+  { code: 'fs:write', shortLabel: '文件写入', label: '上传、移动、删除与云下载' },
   { code: 'delivery:plan', shortLabel: '下载预览', label: '签发下载与预览' },
   { code: 'share:write', shortLabel: '分享管理', label: '创建与管理分享' },
   { code: 'direct_link:write', shortLabel: '直链管理', label: '创建与管理直链' },

@@ -490,6 +490,83 @@ func (s *Service) selectWritePool(ctx context.Context, preferredID string, wireS
 
 const directMemSpoolLimit int64 = 16 << 20
 
+type newFileCrypto struct {
+	keyID     int64
+	dek       []byte
+	hdr       xph.Header
+	envelope  []byte
+	objectKey string
+}
+
+func (s *Service) newFileCrypto(plainSize int64, prefixHint string) (newFileCrypto, error) {
+	keyID, kek, nameKey, err := s.randomKEK()
+	if err != nil {
+		return newFileCrypto{}, err
+	}
+	dek, err := xph.NewDEK()
+	if err != nil {
+		return newFileCrypto{}, err
+	}
+	hdr, err := xph.NewHeaderRandom(plainSize, xph.DefaultBlockLog2)
+	if err != nil {
+		return newFileCrypto{}, err
+	}
+	envelope, err := xph.WrapDEK(kek, dek)
+	if err != nil {
+		return newFileCrypto{}, err
+	}
+	if prefixHint == "" {
+		prefixHint, err = xph.RandomToken(16)
+		if err != nil {
+			return newFileCrypto{}, err
+		}
+	}
+	namePrefix, err := xph.ObjectNamePrefix(nameKey, prefixHint)
+	if err != nil {
+		return newFileCrypto{}, err
+	}
+	randSuffix, err := xph.RandomToken(8)
+	if err != nil {
+		return newFileCrypto{}, err
+	}
+	return newFileCrypto{
+		keyID:     keyID,
+		dek:       dek,
+		hdr:       hdr,
+		envelope:  envelope,
+		objectKey: fmt.Sprintf("objects/%s-%s.xph", namePrefix, randSuffix),
+	}, nil
+}
+
+func (s *Service) placeExistingFileNode(ctx context.Context, p Principal, parent, fileName, conflict, checksum string, size int64) (store.UserNode, error) {
+	rt := s.Settings.Runtime(ctx)
+	target, overwrite, err := s.resolveUniqueTargetPath(ctx, p.User.ID, parent, fileName, conflict)
+	if err != nil {
+		return store.UserNode{}, err
+	}
+	node, err := s.DB.PutFileNode(ctx, p.User.ID, target, checksum, size, overwrite, rt.Archive.SystemPurgeDays)
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return store.UserNode{}, ErrConflict
+		}
+		return store.UserNode{}, err
+	}
+	return node, nil
+}
+
+func mapUploadFinalizeError(err error) error {
+	if errors.Is(err, store.ErrNotFound) {
+		return ErrNotFound
+	}
+	if errors.Is(err, store.ErrForbidden) {
+		return ErrForbidden
+	}
+	if errors.Is(err, store.ErrConflict) {
+		return ErrConflict
+	}
+	return err
+}
+
 // ingestEncryptedBlob 把明文流按 xph 格式流式加密写入选定的存储池，支持秒传去重。
 func (s *Service) ingestEncryptedBlob(ctx context.Context, creatorUserID int64, preferredStorageID, checksum string, plainSize int64, src io.Reader) (store.File, error) {
 	if checksum != "" {
@@ -572,48 +649,27 @@ func (s *Service) ingestEncryptedBlob(ctx context.Context, creatorUserID int64, 
 		return store.File{}, err
 	}
 
-	keyID, kek, nameKey, err := s.randomKEK()
+	fc, err := s.newFileCrypto(plainSize, checksum)
 	if err != nil {
 		return store.File{}, err
 	}
-	dek, err := xph.NewDEK()
-	if err != nil {
-		return store.File{}, err
-	}
-	hdr, err := xph.NewHeaderRandom(plainSize, xph.DefaultBlockLog2)
-	if err != nil {
-		return store.File{}, err
-	}
-	envelope, err := xph.WrapDEK(kek, dek)
-	if err != nil {
-		return store.File{}, err
-	}
-	namePrefix, err := xph.ObjectNamePrefix(nameKey, checksum)
-	if err != nil {
-		return store.File{}, err
-	}
-	randSuffix, err := xph.RandomToken(8)
-	if err != nil {
-		return store.File{}, err
-	}
-	objectKey := fmt.Sprintf("objects/%s-%s.xph", namePrefix, randSuffix)
 
-	enc, err := xph.NewEncryptor(plainReader, dek, hdr)
+	enc, err := xph.NewEncryptor(plainReader, fc.dek, fc.hdr)
 	if err != nil {
 		return store.File{}, err
 	}
 	f := store.File{
 		Checksum:       checksum,
 		StorageID:      managed.Config.ID,
-		ObjectKey:      objectKey,
+		ObjectKey:      fc.objectKey,
 		SizePlain:      plainSize,
 		SizeWire:       wireSize,
 		EncAlgo:        "XPH1",
-		EncChunkLog2:   int(hdr.BlockLog2),
-		EncNoncePrefix: int64(hdr.NoncePrefix),
-		EncSalt:        append([]byte(nil), hdr.FileSalt[:]...),
-		DEKEnvelope:    envelope,
-		KEKKeyID:       keyID,
+		EncChunkLog2:   int(fc.hdr.BlockLog2),
+		EncNoncePrefix: int64(fc.hdr.NoncePrefix),
+		EncSalt:        append([]byte(nil), fc.hdr.FileSalt[:]...),
+		DEKEnvelope:    fc.envelope,
+		KEKKeyID:       fc.keyID,
 		Status:         store.FileNormal,
 		CreatedBy:      creatorUserID,
 	}
@@ -635,7 +691,7 @@ func (s *Service) ingestEncryptedBlob(ctx context.Context, creatorUserID int64, 
 			job := &store.FileSyncJob{
 				Checksum:  checksum,
 				StorageID: managed.Config.ID,
-				ObjectKey: objectKey,
+				ObjectKey: fc.objectKey,
 				LocalPath: readyPath,
 				SizeWire:  wireSize,
 			}
@@ -664,13 +720,13 @@ func (s *Service) ingestEncryptedBlob(ctx context.Context, creatorUserID int64, 
 	}
 	defer release()
 
-	if err := managed.Store.Put(ctx, objectKey, enc, wireSize, storage.PutOptions{ContentType: "application/octet-stream"}); err != nil {
+	if err := managed.Store.Put(ctx, fc.objectKey, enc, wireSize, storage.PutOptions{ContentType: "application/octet-stream"}); err != nil {
 		return store.File{}, err
 	}
 
 	stored, _, err := s.DB.UpsertFileForIngest(ctx, f)
 	if err != nil {
-		_ = managed.Store.Delete(ctx, objectKey)
+		_ = managed.Store.Delete(ctx, fc.objectKey)
 		if errors.Is(err, store.ErrConflict) {
 			if stored.Status == store.FileDisabled {
 				return store.File{}, ErrDisabled
@@ -784,15 +840,8 @@ func (s *Service) InitUpload(ctx context.Context, p Principal, req InitUploadReq
 			if req.Size != existing.SizePlain {
 				return InitUploadResponse{}, fmt.Errorf("%w: 声明大小与校验和对应的文件不一致", ErrBadRequest)
 			}
-			target, overwrite, err := s.resolveUniqueTargetPath(ctx, p.User.ID, parent, req.FileName, req.ConflictAction)
+			node, err := s.placeExistingFileNode(ctx, p, parent, req.FileName, req.ConflictAction, existing.Checksum, existing.SizePlain)
 			if err != nil {
-				return InitUploadResponse{}, err
-			}
-			node, err := s.DB.PutFileNode(ctx, p.User.ID, target, existing.Checksum, existing.SizePlain, overwrite, rt.Archive.SystemPurgeDays)
-			if err != nil {
-				if errors.Is(err, store.ErrConflict) {
-					return InitUploadResponse{}, ErrConflict
-				}
 				return InitUploadResponse{}, err
 			}
 			mapped := p.mapNodeForCaller(node)
@@ -845,32 +894,10 @@ func (s *Service) InitUpload(ctx context.Context, p Principal, req InitUploadReq
 		chunkTotal = int((req.Size + chunkSize - 1) / chunkSize)
 	}
 
-	keyID, kek, nameKey, err := s.randomKEK()
+	fc, err := s.newFileCrypto(req.Size, req.Checksum)
 	if err != nil {
 		return InitUploadResponse{}, err
 	}
-	dek, err := xph.NewDEK()
-	if err != nil {
-		return InitUploadResponse{}, err
-	}
-	hdr, err := xph.NewHeaderRandom(req.Size, xph.DefaultBlockLog2)
-	if err != nil {
-		return InitUploadResponse{}, err
-	}
-	envelope, err := xph.WrapDEK(kek, dek)
-	if err != nil {
-		return InitUploadResponse{}, err
-	}
-	prefixHint := req.Checksum
-	if prefixHint == "" {
-		prefixHint, _ = xph.RandomToken(16)
-	}
-	namePrefix, err := xph.ObjectNamePrefix(nameKey, prefixHint)
-	if err != nil {
-		return InitUploadResponse{}, err
-	}
-	randSuffix, _ := xph.RandomToken(8)
-	objectKey := fmt.Sprintf("objects/%s-%s.xph", namePrefix, randSuffix)
 
 	taskID := store.NewID("up")
 	uploadID := ""
@@ -883,7 +910,7 @@ func (s *Service) InitUpload(ctx context.Context, p Principal, req InitUploadReq
 		}
 	}
 	if !useCache && chunkTotal > 1 {
-		uploadID, err = managed.Store.InitMultipart(ctx, objectKey, "application/octet-stream")
+		uploadID, err = managed.Store.InitMultipart(ctx, fc.objectKey, "application/octet-stream")
 		if err != nil {
 			return InitUploadResponse{}, err
 		}
@@ -897,7 +924,7 @@ func (s *Service) InitUpload(ctx context.Context, p Principal, req InitUploadReq
 		ID:               taskID,
 		UserID:           p.User.ID,
 		StorageID:        managed.Config.ID,
-		ObjectKey:        objectKey,
+		ObjectKey:        fc.objectKey,
 		UploadID:         uploadID,
 		CacheDir:         cacheDir,
 		Checksum:         req.Checksum,
@@ -905,10 +932,10 @@ func (s *Service) InitUpload(ctx context.Context, p Principal, req InitUploadReq
 		SizeWire:         wireSize,
 		ChunkSize:        chunkSize,
 		ChunkTotal:       chunkTotal,
-		EncNoncePrefix:   int64(hdr.NoncePrefix),
-		EncSalt:          append([]byte(nil), hdr.FileSalt[:]...),
-		DEKEnvelope:      envelope,
-		KEKKeyID:         keyID,
+		EncNoncePrefix:   int64(fc.hdr.NoncePrefix),
+		EncSalt:          append([]byte(nil), fc.hdr.FileSalt[:]...),
+		DEKEnvelope:      fc.envelope,
+		KEKKeyID:         fc.keyID,
 		TargetParentPath: parent,
 		TargetName:       name,
 		ConflictAction:   conflict,
@@ -919,7 +946,7 @@ func (s *Service) InitUpload(ctx context.Context, p Principal, req InitUploadReq
 		if cacheDir != "" {
 			_ = os.RemoveAll(cacheStagingDir(cacheDir, taskID))
 		} else if uploadID != "" {
-			_ = managed.Store.AbortMultipart(ctx, objectKey, uploadID)
+			_ = managed.Store.AbortMultipart(ctx, fc.objectKey, uploadID)
 		}
 		return InitUploadResponse{}, err
 	}
@@ -1092,16 +1119,7 @@ func (s *Service) CompleteUpload(ctx context.Context, p Principal, taskID string
 	}
 	task, err := s.DB.ClaimUploadTaskForFinalize(ctx, taskID, p.User.ID, time.Now().Unix())
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return store.UserNode{}, ErrNotFound
-		}
-		if errors.Is(err, store.ErrForbidden) {
-			return store.UserNode{}, ErrForbidden
-		}
-		if errors.Is(err, store.ErrConflict) {
-			return store.UserNode{}, ErrConflict
-		}
-		return store.UserNode{}, err
+		return store.UserNode{}, mapUploadFinalizeError(err)
 	}
 	if err := p.allowsAbsolutePath(task.TargetParentPath); err != nil {
 		_ = s.DB.UpdateUploadTaskState(ctx, task.ID, "receiving", "")
@@ -1243,6 +1261,39 @@ func (s *Service) CompleteUpload(ctx context.Context, p Principal, taskID string
 	return p.mapNodeForCaller(node), nil
 }
 
+func (s *Service) decryptAndHashUpload(r io.Reader, task store.UploadTask, buf []byte) (checksum string, plainN int64, err error) {
+	hdrBuf := make([]byte, xph.HeaderSize)
+	if _, err := io.ReadFull(r, hdrBuf); err != nil {
+		return "", 0, err
+	}
+	hdr, err := xph.ParseHeader(hdrBuf)
+	if err != nil {
+		return "", 0, err
+	}
+	kek, err := s.kekByID(task.KEKKeyID)
+	if err != nil {
+		return "", 0, err
+	}
+	dek, err := xph.UnwrapDEK(kek, task.DEKEnvelope)
+	if err != nil {
+		return "", 0, err
+	}
+	dec, err := xph.NewDecryptor(r, dek, hdr)
+	if err != nil {
+		return "", 0, err
+	}
+	h := sha256.New()
+	if buf != nil {
+		plainN, err = io.CopyBuffer(h, dec, buf)
+	} else {
+		plainN, err = io.Copy(h, dec)
+	}
+	if err != nil {
+		return "", plainN, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), plainN, nil
+}
+
 func (s *Service) verifyAndHashObject(ctx context.Context, st storage.BlobStore, task store.UploadTask) (string, error) {
 	rc, _, err := st.OpenRange(ctx, task.ObjectKey, 0, task.SizeWire)
 	if err != nil {
@@ -1250,31 +1301,8 @@ func (s *Service) verifyAndHashObject(ctx context.Context, st storage.BlobStore,
 	}
 	defer rc.Close()
 
-	hdrBuf := make([]byte, xph.HeaderSize)
-	if _, err := io.ReadFull(rc, hdrBuf); err != nil {
-		return "", err
-	}
-	hdr, err := xph.ParseHeader(hdrBuf)
-	if err != nil {
-		return "", err
-	}
-	kek, err := s.kekByID(task.KEKKeyID)
-	if err != nil {
-		return "", err
-	}
-	dek, err := xph.UnwrapDEK(kek, task.DEKEnvelope)
-	if err != nil {
-		return "", err
-	}
-	dec, err := xph.NewDecryptor(rc, dek, hdr)
-	if err != nil {
-		return "", err
-	}
-	h := sha256.New()
-	if _, err := io.Copy(h, dec); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	checksum, _, err := s.decryptAndHashUpload(rc, task, nil)
+	return checksum, err
 }
 
 func (s *Service) AbortUpload(ctx context.Context, p Principal, taskID string) error {
@@ -1429,33 +1457,15 @@ func (s *Service) ResolveUploadChecksum(ctx context.Context, p Principal, taskID
 	}
 	claimed, err := s.DB.ClaimUploadTaskForFinalize(ctx, taskID, p.User.ID, now)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, ErrNotFound
-		}
-		if errors.Is(err, store.ErrForbidden) {
-			return nil, ErrForbidden
-		}
-		if errors.Is(err, store.ErrConflict) {
-			return nil, ErrConflict
-		}
-		return nil, err
+		return nil, mapUploadFinalizeError(err)
 	}
 	if err := s.checkUserStorageQuota(ctx, p, existing.SizePlain); err != nil {
 		_ = s.DB.UpdateUploadTaskState(ctx, claimed.ID, "receiving", "")
 		return nil, err
 	}
-	rt := s.Settings.Runtime(ctx)
-	target, overwrite, err := s.resolveUniqueTargetPath(ctx, p.User.ID, claimed.TargetParentPath, claimed.TargetName, claimed.ConflictAction)
+	node, err := s.placeExistingFileNode(ctx, p, claimed.TargetParentPath, claimed.TargetName, claimed.ConflictAction, existing.Checksum, existing.SizePlain)
 	if err != nil {
 		_ = s.DB.UpdateUploadTaskState(ctx, claimed.ID, "receiving", "")
-		return nil, err
-	}
-	node, err := s.DB.PutFileNode(ctx, p.User.ID, target, existing.Checksum, existing.SizePlain, overwrite, rt.Archive.SystemPurgeDays)
-	if err != nil {
-		_ = s.DB.UpdateUploadTaskState(ctx, claimed.ID, "receiving", "")
-		if errors.Is(err, store.ErrConflict) {
-			return nil, ErrConflict
-		}
 		return nil, err
 	}
 	if claimed.CacheDir != "" {

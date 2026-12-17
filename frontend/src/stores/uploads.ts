@@ -164,21 +164,21 @@ function xhrSend(
       }, ms)
     }
 
-    if (onProgress) {
+    if (enableWatchdog) {
       xhr.upload.onprogress = (event) => {
         armWatchdog(CHUNK_STALL_TIMEOUT_MS)
-        if (event.lengthComputable) {
+        if (onProgress && event.lengthComputable) {
           onProgress(event.loaded)
         }
       }
-    } else if (enableWatchdog) {
-      xhr.upload.onprogress = () => {
-        armWatchdog(CHUNK_STALL_TIMEOUT_MS)
-      }
-    }
-    if (enableWatchdog) {
       xhr.upload.onload = () => {
         armWatchdog(CHUNK_RESPONSE_TIMEOUT_MS)
+      }
+    } else if (onProgress) {
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) {
+          onProgress(event.loaded)
+        }
       }
     }
 
@@ -395,7 +395,7 @@ async function runOne(item: UploadItem): Promise<void> {
     item.phase = 'done'
     notifyComplete(item.parentPath)
   } catch (err) {
-    const statusNow = ((): UploadStatus => item.status)()
+    const statusNow = item.status as UploadStatus
     if (statusNow === 'canceled') {
       item.canCancel = false
       return

@@ -29,6 +29,7 @@ export interface SetupStatus {
   guestPreview: boolean
   directLinkEnabled: boolean
   apiEnabled: boolean
+  localDecryptMaxBytes: number
   storageConfigured: boolean
   storageCount: number
   encryptionConfigured?: boolean
@@ -170,6 +171,7 @@ export interface DeliveryPlan {
   expiresAt: number
   plainSize: number
   reservedBytes: number
+  localDecryptMaxBytes?: number
   settleUrl?: string
 }
 
@@ -745,4 +747,56 @@ export interface SystemTrashedMail {
   attachmentCount: number
   systemDeletedAt: number
   systemPurgeAt: number
+}
+
+export type CloudDownloadState =
+  | 'queued'
+  | 'downloading'
+  | 'saving'
+  | 'done'
+  | 'failed'
+  | 'canceled'
+
+export type CloudDownloadConflictAction = 'rename' | 'overwrite' | 'skip'
+
+export type CloudDownloadNode = UserNode
+
+export interface CloudDownloadTask {
+  id: string
+  url: string
+  finalUrl: string
+  parentPath: string
+  fileName: string
+  requestedFileName: string
+  conflictAction: CloudDownloadConflictAction
+  state: CloudDownloadState
+  downloadedBytes: number
+  totalBytes: number
+  contentType: string
+  errorCode: string
+  error: string
+  attempts: number
+  resultPath: string
+  checksum: string
+  createdAt: number
+  startedAt: number
+  finishedAt: number
+  updatedAt: number
+  node?: CloudDownloadNode
+}
+
+export interface CreateCloudDownloadRequest {
+  url: string
+  parentPath?: string
+  fileName?: string
+  conflictAction?: CloudDownloadConflictAction
+}
+
+export interface CloudDownloadListResult {
+  items: CloudDownloadTask[]
+  total: number
+}
+
+export interface CloudDownloadTaskResult {
+  task: CloudDownloadTask
 }

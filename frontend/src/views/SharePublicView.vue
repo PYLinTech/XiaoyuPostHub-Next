@@ -14,7 +14,7 @@ import AppButton from '@/components/ui/AppButton.vue'
 import AppEmpty from '@/components/ui/AppEmpty.vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import FileKindIcon from '@/components/ui/FileKindIcon.vue'
-import { buildDeliveryParams, downloadWithPlan } from '@/delivery/client'
+import { buildDeliveryParams, downloadDelivery } from '@/delivery/client'
 import { copyWithToast, createRequestGate, describeError, logError } from '@/lib/async'
 import { formatBytes, formatTime } from '@/lib/format'
 import { renderSafeMarkdown } from '@/lib/markdown'
@@ -171,7 +171,7 @@ function openShareNode(item: ShareNodeItem): void {
   if (canPreview.value) {
     openFilePreview({ path: item.path, name: item.name, size: item.size })
   } else if (canDownload.value) {
-    void deliver(item.path, item.name)
+    void deliver(item.path, item.name, item.size)
   }
 }
 
@@ -407,10 +407,10 @@ async function loadSharePreviewPlan(opts?: { forceProxyDecrypt?: boolean }): Pro
 function downloadPreviewTarget(): void {
   const target = previewTarget.value
   if (!target) return
-  void deliver(target.path, target.name)
+  void deliver(target.path, target.name, target.size)
 }
 
-async function deliver(targetPath: string, fileName: string): Promise<boolean> {
+async function deliver(targetPath: string, fileName: string, plainSize?: number): Promise<boolean> {
   const current = meta.value
   if (!current || deliveringKey.value) return false
   if (deliveryLimitReached.value) {
@@ -423,21 +423,25 @@ async function deliver(targetPath: string, fileName: string): Promise<boolean> {
   }
   deliveringKey.value = `download:${targetPath}`
   try {
-    const payload: Record<string, unknown> = {
-      ...(await buildDeliveryParams({ requireStream: true })),
-    }
-    if (verifiedPassword.value) {
-      payload.password = verifiedPassword.value
-    }
-    if (current.kind === 'folder') {
-      payload.targetPath = targetPath
-    }
-    const plan = await api.post<DeliveryPlan>(
-      `/api/s/${encodeURIComponent(shareId.value)}/download`,
-      payload,
-      session.state.authenticated,
-    )
-    await downloadWithPlan(plan, fileName || 'download', session.state.authenticated)
+    await downloadDelivery({
+      fileName: fileName || 'download',
+      plainSize,
+      clearSessionOn401: session.state.authenticated,
+      requestPlan: (params) => {
+        const payload: Record<string, unknown> = { ...params }
+        if (verifiedPassword.value) {
+          payload.password = verifiedPassword.value
+        }
+        if (current.kind === 'folder') {
+          payload.targetPath = targetPath
+        }
+        return api.post<DeliveryPlan>(
+          `/api/s/${encodeURIComponent(shareId.value)}/download`,
+          payload,
+          session.state.authenticated,
+        )
+      },
+    })
     if (meta.value?.id === current.id) {
       meta.value.downloads += 1
     }
@@ -469,7 +473,7 @@ async function downloadSelected(): Promise<void> {
         toasts.error('分享下载次数已达上限')
         break
       }
-      const ok = await deliver(file.path, file.name)
+      const ok = await deliver(file.path, file.name, file.size)
       if (!ok) break
       started += 1
     }
@@ -721,7 +725,7 @@ onBeforeUnmount(() => {
               class="sp-file__primary"
               :loading="deliveringKey === `download:${primaryFileNode.path}`"
               :disabled="deliveryLimitReached"
-              @click="deliver(primaryFileNode.path, primaryFileNode.name)"
+              @click="deliver(primaryFileNode.path, primaryFileNode.name, primaryFileNode.size)"
             >
               下载文件
             </AppButton>
@@ -988,7 +992,7 @@ onBeforeUnmount(() => {
                   title="下载文件"
                   aria-label="下载文件"
                   :disabled="deliveryLimitReached || deliveringKey === `download:${item.path}`"
-                  @click="deliver(item.path, item.name)"
+                  @click="deliver(item.path, item.name, item.size)"
                 >
                   <AppIcon name="download" :size="16" />
                 </button>
@@ -1023,7 +1027,7 @@ onBeforeUnmount(() => {
                   title="下载文件"
                   aria-label="下载文件"
                   :disabled="deliveryLimitReached || deliveringKey === `download:${item.path}`"
-                  @click="deliver(item.path, item.name)"
+                  @click="deliver(item.path, item.name, item.size)"
                 >
                   <AppIcon name="download" :size="15" />
                 </button>

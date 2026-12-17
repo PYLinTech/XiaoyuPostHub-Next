@@ -1,11 +1,19 @@
-// 后端请求得到地址后，前端直接去拿的浏览器实现。
+// 浏览器端交付与云下载辅助模块（SDK v6）。
 //
-// 流程与站内前端一致：你自己的后端用 API Key 请求交付计划（clientPublicKey
-// 由本模块现场生成），计划里包含存储池预签名直出地址（url）、校验值和用本次
-// 临时公钥封装的密钥信封，但没有 API Key。浏览器直接向直出地址取密文，在本地完成
-// XPH1 分块 AES-GCM 解密与 SHA-256 校验，再交给浏览器保存。
+// 交付流程与站内前端保持同一套无本地文件系统选择器规则：
+// - 明文大小不超过服务端配置的本地解密上限（交付计划中的 localDecryptMaxBytes）
+//   且支持 WebCrypto 的 direct / proxy 密文计划：浏览器现场生成临时
+//   RSA-OAEP 密钥对，向你的后端申请交付计划（后端用 API Key 转发给站点），随后
+//   拉取密文并在本地完成 XPH1 分块 AES-GCM 解密与 SHA-256 校验，生成 Blob 后
+//   通过临时 <a> 标签触发浏览器原生下载（60 秒后释放 ObjectURL）。
+// - 明文大小超过该上限或无 WebCrypto（非 HTTPS/localhost）：
+//   申请 preferMode="proxy_decrypt" 的服务端明文流计划，直接通过临时 <a> 标签
+//   触发浏览器原生下载，不经过本地解密，也不上报票据回执（服务端自动结算）。
 //
-// 站点与你的后端都不经过文件字节；API Key 也不要放进这个页面。
+// 云下载 helpers（createCloudDownload / listCloudDownloads / getCloudDownload /
+// cancelCloudDownload / retryCloudDownload / deleteCloudDownload / waitCloudDownload）：
+// 浏览器中不要把 API Key 硬编码到页面里；建议将 baseUrl 指向你自己的后端代理
+// （或留空走同源相对路径），由后端注入 Authorization 头并保持相同路径与响应信封。
 
 const MAGIC = "XPHCRPT1";
 const HEADER_SIZE = 64;
@@ -15,14 +23,39 @@ const NONCE_SIZE = 12;
 const KEY_SIZE = 32;
 const MIN_BLOCK_LOG2 = 9;
 const MAX_BLOCK_LOG2 = 26;
-const DEFAULT_STREAM_THRESHOLD = 256 * 1024 * 1024;
 const DEFAULT_BATCH_BLOCKS = 8;
 const DEFAULT_CONCURRENCY = 6;
+const BLOB_REVOKE_DELAY_MS = 60 * 1000;
+
+/**
+ * 解析本地解密明文体积上限（单位字节）。
+ * 优先取 options.localDecryptMaxBytes，其次取 plan.localDecryptMaxBytes；
+ * 必须为有限正数（向下取整），若均未提供或无效则返回 0。
+ */
+export function resolveLocalDecryptLimit(plan, options = {}) {
+  for (const raw of [options?.localDecryptMaxBytes, plan?.localDecryptMaxBytes]) {
+    if (typeof raw === "boolean" || raw === null || raw === undefined || raw === "") {
+      continue;
+    }
+    const value = Number(raw);
+    if (Number.isFinite(value) && value > 0) {
+      const floored = Math.floor(value);
+      if (floored > 0) {
+        return floored;
+      }
+    }
+  }
+  return 0;
+}
 
 export class DeliveryError extends Error {
-  constructor(message) {
+  constructor(message, { code = "", status = 0, detail = "", retryAfter = undefined } = {}) {
     super(message);
     this.name = "DeliveryError";
+    this.code = code;
+    this.status = status;
+    this.detail = detail;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -37,7 +70,9 @@ export function encryptionSupported() {
  */
 export async function createClientKeyPair() {
   if (!encryptionSupported()) {
-    throw new DeliveryError("当前环境不支持浏览器本地解密（需要 HTTPS 与 WebCrypto）");
+    throw new DeliveryError("当前环境不支持浏览器本地解密（需要 HTTPS 与 WebCrypto）", {
+      code: "WEBCRYPTO_UNAVAILABLE",
+    });
   }
   const pair = await crypto.subtle.generateKey(
     {
@@ -63,11 +98,16 @@ export async function createClientKeyPair() {
           base64ToBytes(envelopeBase64),
         );
       } catch (err) {
-        throw new DeliveryError(`解开内容密钥失败：${String(err)}`);
+        throw new DeliveryError(`解开内容密钥失败：${String(err)}`, {
+          code: "KEY_UNWRAP_FAILED",
+          detail: String(err),
+        });
       }
       const dek = new Uint8Array(raw);
       if (dek.byteLength !== KEY_SIZE) {
-        throw new DeliveryError(`内容密钥长度应为 ${KEY_SIZE}，实得 ${dek.byteLength}`);
+        throw new DeliveryError(`内容密钥长度应为 ${KEY_SIZE}，实得 ${dek.byteLength}`, {
+          code: "INVALID_KEY_LENGTH",
+        });
       }
       return dek;
     },
@@ -75,22 +115,45 @@ export async function createClientKeyPair() {
 }
 
 /**
- * 向你自己的后端请求交付计划。后端应调用站点 /api/fs/download，
- * 把浏览器公钥放进 clientPublicKey，并代传观测到的访客真实 IP（clientIp，
- * 仅 API Key 生效），再把计划原样返回（其中没有 API Key）。
+ * 向你自己的后端（或站点代理）请求交付计划。
+ * 后端应调用站点 /api/fs/download，转发 clientPublicKey / preferMode / clientIp，
+ * 再把计划原样返回（其中不包含 API Key）。
+ * 兼容统一信封 { ok: true, data: plan } 与直接返回 plan 对象两种形态。
  */
-export async function requestDeliveryPlan(endpoint, path, pair, { signal } = {}) {
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path, clientPublicKey: pair.publicKey }),
-    signal,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new DeliveryError(data.error || `申请交付计划失败：HTTP ${res.status}`);
+export async function requestDeliveryPlan(
+  endpoint,
+  path,
+  pair,
+  { signal, preferMode = "", clientIp = "" } = {},
+) {
+  const body = { path };
+  if (pair && pair.publicKey) {
+    body.clientPublicKey = pair.publicKey;
   }
-  return data;
+  if (preferMode) {
+    body.preferMode = preferMode;
+  }
+  if (clientIp) {
+    body.clientIp = clientIp;
+  }
+
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (err) {
+    if (isAbortError(err, signal)) throw err;
+    throw new DeliveryError("网络连接失败，请检查网络后重试", {
+      code: "network_error",
+      detail: String(err),
+    });
+  }
+
+  return parseJsonResponse(res, `申请交付计划失败：HTTP ${res.status}`);
 }
 
 /**
@@ -119,51 +182,100 @@ export async function reportSettlement(endpoint, plan, bytes = 0, { signal } = {
 }
 
 /**
- * 接收一次密文直链交付：取文件头 → 解密钥 → 分块解密 → 校验 → 保存。
- *
- * 只接受 mode=direct 且 contentForm=ciphertext 的计划。目标对象存储池未开启公网直出或
- * 交付策略不支持直出（如 proxy_decrypt_only）时会降级为中转，此时应由方式 1 的示例处理，本模块
- * 明确报错而不是退回站点中转。
+ * 触发交付计划对应的浏览器原生下载（适用于 proxy_decrypt 明文流计划）。
+ */
+export function downloadDeliveryPlan(plan) {
+  const url = plan?.streamUrl || plan?.url;
+  if (!url) {
+    throw new DeliveryError("交付计划缺少下载地址", { code: "MISSING_DOWNLOAD_URL" });
+  }
+  triggerAnchorDownload(url, plan?.fileName || "download.bin");
+}
+
+/**
+ * 接收一次交付计划：
+ * - proxy_decrypt 或 contentForm="plaintext"：直接走浏览器原生下载，不要求 pair，
+ *   不进行本地解密，也不回执票据（服务端自动结算）。
+ * - direct / proxy 且 contentForm="ciphertext"：依据服务端配置的本地解密上限
+ *   （交付计划中的 localDecryptMaxBytes，或 options.localDecryptMaxBytes）判定：
+ *   缺少有效上限时抛 code="MISSING_LOCAL_DECRYPT_LIMIT"，明文大小超过该上限时
+ *   在发起网络请求前抛 code="EXCEEDS_LOCAL_DECRYPT_LIMIT"；未超限且具备有效密钥对时，
+ *   取文件头 → 解密钥 → 分块解密 → SHA-256 校验，返回含 Blob 的结果交给 saveDelivery 触发下载。
  */
 export async function receiveDelivery(plan, pair, options = {}) {
   const report = options.onProgress ?? (() => {});
   const signal = options.signal;
-  const meta = plan?.encryption;
-  if (plan?.mode !== "direct") {
-    throw new DeliveryError(
-      `本次交付计划为 ${plan?.mode ?? "未知"}，不是前端直接从对象存储取密文所需的直出计划。` +
-        "请确认目标对象存储池已开启公网直出并配置 public endpoint，且交付策略不为「仅代理明文解密 (proxy_decrypt_only)」（例如 direct_preferred，或 proxy_preferred 配合 preferMode=\"direct\"）。",
-    );
-  }
-  if (plan.contentForm !== "ciphertext") {
-    throw new DeliveryError("交付计划是明文，不需要浏览器本地解密；请改用方式 1 的后端中转示例。");
-  }
-  if (!meta) {
-    throw new DeliveryError("交付计划声明为密文，但没有提供解密元数据。");
-  }
-  if (!plan.checksum) {
-    throw new DeliveryError("交付计划缺少明文摘要，无法校验完整性。");
+
+  if (plan?.mode === "proxy_decrypt" || plan?.contentForm === "plaintext") {
+    downloadDeliveryPlan(plan);
+    const plainSize = Number(plan?.plainSize || 0);
+    report({
+      phase: "delivering",
+      bytesDone: plainSize,
+      bytesTotal: plainSize,
+      message: "已交给浏览器下载（服务端明文流）",
+    });
+    return {
+      mode: plan?.mode || "proxy_decrypt",
+      fileName: plan?.fileName || "download.bin",
+      mimeType: plan?.mimeType || "",
+      bytes: plainSize,
+      checksum: plan?.checksum || "",
+      blob: null,
+      native: true,
+    };
   }
 
-  report({ phase: "fetching", bytesDone: 0, bytesTotal: meta.plainSize, message: "正在读取文件头" });
-  const headerBytes = await fetchCipherRange(plan, 0, HEADER_SIZE - 1, signal);
-  const header = parseXphHeader(headerBytes);
-  assertHeaderMatchesMeta(header, meta);
+  if ((plan?.mode === "direct" || plan?.mode === "proxy") && plan?.contentForm === "ciphertext") {
+    const meta = plan.encryption;
+    if (!meta) {
+      throw new DeliveryError("交付计划声明为密文，但没有提供解密元数据。", {
+        code: "MISSING_ENCRYPTION_META",
+      });
+    }
+    if (!plan.checksum) {
+      throw new DeliveryError("交付计划缺少明文摘要，无法校验完整性。", {
+        code: "MISSING_CHECKSUM",
+      });
+    }
+    const limit = resolveLocalDecryptLimit(plan, options);
+    if (limit <= 0) {
+      throw new DeliveryError(
+        "交付计划缺少 localDecryptMaxBytes（本地解密上限由服务端配置决定，请确认后端已转发站点交付计划或在 options.localDecryptMaxBytes 指定）。",
+        { code: "MISSING_LOCAL_DECRYPT_LIMIT" },
+      );
+    }
+    const metaPlainSize = Number(meta.plainSize ?? plan.plainSize ?? 0);
+    if (
+      metaPlainSize > limit ||
+      Number(plan.plainSize || 0) > limit
+    ) {
+      throw new DeliveryError(
+        `明文大小超过服务端配置的本地解密上限（${limit} 字节），浏览器不再本地解密；请在申请交付计划时传入 preferMode: "proxy_decrypt" 走服务端明文流原生下载。`,
+        { code: "EXCEEDS_LOCAL_DECRYPT_LIMIT" },
+      );
+    }
+    if (!pair || typeof pair.unwrap !== "function") {
+      throw new DeliveryError(
+        '缺少浏览器密钥对，无法本地解密；无 WebCrypto 时请申请 preferMode="proxy_decrypt" 的明文计划。',
+        { code: "NO_KEY_PAIR" },
+      );
+    }
 
-  const dek = await pair.unwrap(meta.keyEnvelope);
-  const key = await crypto.subtle.importKey("raw", dek, { name: "AES-GCM" }, false, [
-    "decrypt",
-  ]);
+    report({ phase: "fetching", bytesDone: 0, bytesTotal: meta.plainSize, message: "正在读取文件头" });
+    const headerBytes = await fetchCipherRange(plan, 0, HEADER_SIZE - 1, signal);
+    const header = parseXphHeader(headerBytes);
+    assertHeaderMatchesMeta(header, meta);
 
-  const sink =
-    meta.plainSize >= (options.streamToDiskAbove ?? DEFAULT_STREAM_THRESHOLD)
-      ? await (options.openDiskSink ?? tryOpenDiskSink)(plan.fileName)
-      : null;
-  const parts = [];
-  const hasher = new Sha256();
-  let done = 0;
+    const dek = await pair.unwrap(meta.keyEnvelope);
+    const key = await crypto.subtle.importKey("raw", dek, { name: "AES-GCM" }, false, [
+      "decrypt",
+    ]);
 
-  try {
+    const parts = [];
+    const hasher = new Sha256();
+    let done = 0;
+
     await decryptAll(
       key,
       header,
@@ -171,11 +283,7 @@ export async function receiveDelivery(plan, pair, options = {}) {
         fetchCipherRange(plan, start, endExclusive - 1, rangeSignal),
       async (plain) => {
         hasher.update(plain);
-        if (sink) {
-          await sink.write(plain);
-        } else {
-          parts.push(plain);
-        }
+        parts.push(plain);
         done += plain.byteLength;
         report({
           phase: "decrypting",
@@ -200,7 +308,9 @@ export async function receiveDelivery(plan, pair, options = {}) {
     });
     const digest = hasher.hex();
     if (digest !== String(plan.checksum).toLowerCase()) {
-      throw new DeliveryError(`内容校验失败：期望 ${plan.checksum}，实得 ${digest}`);
+      throw new DeliveryError(`内容校验失败：期望 ${plan.checksum}，实得 ${digest}`, {
+        code: "CHECKSUM_MISMATCH",
+      });
     }
 
     signal?.throwIfAborted();
@@ -208,31 +318,22 @@ export async function receiveDelivery(plan, pair, options = {}) {
       phase: "delivering",
       bytesDone: done,
       bytesTotal: header.plainSize,
-      message: "正在保存",
+      message: "正在准备浏览器下载",
     });
-    if (sink) {
-      await sink.close();
-      return {
-        fileName: plan.fileName,
-        mimeType: plan.mimeType,
-        bytes: done,
-        checksum: digest,
-        blob: null,
-        savedAs: sink.name,
-      };
-    }
     return {
-      fileName: plan.fileName,
+      fileName: plan.fileName || "download.bin",
       mimeType: plan.mimeType,
       bytes: done,
       checksum: digest,
       blob: new Blob(parts, { type: plan.mimeType || "application/octet-stream" }),
-      savedAs: null,
     };
-  } catch (err) {
-    await sink?.abort().catch(() => {});
-    throw err;
   }
+
+  throw new DeliveryError(
+    `不支持的交付计划类型（mode=${plan?.mode ?? "未知"}，contentForm=${plan?.contentForm ?? "未知"}）。` +
+      '请申请 direct / proxy 密文计划，或传入 preferMode="proxy_decrypt" 申请服务端明文流计划。',
+    { code: "UNSUPPORTED_DELIVERY_MODE" },
+  );
 }
 
 /**
@@ -272,7 +373,7 @@ async function decryptAll(key, header, readRange, onBlock, options = {}) {
         return false;
       }
       if (signal.aborted) {
-        throw abortError();
+        throw abortError(signal);
       }
       await new Promise((resolve, reject) => {
         const cleanup = () => {
@@ -285,7 +386,7 @@ async function decryptAll(key, header, readRange, onBlock, options = {}) {
         };
         const abort = () => {
           cleanup();
-          reject(abortError());
+          reject(abortError(signal));
         };
         windowWaiters.add(wake);
         signal.addEventListener("abort", abort, { once: true });
@@ -310,7 +411,7 @@ async function decryptAll(key, header, readRange, onBlock, options = {}) {
         const base = deliverIndex * batchBlocks;
         for (let i = 0; i < blocks.length; i++) {
           if (signal.aborted) {
-            throw abortError();
+            throw abortError(signal);
           }
           await onBlock(blocks[i], base + i);
         }
@@ -318,7 +419,7 @@ async function decryptAll(key, header, readRange, onBlock, options = {}) {
         wakeWindowWaiters();
       }
     });
-    // 交付侧失败（写盘被拒、Blob 分配失败）要立刻让在途 worker 停手。
+    // 交付侧失败（如 Blob 分配或处理异常）要立刻让在途 worker 停手。
     void delivery.catch((err) => {
       deliverError ??= err;
       workController.abort();
@@ -330,7 +431,7 @@ async function decryptAll(key, header, readRange, onBlock, options = {}) {
   const worker = async () => {
     for (;;) {
       if (signal.aborted) {
-        throw abortError();
+        throw abortError(signal);
       }
       if (deliverError) {
         return;
@@ -356,7 +457,7 @@ async function decryptAll(key, header, readRange, onBlock, options = {}) {
         cursor += length;
       }
       if (signal.aborted) {
-        throw abortError();
+        throw abortError(signal);
       }
       pending.set(batchIndex, blocks);
       scheduleDelivery();
@@ -380,47 +481,56 @@ async function decryptAll(key, header, readRange, onBlock, options = {}) {
   }
 }
 
-/** 把内存中的结果交给浏览器下载；流式落盘时无需再保存。 */
+/** 把内存中的 Blob 结果交给浏览器原生下载，60 秒后释放 ObjectURL。 */
 export function saveDelivery(result) {
-  if (result.savedAs || !result.blob) {
-    return;
+  if (!result || !result.blob) {
+    return false;
   }
   const url = URL.createObjectURL(result.blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = result.fileName || "download.bin";
-  anchor.rel = "noopener";
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+  triggerAnchorDownload(url, result.fileName || "download.bin");
+  const scheduleRevoke =
+    typeof globalThis.setTimeout === "function" ? globalThis.setTimeout : setTimeout;
+  scheduleRevoke(() => URL.revokeObjectURL(url), BLOB_REVOKE_DELAY_MS);
+  return true;
 }
 
 // ---------------------------------------------------------------- XPH 解析
 
 export function parseXphHeader(raw) {
   if (raw.byteLength < HEADER_SIZE) {
-    throw new DeliveryError(`文件头被截断：需要 ${HEADER_SIZE} 字节，实得 ${raw.byteLength}`);
+    throw new DeliveryError(`文件头被截断：需要 ${HEADER_SIZE} 字节，实得 ${raw.byteLength}`, {
+      code: "INVALID_XPH_HEADER",
+    });
   }
   if (latin1(raw.subarray(0, MAGIC.length)) !== MAGIC) {
-    throw new DeliveryError("密文魔数不匹配，对象可能已损坏");
+    throw new DeliveryError("密文魔数不匹配，对象可能已损坏", {
+      code: "INVALID_XPH_MAGIC",
+    });
   }
   const algo = raw[8];
   if (algo !== 1) {
-    throw new DeliveryError(`不支持的加密算法标识 ${algo}`);
+    throw new DeliveryError(`不支持的加密算法标识 ${algo}`, {
+      code: "UNSUPPORTED_CIPHER_ALGO",
+    });
   }
   const blockLog2 = raw[9];
   if (blockLog2 < MIN_BLOCK_LOG2 || blockLog2 > MAX_BLOCK_LOG2) {
-    throw new DeliveryError(`非法的块大小指数 ${blockLog2}`);
+    throw new DeliveryError(`非法的块大小指数 ${blockLog2}`, {
+      code: "INVALID_BLOCK_LOG2",
+    });
   }
   const view = new DataView(raw.buffer, raw.byteOffset, HEADER_SIZE);
   const plainSizeBig = view.getBigUint64(28, true);
   if (plainSizeBig > 1n << 62n) {
-    throw new DeliveryError("非法的明文长度");
+    throw new DeliveryError("非法的明文长度", {
+      code: "INVALID_PLAIN_SIZE",
+    });
   }
   const plainSize = Number(plainSizeBig);
   if (!Number.isSafeInteger(plainSize)) {
-    throw new DeliveryError("明文长度超出浏览器可安全表示的范围");
+    throw new DeliveryError("明文长度超出浏览器可安全表示的范围", {
+      code: "INVALID_PLAIN_SIZE",
+    });
   }
   const noncePrefix = view.getUint32(36, true);
   const blockSize = 2 ** blockLog2;
@@ -452,7 +562,9 @@ function assertHeaderMatchesMeta(header, meta) {
     problems.push(`nonce 前缀 头=${header.noncePrefix} 记录=${meta.noncePrefix}`);
   }
   if (problems.length > 0) {
-    throw new DeliveryError(`对象与记录不一致，已中止（${problems.join("；")}）`);
+    throw new DeliveryError(`对象与记录不一致，已中止（${problems.join("；")}）`, {
+      code: "HEADER_META_MISMATCH",
+    });
   }
 }
 
@@ -477,7 +589,9 @@ function blockCipherLen(header, index) {
 async function decryptBlock(key, header, index, cipherBlock) {
   const expected = blockCipherLen(header, index);
   if (cipherBlock.byteLength !== expected) {
-    throw new DeliveryError(`第 ${index} 块密文长度应为 ${expected}，实得 ${cipherBlock.byteLength}`);
+    throw new DeliveryError(`第 ${index} 块密文长度应为 ${expected}，实得 ${cipherBlock.byteLength}`, {
+      code: "CIPHER_LENGTH_MISMATCH",
+    });
   }
   const nonce = new Uint8Array(NONCE_SIZE);
   const view = new DataView(nonce.buffer);
@@ -496,34 +610,51 @@ async function decryptBlock(key, header, index, cipherBlock) {
     );
     return new Uint8Array(plain);
   } catch {
-    throw new DeliveryError(`第 ${index} 块解密认证失败（对象与记录不匹配，或内容被篡改）`);
+    throw new DeliveryError(`第 ${index} 块解密认证失败（对象与记录不匹配，或内容被篡改）`, {
+      code: "DECRYPT_AUTH_FAILED",
+    });
   }
 }
 
 // ---------------------------------------------------------------- 取密文
 
-/** 按密文偏移区间取字节。 */
+/** 按密文偏移区间取字节，同时支持 direct（plan.url）与 proxy（plan.streamUrl || plan.url）。 */
 async function fetchCipherRange(plan, start, endInclusive, signal) {
-  if (!plan.url) {
-    throw new DeliveryError("交付计划声明为直链，但没有提供直链地址");
+  const cipherUrl = plan?.mode === "proxy" ? (plan?.streamUrl || plan?.url) : plan?.url;
+  if (!cipherUrl) {
+    throw new DeliveryError("交付计划缺少密文下载地址", { code: "MISSING_DOWNLOAD_URL" });
   }
-  const response = await fetch(plan.url, {
-    headers: { Range: `bytes=${start}-${endInclusive}` },
-    signal,
-  });
+  let response;
+  try {
+    response = await fetch(cipherUrl, {
+      headers: { Range: `bytes=${start}-${endInclusive}` },
+      signal,
+    });
+  } catch (err) {
+    if (isAbortError(err, signal)) throw err;
+    throw new DeliveryError("网络连接失败，请检查网络后重试", {
+      code: "network_error",
+      detail: String(err),
+    });
+  }
   if (!response.ok && response.status !== 206) {
     // 取密文失败时，对象存储直出网关或站点代理可能返回 JSON/XML 错误体。
     // 这里尽量把错误码与说明带出来，便于诊断签名过期或网络受限问题。
     let detail = "";
+    let parsedCode = "";
     try {
       const text = await response.text();
       try {
         const body = JSON.parse(text);
         const code = body?.code ?? body?.error?.code;
         const message = body?.message ?? body?.error?.message ?? body?.error;
+        if (code !== undefined) {
+          parsedCode = String(code);
+        }
         if (code !== undefined || message) {
           detail = [code !== undefined ? `code ${code}` : "", typeof message === "string" ? message : ""]
-            .filter(Boolean).join("：");
+            .filter(Boolean)
+            .join("：");
         }
       } catch {
         if (text) detail = text.slice(0, 200);
@@ -531,57 +662,317 @@ async function fetchCipherRange(plan, start, endInclusive, signal) {
     } catch {
       /* 读体失败不影响抛出状态码 */
     }
-    throw new DeliveryError(`取密文失败：HTTP ${response.status}${detail ? `（${detail}）` : ""}`);
+    throw new DeliveryError(`取密文失败：HTTP ${response.status}${detail ? `（${detail}）` : ""}`, {
+      code: parsedCode || `HTTP_${response.status}`,
+      status: response.status,
+      detail,
+      retryAfter: retryAfterOf(response),
+    });
   }
   const buffer = await response.arrayBuffer();
   const expected = endInclusive - start + 1;
   if (buffer.byteLength !== expected) {
-    throw new DeliveryError(`密文长度不符：期望 ${expected}，实际 ${buffer.byteLength}`);
+    throw new DeliveryError(`密文长度不符：期望 ${expected}，实际 ${buffer.byteLength}`, {
+      code: "CIPHER_LENGTH_MISMATCH",
+    });
   }
   return new Uint8Array(buffer);
 }
 
-// ---------------------------------------------------------------- 保存
+// ---------------------------------------------------------------- 云下载
 
-async function tryOpenDiskSink(fileName) {
-  const picker = globalThis.showSaveFilePicker;
-  if (typeof picker !== "function") {
-    return null;
+async function cloudDownloadRequest(method, path, {
+  baseUrl = "",
+  apiKey = "",
+  headers = {},
+  fetchImpl = fetch,
+  signal,
+  json = undefined,
+} = {}) {
+  const prefix = String(baseUrl || "").replace(/\/+$/, "");
+  const url = `${prefix}${path}`;
+  const reqHeaders = { ...headers };
+  if (apiKey) {
+    reqHeaders.Authorization = `Bearer ${apiKey}`;
   }
-  try {
-    const handle = await picker({ suggestedName: fileName });
-    const writable = await handle.createWritable();
-    let closed = false;
-    return {
-      name: handle.name,
-      async write(chunk) {
-        await writable.write(chunk);
-      },
-      async close() {
-        if (!closed) {
-          closed = true;
-          await writable.close();
-        }
-      },
-      async abort() {
-        if (!closed) {
-          closed = true;
-          await writable.abort();
-        }
-      },
-    };
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      throw err;
+  const init = {
+    method,
+    headers: reqHeaders,
+    signal,
+  };
+  if (json !== undefined) {
+    if (!hasHeaderCaseInsensitive(reqHeaders, "Content-Type")) {
+      reqHeaders["Content-Type"] = "application/json";
     }
-    return null;
+    init.body = JSON.stringify(json);
+  }
+
+  let res;
+  try {
+    res = await fetchImpl(url, init);
+  } catch (err) {
+    if (isAbortError(err, signal)) throw err;
+    throw new DeliveryError("网络连接失败，请检查网络后重试", {
+      code: "network_error",
+      detail: String(err),
+    });
+  }
+
+  return parseJsonResponse(res, `云下载请求失败：HTTP ${res.status}`);
+}
+
+/** 创建云下载异步任务，返回新建任务对象（data.task）。 */
+export async function createCloudDownload(url, options = {}) {
+  const {
+    parentPath = "/",
+    fileName = "",
+    conflictAction = "rename",
+    ...conn
+  } = options;
+  const body = {
+    url,
+    parentPath: parentPath || "/",
+    conflictAction: conflictAction || "rename",
+  };
+  if (fileName) {
+    body.fileName = fileName;
+  }
+  const data = await cloudDownloadRequest("POST", "/api/cloud-download", {
+    ...conn,
+    json: body,
+  });
+  return data?.task;
+}
+
+/** 查询云下载任务列表，返回 { items, total }。 */
+export async function listCloudDownloads(options = {}) {
+  const {
+    status = "all",
+    limit = 50,
+    offset = 0,
+    ...conn
+  } = options;
+  const query = new URLSearchParams({
+    status: status || "all",
+    limit: String(limit),
+    offset: String(offset),
+  });
+  const data = await cloudDownloadRequest("GET", `/api/cloud-download?${query.toString()}`, conn);
+  return {
+    items: Array.isArray(data?.items) ? data.items : [],
+    total: Number(data?.total ?? 0),
+  };
+}
+
+/** 获取单条云下载任务详情（data.task）。 */
+export async function getCloudDownload(taskId, options = {}) {
+  const data = await cloudDownloadRequest(
+    "GET",
+    `/api/cloud-download/${encodeURIComponent(taskId)}`,
+    options,
+  );
+  return data?.task;
+}
+
+/** 取消进行中或排队中的云下载任务（data.task）。 */
+export async function cancelCloudDownload(taskId, options = {}) {
+  const data = await cloudDownloadRequest(
+    "POST",
+    `/api/cloud-download/${encodeURIComponent(taskId)}/cancel`,
+    options,
+  );
+  return data?.task;
+}
+
+/** 重试失败或已取消的云下载任务（data.task）。 */
+export async function retryCloudDownload(taskId, options = {}) {
+  const data = await cloudDownloadRequest(
+    "POST",
+    `/api/cloud-download/${encodeURIComponent(taskId)}/retry`,
+    options,
+  );
+  return data?.task;
+}
+
+/** 删除云下载任务记录（不影响已保存的文件），返回响应 data（通常为 { ok: true }）。 */
+export async function deleteCloudDownload(taskId, options = {}) {
+  return cloudDownloadRequest(
+    "DELETE",
+    `/api/cloud-download/${encodeURIComponent(taskId)}`,
+    options,
+  );
+}
+
+/**
+ * 轮询云下载任务直到进入终态（done / failed / canceled）并返回任务对象。
+ * failed / canceled 不视为异常，由调用方检查 task.state 与 task.errorCode / task.error；
+ * 仅超时（code="timeout"）、signal 取消或 HTTP/网络请求失败时抛出异常。
+ */
+export async function waitCloudDownload(
+  taskId,
+  { pollMs = 1000, timeoutMs = 30 * 60 * 1000, signal, ...options } = {},
+) {
+  const interval = Number.isFinite(pollMs) && pollMs > 0 ? pollMs : 1000;
+  const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30 * 60 * 1000;
+  const deadline = Date.now() + limit;
+  for (;;) {
+    if (signal?.aborted) {
+      throw abortError(signal);
+    }
+    const task = await getCloudDownload(taskId, { ...options, signal });
+    if (task && (task.state === "done" || task.state === "failed" || task.state === "canceled")) {
+      return task;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new DeliveryError("等待云下载超时", {
+        code: "timeout",
+        detail: String(taskId),
+      });
+    }
+    await sleep(Math.min(interval, remaining), signal);
   }
 }
 
 // ---------------------------------------------------------------- 工具
 
-function abortError() {
+function triggerAnchorDownload(url, fileName) {
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = fileName || "download.bin";
+  anchor.rel = "noopener";
+  anchor.style.display = "none";
+  if (typeof document.body.appendChild === "function") {
+    document.body.appendChild(anchor);
+  } else if (typeof document.body.append === "function") {
+    document.body.append(anchor);
+  }
+  anchor.click();
+  if (typeof anchor.remove === "function") {
+    anchor.remove();
+  } else if (typeof document.body.removeChild === "function") {
+    document.body.removeChild(anchor);
+  }
+}
+
+function hasHeaderCaseInsensitive(headers, name) {
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lower) return true;
+  }
+  return false;
+}
+
+function retryAfterOf(res) {
+  const raw = res?.headers?.get?.("Retry-After");
+  if (!raw) return undefined;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    const diff = Math.ceil((parsedDate - Date.now()) / 1000);
+    return diff > 0 ? diff : undefined;
+  }
+  return undefined;
+}
+
+function buildDeliveryError(res, parsed, rawText, fallback) {
+  const status = Number(res?.status || 0);
+  const retryAfter = retryAfterOf(res);
+  let code = "";
+  let message = fallback;
+  let detail = "";
+
+  if (parsed && typeof parsed === "object") {
+    if (typeof parsed.error === "string" && parsed.error) {
+      message = parsed.error;
+      if (parsed.code !== undefined && parsed.code !== null) {
+        code = String(parsed.code);
+      }
+      if (typeof parsed.detail === "string") {
+        detail = parsed.detail;
+      }
+    } else if (parsed.error && typeof parsed.error === "object") {
+      if (parsed.error.code !== undefined && parsed.error.code !== null) {
+        code = String(parsed.error.code);
+      }
+      if (typeof parsed.error.message === "string" && parsed.error.message) {
+        message = parsed.error.message;
+      }
+      if (typeof parsed.error.detail === "string") {
+        detail = parsed.error.detail;
+      }
+    } else {
+      if (parsed.code !== undefined && parsed.code !== null) {
+        code = String(parsed.code);
+      }
+      if (typeof parsed.message === "string" && parsed.message) {
+        message = parsed.message;
+      }
+      if (typeof parsed.detail === "string") {
+        detail = parsed.detail;
+      }
+    }
+  }
+
+  if (!detail && rawText && (!parsed || typeof parsed !== "object" || !parsed.error)) {
+    detail = rawText.slice(0, 300);
+  }
+  if (!code && status > 0) {
+    code = `HTTP_${status}`;
+  }
+  return new DeliveryError(message, { code, status, detail, retryAfter });
+}
+
+async function parseJsonResponse(res, fallback) {
+  const text = await res.text();
+  let parsed = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!res.ok || parsed?.ok === false) {
+    throw buildDeliveryError(res, parsed, text, fallback);
+  }
+  if (parsed && typeof parsed === "object" && parsed.ok === true && "data" in parsed) {
+    return parsed.data;
+  }
+  return parsed ?? {};
+}
+
+function isAbortError(err, signal) {
+  return Boolean(signal?.aborted || err?.name === "AbortError");
+}
+
+function abortError(signal) {
+  if (signal?.reason !== undefined) {
+    return signal.reason;
+  }
   return new DOMException("已取消", "AbortError");
+}
+
+function sleep(ms, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(abortError(signal));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function base64ToBytes(base64) {
@@ -610,8 +1001,7 @@ function latin1(bytes) {
   return out;
 }
 
-// 增量 SHA-256：crypto.subtle.digest 只能对整块缓冲区求哈希，大文件在流式
-// 解密时无法把全部明文留在内存里。
+// 增量 SHA-256：按块流式解密时边解密边更新摘要，避免重复扫描整份明文缓冲区。
 const K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,

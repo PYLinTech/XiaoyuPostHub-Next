@@ -65,6 +65,50 @@ function defaultMessageFor(status: number): string {
   return '请求失败'
 }
 
+function authHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {}
+  if (token) headers.Authorization = `Bearer ${token}`
+  return headers
+}
+
+async function fetchSameOrigin(path: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(path, {
+      ...init,
+      credentials: 'same-origin',
+    })
+  } catch {
+    throw new ApiError(0, '网络连接失败，请检查网络后重试')
+  }
+}
+
+function parseEnvelopeText<T>(text: string): ApiEnvelope<T> | null {
+  if (!text) return null
+  try {
+    return JSON.parse(text) as ApiEnvelope<T>
+  } catch {
+    return null
+  }
+}
+
+function throwResponseError(
+  response: Response,
+  payload: ApiEnvelope<unknown> | null,
+  clearSessionOn401: boolean,
+  retryAfter: number | undefined,
+): never {
+  if (response.status === 401 && clearSessionOn401) {
+    unauthorizedHandler?.()
+  }
+  const shape: ApiErrorShape | undefined = payload?.error
+  throw new ApiError(
+    response.status,
+    shape?.message ?? defaultMessageFor(response.status),
+    shape?.detail,
+    retryAfter,
+  )
+}
+
 export async function request<T>(
   path: string,
   options: {
@@ -74,8 +118,7 @@ export async function request<T>(
   } = {},
 ): Promise<T> {
   const { method = 'GET', body, clearSessionOn401 = true } = options
-  const headers: Record<string, string> = {}
-  if (token) headers.Authorization = `Bearer ${token}`
+  const headers = authHeaders()
 
   let reqBody: BodyInit | undefined
   if (body !== undefined) {
@@ -83,42 +126,19 @@ export async function request<T>(
     reqBody = JSON.stringify(body)
   }
 
-  let response: Response
-  try {
-    response = await fetch(path, {
-      method,
-      headers,
-      body: reqBody,
-      credentials: 'same-origin',
-    })
-  } catch {
-    throw new ApiError(0, '网络连接失败，请检查网络后重试')
-  }
+  const response = await fetchSameOrigin(path, {
+    method,
+    headers,
+    body: reqBody,
+  })
 
   const retryAfter = parseRetryAfter(response.headers.get('Retry-After'))
   if (response.status === 204) return undefined as T
 
-  const text = await response.text()
-  let payload: ApiEnvelope<T> | null = null
-  if (text) {
-    try {
-      payload = JSON.parse(text) as ApiEnvelope<T>
-    } catch {
-      payload = null
-    }
-  }
+  const payload = parseEnvelopeText<T>(await response.text())
 
   if (!response.ok) {
-    if (response.status === 401 && clearSessionOn401) {
-      unauthorizedHandler?.()
-    }
-    const shape: ApiErrorShape | undefined = payload?.error
-    throw new ApiError(
-      response.status,
-      shape?.message ?? defaultMessageFor(response.status),
-      shape?.detail,
-      retryAfter,
-    )
+    throwResponseError(response, payload, clearSessionOn401, retryAfter)
   }
 
   if (payload && payload.error) {
@@ -135,39 +155,16 @@ async function downloadBlobRequest(
   path: string,
   clearSessionOn401 = true,
 ): Promise<{ blob: Blob; contentDisposition: string | null }> {
-  const headers: Record<string, string> = {}
-  if (token) headers.Authorization = `Bearer ${token}`
-
-  let response: Response
-  try {
-    response = await fetch(path, {
-      method: 'GET',
-      headers,
-      credentials: 'same-origin',
-    })
-  } catch {
-    throw new ApiError(0, '网络连接失败，请检查网络后重试')
-  }
+  const response = await fetchSameOrigin(path, {
+    method: 'GET',
+    headers: authHeaders(),
+  })
 
   const retryAfter = parseRetryAfter(response.headers.get('Retry-After'))
   if (!response.ok) {
-    if (response.status === 401 && clearSessionOn401) {
-      unauthorizedHandler?.()
-    }
-    let payload: ApiEnvelope<never> | null = null
-    try {
-      const text = await response.text()
-      if (text) payload = JSON.parse(text) as ApiEnvelope<never>
-    } catch {
-      payload = null
-    }
-    const shape: ApiErrorShape | undefined = payload?.error
-    throw new ApiError(
-      response.status,
-      shape?.message ?? defaultMessageFor(response.status),
-      shape?.detail,
-      retryAfter,
-    )
+    const text = await response.text().catch(() => '')
+    const payload = parseEnvelopeText<never>(text)
+    throwResponseError(response, payload, clearSessionOn401, retryAfter)
   }
 
   const blob = await response.blob()

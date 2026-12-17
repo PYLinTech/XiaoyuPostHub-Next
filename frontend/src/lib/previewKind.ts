@@ -1,8 +1,6 @@
 import { extensionOf } from '@/lib/filekind'
 import { mediaKind } from '@/lib/mediaFormats'
 
-export const MAX_NON_STREAM_PREVIEW_BYTES = 300 * 1024 * 1024
-
 export type PreviewKind =
   | 'image'
   | 'special-image'

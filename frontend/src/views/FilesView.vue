@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '@/api/client'
 import { Perm, type DeliveryPlan, type UserNode } from '@/api/types'
+import CloudDownloadModal from '@/components/CloudDownloadModal.vue'
 import DirectLinkCreateModal from '@/components/DirectLinkCreateModal.vue'
 import FileBrowserList from '@/components/FileBrowserList.vue'
 import FileInspector from '@/components/FileInspector.vue'
@@ -18,11 +19,12 @@ import FormField from '@/components/ui/FormField.vue'
 import OverlayScrollTrack from '@/components/ui/OverlayScrollTrack.vue'
 import { useContextMenu } from '@/composables/useContextMenu'
 import { hasOpenOverlay } from '@/composables/useOverlayStack'
-import { buildDeliveryParams, downloadWithPlan } from '@/delivery/client'
+import { downloadDelivery } from '@/delivery/client'
 import { createRequestGate, describeError, logError } from '@/lib/async'
 import { collectDroppedFiles } from '@/lib/droppedFiles'
 import { baseName, formatBytes, joinPath } from '@/lib/format'
 import { useOverlayScroll } from '@/lib/overlayScroll'
+import { useCloudDownloads } from '@/stores/cloudDownloads'
 import { useSession } from '@/stores/session'
 import { toggleDrawer } from '@/stores/shell'
 import { useToasts } from '@/stores/toast'
@@ -38,6 +40,7 @@ const router = useRouter()
 const session = useSession()
 const toasts = useToasts()
 const uploads = useUploads()
+const cloud = useCloudDownloads()
 
 const canUpload = computed(() => session.can(Perm.Upload))
 const canDownload = computed(() => session.can(Perm.Download))
@@ -572,6 +575,7 @@ const anyModalOpen = computed(
     previewOpen.value ||
     shareModalOpen.value ||
     directLinkModalOpen.value ||
+    cloudModalOpen.value ||
     hasOpenOverlay(),
 )
 
@@ -654,12 +658,15 @@ watch(
 )
 
 let unmounted = false
+let stopCloudWatcher: (() => void) | null = null
 
 onBeforeUnmount(() => {
   unmounted = true
   listGate.next()
   searchGate.next()
   stopUploadWatcher()
+  stopCloudWatcher?.()
+  stopCloudWatcher = null
   if (searchTimer !== undefined) {
     window.clearTimeout(searchTimer)
   }
@@ -681,6 +688,26 @@ const shareModalOpen = ref(false)
 const shareTarget = ref<UserNode | null>(null)
 const directLinkModalOpen = ref(false)
 const directLinkTarget = ref<UserNode | null>(null)
+const cloudModalOpen = ref(false)
+const cloudDefaultParent = ref('/')
+
+function openCloudDownload(): void {
+  uploadMenuOpen.value = false
+  closeContextMenu()
+  cloudDefaultParent.value = currentPath.value
+  cloudModalOpen.value = true
+}
+
+function onCloudNavigate(dirPath: string): void {
+  cloudModalOpen.value = false
+  const target = dirPath || '/'
+  if (target === currentPath.value) {
+    clearSearch()
+    void reloadDirectory()
+  } else {
+    navigateTo(target)
+  }
+}
 
 function openShare(item: UserNode): void {
   closeContextMenu()
@@ -724,6 +751,19 @@ onMounted(() => {
   document.addEventListener('drop', onDrop, true)
   window.addEventListener('blur', resetDragState)
   document.addEventListener('dragend', resetDragState, true)
+  if (session.state.authenticated) {
+    void cloud.load()
+  }
+  stopCloudWatcher = cloud.onTaskComplete((task) => {
+    if (isSearching.value && activeSearch.value) {
+      void runGlobalSearch(activeSearch.value)
+    }
+    const parent = task.parentPath
+    if (parent && parent === currentPath.value) {
+      void reloadDirectory()
+    }
+    void session.refreshProfile().catch(() => undefined)
+  })
 })
 
 async function downloadOne(item: UserNode): Promise<void> {
@@ -733,13 +773,16 @@ async function downloadOne(item: UserNode): Promise<void> {
     return
   }
   try {
-    const params = await buildDeliveryParams({ requireStream: true })
-    const plan = await api.post<DeliveryPlan>('/api/fs/download', {
-      path: item.path,
-      ...params,
+    await downloadDelivery({
+      fileName: item.name,
+      plainSize: item.size,
+      clearSessionOn401: true,
+      requestPlan: (params) =>
+        api.post<DeliveryPlan>('/api/fs/download', {
+          path: item.path,
+          ...params,
+        }),
     })
-    if (unmounted) return
-    await downloadWithPlan(plan, item.name, true)
   } catch (err) {
     if (unmounted) return
     logError('download', err)
@@ -759,16 +802,19 @@ async function downloadSelected(): Promise<void> {
   batchDownloading.value = true
   let okCount = 0
   try {
-    const params = await buildDeliveryParams({ requireStream: true })
     for (const file of files) {
       if (unmounted) break
       try {
-        const plan = await api.post<DeliveryPlan>('/api/fs/download', {
-          path: file.path,
-          ...params,
+        await downloadDelivery({
+          fileName: file.name,
+          plainSize: file.size,
+          clearSessionOn401: true,
+          requestPlan: (params) =>
+            api.post<DeliveryPlan>('/api/fs/download', {
+              path: file.path,
+              ...params,
+            }),
         })
-        if (unmounted) break
-        await downloadWithPlan(plan, file.name, true)
         okCount += 1
       } catch (err) {
         logError('downloadSelected', err)
@@ -1034,8 +1080,31 @@ const canvasScroll = useOverlayScroll(canvasEl, 'y')
               <AppIcon name="folder" :size="15" />
               <span>上传文件夹</span>
             </button>
+            <button type="button" class="dmenu__item" role="menuitem" @click="openCloudDownload">
+              <AppIcon name="cloudDownload" :size="15" />
+              <span>云下载</span>
+            </button>
           </div>
         </div>
+
+        <AppButton
+          v-if="canUpload"
+          size="sm"
+          icon="cloudDownload"
+          class="drive-topbar__btn drive-cloud-btn"
+          title="云下载"
+          aria-label="云下载"
+          @click="openCloudDownload"
+        >
+          <span class="drive-btn-label">云下载</span>
+          <span
+            v-if="cloud.activeCount.value > 0"
+            class="drive-cloud-badge"
+            :aria-label="`${cloud.activeCount.value} 个云下载进行中`"
+          >
+            {{ cloud.activeCount.value }}
+          </span>
+        </AppButton>
 
         <AppButton
           v-if="canManage"
@@ -1505,6 +1574,16 @@ const canvasScroll = useOverlayScroll(canvasEl, 'y')
             <AppIcon name="folder" :size="15" />
             <span>上传文件夹</span>
           </button>
+          <button
+            v-if="canUpload"
+            type="button"
+            class="dmenu__item"
+            role="menuitem"
+            @click="openCloudDownload"
+          >
+            <AppIcon name="cloudDownload" :size="15" />
+            <span>云下载</span>
+          </button>
           <hr v-if="canManage || canUpload" class="dmenu__sep" />
           <button
             type="button"
@@ -1620,6 +1699,13 @@ const canvasScroll = useOverlayScroll(canvasEl, 'y')
       :open="directLinkModalOpen"
       :initial-node="directLinkTarget"
       @close="directLinkModalOpen = false"
+    />
+
+    <CloudDownloadModal
+      :open="cloudModalOpen"
+      :default-parent-path="cloudDefaultParent"
+      @close="cloudModalOpen = false"
+      @navigate="onCloudNavigate"
     />
   </div>
 </template>
@@ -2096,6 +2182,26 @@ const canvasScroll = useOverlayScroll(canvasEl, 'y')
   font-size: var(--fs-xs);
 }
 
+.drive-cloud-btn {
+  position: relative;
+}
+
+.drive-cloud-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--r-pill);
+  background: var(--c-accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 620;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
 @media (max-width: 680px) {
   .drive-topbar {
     gap: var(--sp-2);
@@ -2110,6 +2216,16 @@ const canvasScroll = useOverlayScroll(canvasEl, 'y')
 
   .drive-topbar__btn .drive-btn-label {
     display: none;
+  }
+
+  .drive-cloud-badge {
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    font-size: 10px;
   }
 
   .drive-sortbtn__text {

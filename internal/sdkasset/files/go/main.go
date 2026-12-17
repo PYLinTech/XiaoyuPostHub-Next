@@ -1,11 +1,11 @@
-// XiaoyuPostHub-Next Go SDK 示例（v5）。
+// XiaoyuPostHub-Next Go SDK 示例（v6）。
 //
 // 站点地址默认从 ../config.json 读取，可在 NewClient 的 baseURL 参数覆盖；
 // API Key 只来自参数或 XIAOYU_API_KEY。
 // 版本查询是公开接口，不需要 API Key；其余请求都需要 Key。
 // 所有 path 参数都相对于 Key 的工作区，"/" 就是工作区根目录。
 // 只做存储集成时直接使用 Upload/Download，无需创建分享或直链。
-// 覆盖文件树、上传任务、下载/预览、分享与取件码、直链、归档和公告等用户侧操作。
+// 覆盖文件树、上传任务、下载/预览、云下载、分享与取件码、直链、归档和公告等用户侧操作。
 // 密文计划在本地完成 XPH 解密并核对文件头与交付记录；明文计划同样核对
 // 长度和 SHA-256，校验通过后才替换目标文件。
 //
@@ -49,17 +49,22 @@ const (
 
 // APIError 是服务端返回的业务错误；Status 为 0 表示网络层失败。
 type APIError struct {
-	Status     int
-	Message    string
-	Detail     string
-	RetryAfter int
+	Status     int    `json:"status,omitempty"`
+	Code       string `json:"code,omitempty"`
+	Message    string `json:"message,omitempty"`
+	Detail     string `json:"detail,omitempty"`
+	RetryAfter int    `json:"retryAfter,omitempty"`
 }
 
 func (e *APIError) Error() string {
-	if e.Detail != "" {
-		return fmt.Sprintf("%s：%s", e.Message, e.Detail)
+	msg := e.Message
+	if e.Code != "" {
+		msg = fmt.Sprintf("[%s] %s", e.Code, msg)
 	}
-	return e.Message
+	if e.Detail != "" {
+		return fmt.Sprintf("%s：%s", msg, e.Detail)
+	}
+	return msg
 }
 
 // Client 是一枚 API Key 对应的用户侧客户端。
@@ -125,6 +130,7 @@ func loadBaseURL() (string, error) {
 type envelope struct {
 	Data  json.RawMessage `json:"data"`
 	Error *struct {
+		Code    string `json:"code"`
 		Message string `json:"message"`
 		Detail  string `json:"detail"`
 	} `json:"error"`
@@ -176,14 +182,23 @@ func readEnvelopeResponse(resp *http.Response, out any) error {
 	var env envelope
 	_ = json.Unmarshal(raw, &env)
 	if resp.StatusCode >= 400 || env.Error != nil {
+		code := ""
 		message := fmt.Sprintf("HTTP %d", resp.StatusCode)
 		detail := string(raw)
 		if env.Error != nil {
-			message = env.Error.Message
-			detail = env.Error.Detail
+			code = env.Error.Code
+			if env.Error.Message != "" {
+				message = env.Error.Message
+			}
+			if env.Error.Detail != "" {
+				detail = env.Error.Detail
+			}
 		}
 		return &APIError{
-			Status: resp.StatusCode, Message: message, Detail: detail,
+			Status:     resp.StatusCode,
+			Code:       code,
+			Message:    message,
+			Detail:     detail,
 			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 		}
 	}
@@ -277,8 +292,12 @@ func (c *Client) Remove(ctx context.Context, path string) error {
 
 // ---------------------------------------------------------------- 上传
 
-// UploadDirect 单次 multipart 直传（POST /api/fs/upload），适合小文件；返回创建的节点信息。
+// UploadDirect 单次流式 multipart 直传（POST /api/fs/upload）；返回创建的节点信息。
 func (c *Client) UploadDirect(ctx context.Context, localPath, parent, conflictAction string) (map[string]any, error) {
+	return c.uploadDirect(ctx, localPath, parent, conflictAction, "")
+}
+
+func (c *Client) uploadDirect(ctx context.Context, localPath, parent, conflictAction, storageID string) (map[string]any, error) {
 	if parent == "" {
 		parent = "/"
 	}
@@ -289,39 +308,80 @@ func (c *Client) UploadDirect(ctx context.Context, localPath, parent, conflictAc
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
 
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-	_ = mw.WriteField("parentPath", parent)
-	_ = mw.WriteField("conflictAction", conflictAction)
-	part, err := mw.CreateFormFile("file", filepath.Base(localPath))
-	if err != nil {
-		return nil, err
-	}
-	if _, err := io.Copy(part, file); err != nil {
-		return nil, err
-	}
-	if err := mw.Close(); err != nil {
-		return nil, err
-	}
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	contentType := mw.FormDataContentType()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/fs/upload", &body)
+	writeErrCh := make(chan error, 1)
+	go func() {
+		defer file.Close()
+		var writeErr error
+		defer func() {
+			if closeErr := mw.Close(); writeErr == nil && closeErr != nil {
+				writeErr = closeErr
+			}
+			if writeErr != nil {
+				_ = pw.CloseWithError(writeErr)
+			} else {
+				_ = pw.Close()
+			}
+			writeErrCh <- writeErr
+		}()
+		if err := mw.WriteField("parentPath", parent); err != nil {
+			writeErr = err
+			return
+		}
+		if err := mw.WriteField("conflictAction", conflictAction); err != nil {
+			writeErr = err
+			return
+		}
+		if storageID != "" {
+			if err := mw.WriteField("storageId", storageID); err != nil {
+				writeErr = err
+				return
+			}
+		}
+		part, err := mw.CreateFormFile("file", filepath.Base(localPath))
+		if err != nil {
+			writeErr = err
+			return
+		}
+		if _, err := io.Copy(part, file); err != nil {
+			writeErr = err
+			return
+		}
+	}()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/fs/upload", pr)
 	if err != nil {
+		_ = pr.CloseWithError(err)
+		<-writeErrCh
 		return nil, err
 	}
 	if c.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Content-Type", contentType)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		_ = pr.CloseWithError(err)
+		writeErr := <-writeErrCh
+		if writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) && !errors.Is(writeErr, err) {
+			return nil, writeErr
+		}
 		return nil, &APIError{Status: 0, Message: "网络连接失败，请检查网络后重试", Detail: err.Error()}
 	}
 	defer resp.Body.Close()
+	_ = pr.Close()
+	writeErr := <-writeErrCh
+
 	var node map[string]any
 	if err := readEnvelopeResponse(resp, &node); err != nil {
 		return nil, err
+	}
+	if writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
+		return nil, writeErr
 	}
 	return node, nil
 }
@@ -516,24 +576,31 @@ type DeliveryMeta struct {
 	KeyEnvelope string `json:"keyEnvelope"`
 }
 
+// DeliveryPlan 是站点返回的下载或预览交付计划。
+// LocalDecryptMaxBytes 来自服务端动态配置（delivery.local_decrypt_max_bytes），
+// 表示客户端允许在本地解密的最大明文字节数；超过该上限时应改走 proxy_decrypt 明文流。
 type DeliveryPlan struct {
-	Purpose       string        `json:"purpose"`
-	FileName      string        `json:"fileName"`
-	MimeType      string        `json:"mimeType"`
-	Checksum      string        `json:"checksum"`
-	Mode          string        `json:"mode"`
-	URL           string        `json:"url"`
-	StreamURL     string        `json:"streamUrl"`
-	ContentForm   string        `json:"contentForm"`
-	Encryption    *DeliveryMeta `json:"encryption"`
-	TicketID      string        `json:"ticketId"`
-	PlainSize     int64         `json:"plainSize"`
-	ReservedBytes int64         `json:"reservedBytes"`
-	ExpiresAt     int64         `json:"expiresAt"`
-	SettleURL     string        `json:"settleUrl,omitempty"`
+	Purpose              string        `json:"purpose"`
+	FileName             string        `json:"fileName"`
+	MimeType             string        `json:"mimeType"`
+	Checksum             string        `json:"checksum"`
+	Mode                 string        `json:"mode"`
+	URL                  string        `json:"url"`
+	StreamURL            string        `json:"streamUrl"`
+	ContentForm          string        `json:"contentForm"`
+	Encryption           *DeliveryMeta `json:"encryption"`
+	TicketID             string        `json:"ticketId"`
+	PlainSize            int64         `json:"plainSize"`
+	LocalDecryptMaxBytes int64         `json:"localDecryptMaxBytes"`
+	ReservedBytes        int64         `json:"reservedBytes"`
+	ExpiresAt            int64         `json:"expiresAt"`
+	SettleURL            string        `json:"settleUrl,omitempty"`
 }
 
 // PrepareDownload 请求交付计划；函数只协商通道与密钥，不下载任何字节。
+//
+// 实际下载方式与本地解密上限由服务端配置及交付计划中的 localDecryptMaxBytes 字段决定；
+// 下载用途中若明文大小超过该上限，服务端会自动降级为 proxy_decrypt 明文流计划。
 //
 // clientPublicKey 是调用方现场生成的临时公钥（base64 SPKI DER）。密文计划会
 // 附带用该公钥封装的内容密钥信封；明文计划不含密钥材料。
@@ -586,8 +653,17 @@ func (c *Client) Settle(ctx context.Context, ticketID string, actualBytes int64)
 }
 
 // Download 下载并（除服务端明文交付外）在本地解密，返回交付计划。
+// 下载方式与本地解密上限由服务端配置及交付计划中的 localDecryptMaxBytes 决定；
+// 若拿到超限的密文计划会自动以 preferMode="proxy_decrypt" 重新申请明文流。
 // 本方法由后端自己取字节，票据按后端自身网段绑定，不接受代传访客 IP。
 func (c *Client) Download(ctx context.Context, path, dest string, preview bool) (DeliveryPlan, error) {
+	return c.DownloadWithMode(ctx, path, dest, preview, "")
+}
+
+// DownloadWithMode 与 Download 相同，但允许显式指定 preferMode（direct / proxy / proxy_decrypt）。
+// 下载方式与本地解密上限由服务端配置与交付计划 localDecryptMaxBytes 决定；若返回密文计划且
+// 明文体积超过 localDecryptMaxBytes，会自动改用 preferMode="proxy_decrypt" 重新申请。
+func (c *Client) DownloadWithMode(ctx context.Context, path, dest string, preview bool, preferMode string) (DeliveryPlan, error) {
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return DeliveryPlan{}, err
@@ -596,9 +672,22 @@ func (c *Client) Download(ctx context.Context, path, dest string, preview bool) 
 	if err != nil {
 		return DeliveryPlan{}, err
 	}
-	plan, err := c.PrepareDownload(ctx, path, base64.StdEncoding.EncodeToString(pub), preview, "")
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+	plan, err := c.PrepareDownloadWithMode(ctx, path, pubB64, preview, preferMode)
 	if err != nil {
 		return DeliveryPlan{}, err
+	}
+	if plan.ContentForm != "plaintext" && plan.LocalDecryptMaxBytes > 0 && plan.PlainSize > plan.LocalDecryptMaxBytes {
+		plan, err = c.PrepareDownloadWithMode(ctx, path, pubB64, preview, "proxy_decrypt")
+		if err != nil {
+			return DeliveryPlan{}, err
+		}
+		if plan.ContentForm != "plaintext" && plan.LocalDecryptMaxBytes > 0 && plan.PlainSize > plan.LocalDecryptMaxBytes {
+			return DeliveryPlan{}, fmt.Errorf(
+				"明文大小（%d 字节）超过服务端配置的本地解密上限（%d 字节），且服务端未返回明文流计划",
+				plan.PlainSize, plan.LocalDecryptMaxBytes,
+			)
+		}
 	}
 	if plan.ContentForm == "plaintext" {
 		if plan.StreamURL == "" {
@@ -659,10 +748,26 @@ func (c *Client) siteURL(raw string) (string, error) {
 }
 
 func downloadResponseError(resp *http.Response) error {
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	var env envelope
+	_ = json.Unmarshal(raw, &env)
+	code := ""
+	message := "下载失败"
+	detail := strings.TrimSpace(string(raw))
+	if env.Error != nil {
+		code = env.Error.Code
+		if env.Error.Message != "" {
+			message = env.Error.Message
+		}
+		if env.Error.Detail != "" {
+			detail = env.Error.Detail
+		}
+	}
 	return &APIError{
-		Status: resp.StatusCode, Message: "下载失败",
-		Detail:     strings.TrimSpace(string(raw)),
+		Status:     resp.StatusCode,
+		Code:       code,
+		Message:    message,
+		Detail:     detail,
 		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 	}
 }
@@ -1000,11 +1105,22 @@ func (c *Client) ListShareAccesses(ctx context.Context, id string, limit int) (m
 }
 
 func (c *Client) CreatePickup(ctx context.Context, shareID string, maxUses int) (PickupCode, error) {
+	return c.CreatePickupWithTTL(ctx, shareID, int64(maxUses), 0)
+}
+
+// CreatePickupWithTTL 创建取件码；maxUses 或 ttlSec 为 0 时不发送对应字段，由服务端按默认值处理。
+func (c *Client) CreatePickupWithTTL(ctx context.Context, shareID string, maxUses, ttlSec int64) (PickupCode, error) {
+	body := map[string]any{}
+	if maxUses > 0 {
+		body["maxUses"] = maxUses
+	}
+	if ttlSec > 0 {
+		body["ttlSec"] = ttlSec
+	}
 	var data struct {
 		Pickup PickupCode `json:"pickup"`
 	}
-	err := c.do(ctx, http.MethodPost, "/api/share/"+url.PathEscape(shareID)+"/pickup",
-		map[string]any{"maxUses": maxUses}, &data)
+	err := c.do(ctx, http.MethodPost, "/api/share/"+url.PathEscape(shareID)+"/pickup", body, &data)
 	return data.Pickup, err
 }
 
@@ -1155,6 +1271,165 @@ func (c *Client) DirectLinkURL(id string) string {
 	return c.BaseURL + "/d/" + url.PathEscape(id)
 }
 
+// ---------------------------------------------------------------- 云下载
+
+// CloudDownloadTask 描述一条云下载任务及其最新状态。
+type CloudDownloadTask struct {
+	ID                string         `json:"id"`
+	URL               string         `json:"url"`
+	FinalURL          string         `json:"finalUrl"`
+	ParentPath        string         `json:"parentPath"`
+	FileName          string         `json:"fileName"`
+	RequestedFileName string         `json:"requestedFileName"`
+	ConflictAction    string         `json:"conflictAction"`
+	State             string         `json:"state"`
+	DownloadedBytes   int64          `json:"downloadedBytes"`
+	TotalBytes        int64          `json:"totalBytes"`
+	ContentType       string         `json:"contentType"`
+	ErrorCode         string         `json:"errorCode"`
+	Error             string         `json:"error"`
+	Attempts          int            `json:"attempts"`
+	ResultPath        string         `json:"resultPath"`
+	Checksum          string         `json:"checksum"`
+	CreatedAt         int64          `json:"createdAt"`
+	StartedAt         int64          `json:"startedAt"`
+	FinishedAt        int64          `json:"finishedAt"`
+	UpdatedAt         int64          `json:"updatedAt"`
+	Node              map[string]any `json:"node,omitempty"`
+}
+
+// CreateCloudDownloadOptions 是创建云下载任务的可选参数。
+type CreateCloudDownloadOptions struct {
+	ParentPath     string
+	FileName       string
+	ConflictAction string
+}
+
+// CloudDownloadListResult 是云下载任务列表响应。
+type CloudDownloadListResult struct {
+	Items []CloudDownloadTask `json:"items"`
+	Total int64               `json:"total"`
+}
+
+// WaitCloudDownloadOptions 是等待云下载任务进入终态的轮询参数。
+type WaitCloudDownloadOptions struct {
+	PollInterval time.Duration
+	Timeout      time.Duration
+}
+
+func (c *Client) CreateCloudDownload(ctx context.Context, targetURL string, opts CreateCloudDownloadOptions) (CloudDownloadTask, error) {
+	parentPath := opts.ParentPath
+	if parentPath == "" {
+		parentPath = "/"
+	}
+	conflictAction := opts.ConflictAction
+	if conflictAction == "" {
+		conflictAction = "rename"
+	}
+	body := map[string]any{
+		"url":            targetURL,
+		"parentPath":     parentPath,
+		"conflictAction": conflictAction,
+	}
+	if opts.FileName != "" {
+		body["fileName"] = opts.FileName
+	}
+	var data struct {
+		Task CloudDownloadTask `json:"task"`
+	}
+	err := c.do(ctx, http.MethodPost, "/api/cloud-download", body, &data)
+	return data.Task, err
+}
+
+func (c *Client) ListCloudDownloads(ctx context.Context, status string, limit, offset int) (CloudDownloadListResult, error) {
+	if status == "" {
+		status = "all"
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	query := url.Values{}
+	query.Set("status", status)
+	query.Set("limit", strconv.Itoa(limit))
+	query.Set("offset", strconv.Itoa(offset))
+	var out CloudDownloadListResult
+	err := c.do(ctx, http.MethodGet, "/api/cloud-download?"+query.Encode(), nil, &out)
+	return out, err
+}
+
+func (c *Client) GetCloudDownload(ctx context.Context, taskID string) (CloudDownloadTask, error) {
+	var data struct {
+		Task CloudDownloadTask `json:"task"`
+	}
+	err := c.do(ctx, http.MethodGet, "/api/cloud-download/"+url.PathEscape(taskID), nil, &data)
+	return data.Task, err
+}
+
+func (c *Client) CancelCloudDownload(ctx context.Context, taskID string) (CloudDownloadTask, error) {
+	var data struct {
+		Task CloudDownloadTask `json:"task"`
+	}
+	err := c.do(ctx, http.MethodPost, "/api/cloud-download/"+url.PathEscape(taskID)+"/cancel", nil, &data)
+	return data.Task, err
+}
+
+func (c *Client) RetryCloudDownload(ctx context.Context, taskID string) (CloudDownloadTask, error) {
+	var data struct {
+		Task CloudDownloadTask `json:"task"`
+	}
+	err := c.do(ctx, http.MethodPost, "/api/cloud-download/"+url.PathEscape(taskID)+"/retry", nil, &data)
+	return data.Task, err
+}
+
+func (c *Client) DeleteCloudDownload(ctx context.Context, taskID string) error {
+	return c.do(ctx, http.MethodDelete, "/api/cloud-download/"+url.PathEscape(taskID), nil, nil)
+}
+
+// WaitCloudDownload 轮询云下载任务直到进入终态（done / failed / canceled）并返回任务本身。
+// failed / canceled 不视为错误，由调用方检查 State 与 ErrorCode/Error；仅请求失败、超时或 ctx 取消返回错误。
+func (c *Client) WaitCloudDownload(ctx context.Context, taskID string, opts WaitCloudDownloadOptions) (CloudDownloadTask, error) {
+	pollInterval := opts.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = time.Second
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Minute
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := ctx.Err(); err != nil {
+			return CloudDownloadTask{}, err
+		}
+		task, err := c.GetCloudDownload(ctx, taskID)
+		if err != nil {
+			return CloudDownloadTask{}, err
+		}
+		switch task.State {
+		case "done", "failed", "canceled":
+			return task, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return CloudDownloadTask{}, errors.New("等待云下载超时")
+		}
+		wait := pollInterval
+		if remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return CloudDownloadTask{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 // ---------------------------------------------------------------- 归档与公告
 
 func (c *Client) ListArchive(ctx context.Context, limit, offset int) (map[string]any, error) {
@@ -1207,6 +1482,9 @@ func main() {
 		}
 		fmt.Println(version)
 		return
+	case "--cloud-download":
+		runCloudDownloadCLI(os.Args[2:])
+		return
 	case "--serve-direct":
 		runDirectDeliveryServer(exampleAddr(os.Args[2:], "127.0.0.1:8082"))
 		return
@@ -1234,4 +1512,91 @@ func main() {
 	}
 	data, _ := json.MarshalIndent(result, "", "  ")
 	fmt.Println(string(data))
+}
+
+func runCloudDownloadCLI(args []string) {
+	var targetURL string
+	parent := "/"
+	fileName := ""
+	conflict := "rename"
+	pollInterval := time.Second
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--parent" && i+1 < len(args):
+			i++
+			parent = args[i]
+		case strings.HasPrefix(arg, "--parent="):
+			parent = strings.TrimPrefix(arg, "--parent=")
+		case arg == "--name" && i+1 < len(args):
+			i++
+			fileName = args[i]
+		case strings.HasPrefix(arg, "--name="):
+			fileName = strings.TrimPrefix(arg, "--name=")
+		case arg == "--conflict" && i+1 < len(args):
+			i++
+			conflict = args[i]
+		case strings.HasPrefix(arg, "--conflict="):
+			conflict = strings.TrimPrefix(arg, "--conflict=")
+		case arg == "--poll" && i+1 < len(args):
+			i++
+			d, err := time.ParseDuration(args[i])
+			if err != nil || d <= 0 {
+				fmt.Fprintf(os.Stderr, "无效的 --poll 参数：%s（示例：1s、500ms）\n", args[i])
+				os.Exit(2)
+			}
+			pollInterval = d
+		case strings.HasPrefix(arg, "--poll="):
+			raw := strings.TrimPrefix(arg, "--poll=")
+			d, err := time.ParseDuration(raw)
+			if err != nil || d <= 0 {
+				fmt.Fprintf(os.Stderr, "无效的 --poll 参数：%s（示例：1s、500ms）\n", raw)
+				os.Exit(2)
+			}
+			pollInterval = d
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(os.Stderr, "未知选项：%s\n", arg)
+			printUsage()
+			os.Exit(2)
+		default:
+			if targetURL == "" {
+				targetURL = arg
+			} else {
+				printUsage()
+				os.Exit(2)
+			}
+		}
+	}
+	if strings.TrimSpace(targetURL) == "" {
+		printUsage()
+		os.Exit(2)
+	}
+	client, err := NewClient("", "")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	ctx := context.Background()
+	created, err := client.CreateCloudDownload(ctx, targetURL, CreateCloudDownloadOptions{
+		ParentPath:     parent,
+		FileName:       fileName,
+		ConflictAction: conflict,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	task, err := client.WaitCloudDownload(ctx, created.ID, WaitCloudDownloadOptions{
+		PollInterval: pollInterval,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	data, _ := json.MarshalIndent(task, "", "  ")
+	fmt.Println(string(data))
+	if task.State != "done" {
+		os.Exit(1)
+	}
 }

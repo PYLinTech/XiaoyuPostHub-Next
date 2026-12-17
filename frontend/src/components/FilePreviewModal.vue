@@ -10,6 +10,7 @@ import OverlayScrollTrack from '@/components/ui/OverlayScrollTrack.vue'
 import { useOverlayStack } from '@/composables/useOverlayStack'
 import { buildDeliveryParams, resolvePreviewBuffer, resolvePreviewStream } from '@/delivery/client'
 import { copyText as copyPlainText, createRequestGate, describeError, logError } from '@/lib/async'
+import { currentLocalDecryptMaxBytes, resolvePlanLocalDecryptLimit } from '@/lib/deliveryLimits'
 import { renderDocxProgressive } from '@/lib/docxPreview'
 import { extensionOf } from '@/lib/filekind'
 import { trapTabInContainer } from '@/lib/focusTrap'
@@ -19,7 +20,6 @@ import { renderSafeMarkdown } from '@/lib/markdown'
 import { mediaMimeType } from '@/lib/mediaFormats'
 import { useOverlayScroll } from '@/lib/overlayScroll'
 import {
-  MAX_NON_STREAM_PREVIEW_BYTES,
   detectPreviewKind,
   isStreamPreviewKind,
   type PreviewKind,
@@ -434,8 +434,9 @@ async function load(forceProxyDecrypt = false): Promise<void> {
     return
   }
 
-  if (!isStreamPreviewKind(detected) && displaySize.value !== null && displaySize.value > MAX_NON_STREAM_PREVIEW_BYTES) {
-    errorMessage.value = `非流式文件超过在线预览上限（${formatBytes(MAX_NON_STREAM_PREVIEW_BYTES)}），请下载后查看`
+  const initialLimit = currentLocalDecryptMaxBytes()
+  if (!isStreamPreviewKind(detected) && displaySize.value !== null && displaySize.value > initialLimit) {
+    errorMessage.value = `非流式文件超过在线预览上限（${formatBytes(initialLimit)}），请下载后查看`
     return
   }
 
@@ -449,7 +450,7 @@ async function load(forceProxyDecrypt = false): Promise<void> {
       detected === 'image' &&
       displaySize.value !== null &&
       displaySize.value > LARGE_RASTER_TILE_THRESHOLD &&
-      displaySize.value <= MAX_NON_STREAM_PREVIEW_BYTES &&
+      displaySize.value <= initialLimit &&
       RASTER_TILE_EXTS.has(extensionOf(name))
     )
 
@@ -465,17 +466,18 @@ async function load(forceProxyDecrypt = false): Promise<void> {
     const refinedBeforeResolve = detectPreviewKind(name, plan.mimeType || '')
     const effectiveKind = refinedBeforeResolve !== 'unsupported' ? refinedBeforeResolve : detected
     kind.value = effectiveKind
+    const planLimit = resolvePlanLocalDecryptLimit(plan)
     if (
       !isStreamPreviewKind(effectiveKind) &&
-      plan.plainSize > MAX_NON_STREAM_PREVIEW_BYTES
+      plan.plainSize > planLimit
     ) {
-      throw new Error(`非流式文件超过在线预览上限（${formatBytes(MAX_NON_STREAM_PREVIEW_BYTES)}），请下载后查看`)
+      throw new Error(`非流式文件超过在线预览上限（${formatBytes(planLimit)}），请下载后查看`)
     }
 
     const shouldTileRaster =
       effectiveKind === 'image' &&
       plan.plainSize > LARGE_RASTER_TILE_THRESHOLD &&
-      plan.plainSize <= MAX_NON_STREAM_PREVIEW_BYTES &&
+      plan.plainSize <= planLimit &&
       RASTER_TILE_EXTS.has(extensionOf(name))
 
     if (isStreamPreviewKind(effectiveKind) && !shouldTileRaster) {
@@ -510,7 +512,7 @@ async function load(forceProxyDecrypt = false): Promise<void> {
       mimeType.value = mediaMimeType(name, plan.mimeType || '') || 'application/octet-stream'
       planMode.value = plan.mode
       const arrayBuffer = await resolvePreviewBuffer(plan, {
-        maxBytes: MAX_NON_STREAM_PREVIEW_BYTES,
+        maxBytes: planLimit,
         signal: abort.signal,
       })
       if (!gate.isLatest(token)) return
@@ -855,7 +857,7 @@ function triggerDownload(): void {
             @error="handleSubViewerError"
           />
 
-          <!-- 文本 / 代码（最大 300 MiB，分批展开保持流畅） -->
+          <!-- 文本 / 代码（受服务端配置的本地处理上限限制，分批展开保持流畅） -->
           <div v-else-if="kind === 'text'" class="preview-sheet preview-text">
             <div class="preview-text__head">
               <div class="preview-text__info">
@@ -908,7 +910,7 @@ function triggerDownload(): void {
             </div>
           </div>
 
-          <!-- Markdown / DOCX / 旧版 DOC & RTF（最大 300 MiB） -->
+          <!-- Markdown / DOCX / 旧版 DOC & RTF（受服务端配置的本地处理上限限制） -->
           <div
             v-else-if="kind === 'markdown' || kind === 'docx' || kind === 'doc'"
             class="preview-paper ovscroll-layer"
@@ -920,7 +922,7 @@ function triggerDownload(): void {
             <OverlayScrollTrack :scroll="paperScrollX" />
           </div>
 
-          <!-- 电子表格：XLSX / XLS / XLSM / XLSB / ODS（最大 300 MiB） -->
+          <!-- 电子表格：XLSX / XLS / XLSM / XLSB / ODS（受服务端配置的本地处理上限限制） -->
           <div v-else-if="kind === 'spreadsheet'" class="preview-sheet preview-xlsx">
             <div v-if="sheets.length > 0" class="preview-xlsx__bar">
               <div v-if="sheets.length > 1" class="preview-xlsx__tabs ovscroll" role="tablist">
@@ -989,7 +991,7 @@ function triggerDownload(): void {
             </div>
           </div>
 
-          <!-- 演示文稿：PPTX / PPT（最大 300 MiB） -->
+          <!-- 演示文稿：PPTX / PPT（受服务端配置的本地处理上限限制） -->
           <PptxPreview
             v-else-if="(kind === 'pptx' || kind === 'ppt') && previewBuffer"
             :kind="kind"
@@ -997,7 +999,7 @@ function triggerDownload(): void {
             @error="handleSubViewerError"
           />
 
-          <!-- 电子书：EPUB / MOBI / AZW3 / KF8（最大 300 MiB） -->
+          <!-- 电子书：EPUB / MOBI / AZW3 / KF8（受服务端配置的本地处理上限限制） -->
           <EbookPreview
             v-else-if="kind === 'ebook' && previewBuffer"
             :buffer="previewBuffer"
@@ -1005,7 +1007,7 @@ function triggerDownload(): void {
             @error="handleSubViewerError"
           />
 
-          <!-- 压缩包：ZIP / TAR / GZ / RAR / 7Z / BZ2 / XZ（最大 300 MiB） -->
+          <!-- 压缩包：ZIP / TAR / GZ / RAR / 7Z / BZ2 / XZ（受服务端配置的本地处理上限限制） -->
           <ArchivePreview
             v-else-if="kind === 'archive' && previewBuffer"
             :buffer="previewBuffer"

@@ -87,6 +87,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/archive/{id}/clear", s.handleClearArchive)
 	s.mux.HandleFunc("POST /api/archive/{id}/restore", s.handleRestoreArchive)
 
+	// Cloud Download
+	s.mux.HandleFunc("POST /api/cloud-download", s.handleCloudDownloadCreate)
+	s.mux.HandleFunc("GET /api/cloud-download", s.handleCloudDownloadList)
+	s.mux.HandleFunc("GET /api/cloud-download/{id}", s.handleCloudDownloadGet)
+	s.mux.HandleFunc("POST /api/cloud-download/{id}/cancel", s.handleCloudDownloadCancel)
+	s.mux.HandleFunc("POST /api/cloud-download/{id}/retry", s.handleCloudDownloadRetry)
+	s.mux.HandleFunc("DELETE /api/cloud-download/{id}", s.handleCloudDownloadDelete)
+
 	// Shares / Pickup Codes / Direct Links
 	s.mux.HandleFunc("GET /api/share", s.handleListShares)
 	s.mux.HandleFunc("POST /api/share", s.handleCreateShare)
@@ -188,12 +196,27 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/admin/database/integrity", s.handleAdminDBIntegrity)
 	s.mux.HandleFunc("POST /api/admin/database/optimize", s.handleAdminDBOptimize)
 
+	// Client-only Service Worker stream namespace (must never fall through to SPA)
+	s.mux.HandleFunc("/__xph_stream/", s.handleClientStreamNamespace)
+	s.mux.HandleFunc("/__xph_stream", s.handleClientStreamNamespace)
+
 	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeErr(w, service.ErrNotFound)
 	})
 	if s.spa != nil {
 		s.mux.Handle("/", s.spa)
 	}
+}
+
+func (s *Server) handleClientStreamNamespace(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusNotFound)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write([]byte("Not Found"))
 }
 
 func (s *Server) withMiddleware(next http.Handler) http.Handler {

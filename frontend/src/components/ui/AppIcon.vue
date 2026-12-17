@@ -62,6 +62,7 @@ const ALIASES: Record<string, string> = {
   lock: "ri-lock-line",
   tag: "ri-price-tag-3-line",
   cloud: "ri-cloud-line",
+  cloudDownload: "ri-download-cloud-2-line",
   database: "ri-database-2-line",
   hardDrive: "ri-hard-drive-2-line",
   activity: "ri-pulse-line",

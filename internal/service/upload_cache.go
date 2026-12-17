@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -19,7 +17,6 @@ import (
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/settings"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/storage"
 	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/store"
-	"github.com/PYLinTech/XiaoyuPostHub-Next/internal/xph"
 )
 
 const (
@@ -219,33 +216,7 @@ func (s *Service) mergeAndVerifyCachedUpload(ctx context.Context, task store.Upl
 		return "", "", err
 	}
 
-	hdrBuf := make([]byte, xph.HeaderSize)
-	if _, err := io.ReadFull(tmpF, hdrBuf); err != nil {
-		cleanupTmp()
-		return "", "", err
-	}
-	hdr, err := xph.ParseHeader(hdrBuf)
-	if err != nil {
-		cleanupTmp()
-		return "", "", err
-	}
-	kek, err := s.kekByID(task.KEKKeyID)
-	if err != nil {
-		cleanupTmp()
-		return "", "", err
-	}
-	dek, err := xph.UnwrapDEK(kek, task.DEKEnvelope)
-	if err != nil {
-		cleanupTmp()
-		return "", "", err
-	}
-	dec, err := xph.NewDecryptor(tmpF, dek, hdr)
-	if err != nil {
-		cleanupTmp()
-		return "", "", err
-	}
-	h := sha256.New()
-	plainN, err := io.CopyBuffer(h, dec, buf)
+	checksum, plainN, err := s.decryptAndHashUpload(tmpF, task, buf)
 	if err != nil {
 		cleanupTmp()
 		return "", "", err
@@ -268,7 +239,7 @@ func (s *Service) mergeAndVerifyCachedUpload(ctx context.Context, task store.Upl
 		_ = os.Remove(tmpPath)
 		return "", "", err
 	}
-	return finalPath, hex.EncodeToString(h.Sum(nil)), nil
+	return finalPath, checksum, nil
 }
 
 type localRangeReadCloser struct {

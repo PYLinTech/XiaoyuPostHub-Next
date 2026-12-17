@@ -1,4 +1,4 @@
-# curl 速查（用户态 API · SDK v5）
+# curl 速查（用户态 API · SDK v6）
 
 站点地址在根目录 `config.json` 中维护，以下 `$BASE` 示例使用该地址。**本速查仅包含用户态接口（无管理中心接口）**，所有网盘路径参数均相对于 API Key 绑定的工作区根目录。
 
@@ -57,7 +57,8 @@ curl -sS -X POST "$BASE/api/upload/<session>/cancel" -H "Authorization: Bearer $
 
 `/api/fs/download` 与 `/api/fs/preview` 按目标文件所在存储池及可选 `preferMode` 返回交付计划：
 - `preferMode` 可选 `direct` / `proxy` / `proxy_decrypt`；
-- 不传 `clientPublicKey` 时直接走 `proxy_decrypt`（服务端流式解密输出明文）。
+- 不传 `clientPublicKey` 时直接走 `proxy_decrypt`（服务端流式解密输出明文）；
+- 交付计划固定携带 `localDecryptMaxBytes`（单位字节），该阈值由服务端动态配置 `delivery.local_decrypt_max_bytes` 决定（默认 300 MiB，后台管理中心可调，范围 `1 MiB~2 GiB`）；下载用途（`/api/fs/download`）下若明文体积超过该上限，服务端会自动降级返回 `mode=proxy_decrypt`、`contentForm=plaintext` 明文流计划。
 
 ```bash
 # 申请服务端明文流计划（proxy_decrypt）
@@ -127,6 +128,46 @@ curl -fSL "$BASE/d/<link.id>" -o a.txt
 curl -fSL -C - "$BASE/d/<link.id>" -o a.txt
 curl -fsSI "$BASE/d/<link.id>"
 ```
+
+## 云下载（Cloud Download）
+
+云下载为服务端异步任务，需用户组「上传」权限与 `fs:write`（查询与列表仅需 `fs:read`），保存路径受 API Key 工作区目录隔离。
+
+```bash
+# 创建云下载任务（默认保存到工作区根目录，自动命名，重名策略为 rename）
+curl -sS -X POST "$BASE/api/cloud-download" -H "Authorization: Bearer $XIAOYU_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/archive.zip"}'
+
+# 创建云下载任务（指定目标目录、自定义文件名与重名策略：rename / overwrite / skip）
+curl -sS -X POST "$BASE/api/cloud-download" -H "Authorization: Bearer $XIAOYU_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/archive.zip","parentPath":"/downloads","fileName":"release.zip","conflictAction":"rename"}'
+
+# 查询任务列表（status 可选 all / active / queued / downloading / saving / done / failed / canceled）
+curl -sS "$BASE/api/cloud-download?status=all&limit=50&offset=0" \
+  -H "Authorization: Bearer $XIAOYU_API_KEY"
+
+# 查询单条任务详情（用于异步轮询直到 state 进入 done / failed / canceled）
+curl -sS "$BASE/api/cloud-download/<task.id>" -H "Authorization: Bearer $XIAOYU_API_KEY"
+
+# 取消排队中或执行中的任务
+curl -sS -X POST "$BASE/api/cloud-download/<task.id>/cancel" \
+  -H "Authorization: Bearer $XIAOYU_API_KEY"
+
+# 重试失败（failed）或已取消（canceled）的任务
+curl -sS -X POST "$BASE/api/cloud-download/<task.id>/retry" \
+  -H "Authorization: Bearer $XIAOYU_API_KEY"
+
+# 删除任务记录（不影响已保存到网盘的文件）
+curl -sS -X DELETE "$BASE/api/cloud-download/<task.id>" \
+  -H "Authorization: Bearer $XIAOYU_API_KEY"
+```
+
+说明：
+- **异步轮询**：创建后定时请求 `GET /api/cloud-download/<task.id>`，观察 `data.task.state` 从 `queued` → `downloading` → `saving` 进入终态 `done` / `failed` / `canceled`；失败时检查 `data.task.errorCode` 与 `data.task.error`。
+- **错误信封与安全错误码**：非 2xx 或业务失败返回 `{"ok":false,"error":{"code":"...","message":"...","detail":"..."}}`；常见安全与限额错误码包括 `invalid_url`、`ssrf_blocked`、`too_many_redirects`、`protocol_downgrade`、`timeout`、`size_limit_exceeded`、`quota_exceeded`、`upstream_http_error`、`conflict`、`permission_denied`。
+- **SSRF 与限额摘要**：仅允许公网 `http`/`https`，连接前做 DNS 解析校验防重绑定，重定向最多 5 跳且逐跳校验，禁止 `https`→`http` 降级，错误均脱敏；单文件默认上限 2 GiB（且不超过站点 `upload.max_file_bytes`），每用户活跃 5 / 并发 2、全局活跃 100，总超时 30 分钟、空闲 60 秒，任务记录保留 7 天。
 
 ## 回收站与公告
 
