@@ -23,12 +23,21 @@ import { useSession } from '@/stores/session'
 import { toggleDrawer } from '@/stores/shell'
 import { useToasts } from '@/stores/toast'
 
+const SIZE_UNIT_OPTIONS_MB_GB: UnitOption[] = [
+  { value: 'MB', label: 'MB' },
+  { value: 'GB', label: 'GB' },
+]
+
 interface SettingFieldDef {
   key: string
   label: string
   desc: string
-  kind: 'text' | 'bool' | 'select'
+  kind: 'text' | 'bool' | 'select' | 'size'
   options?: SelectOption[]
+  sizeUnits?: UnitOption[]
+  sizeMinBytes?: number
+  sizeMaxBytes?: number
+  sizePlaceholder?: string
 }
 
 const SETTING_GROUPS: Array<{ title: string; items: SettingFieldDef[] }> = [
@@ -129,8 +138,12 @@ const SETTING_GROUPS: Array<{ title: string; items: SettingFieldDef[] }> = [
       {
         key: 'delivery.local_decrypt_max_bytes',
         label: '最大本地解密大小',
-        desc: '单位为字节（默认 314572800，即 300 MiB；范围 1 MiB ~ 2 GiB）；明文超过该值的下载由服务端自动改走服务端明文流，浏览器不再本地解密；保存后立即对新建交付计划生效（已打开页面中用于提示的缓存值会在刷新/重新加载站点信息后更新）',
-        kind: 'text',
+        desc: '默认 300 MB（范围 1 MB ~ 2 GB）；明文超过该值的下载由服务端自动改走服务端明文流，浏览器不再本地解密；保存后立即对新建交付计划生效（已打开页面中用于提示的缓存值会在刷新/重新加载站点信息后更新）',
+        kind: 'size',
+        sizeUnits: SIZE_UNIT_OPTIONS_MB_GB,
+        sizeMinBytes: 1048576,
+        sizeMaxBytes: 2147483648,
+        sizePlaceholder: '300',
       },
       {
         key: 'upload.max_file_bytes',
@@ -383,13 +396,169 @@ const visibleSections = computed(() => {
     .filter((sec) => sec.items.length > 0 || sec.showCache)
 })
 
+interface SizeSettingState {
+  amount: string
+  unit: string
+  origAmount: string
+  origUnit: string
+}
+
+const SIZE_AMOUNT_RE = /^(?:\d+(?:\.\d+)?|\.\d+)$/
+const SIZE_SETTING_DEFS: SettingFieldDef[] = SETTING_GROUPS.flatMap((grp) =>
+  grp.items.filter((item) => item.kind === 'size'),
+)
+const SIZE_SETTING_DEF_MAP: Record<string, SettingFieldDef> = Object.fromEntries(
+  SIZE_SETTING_DEFS.map((item) => [item.key, item]),
+)
+
+const sizeSettings = reactive<Record<string, SizeSettingState>>(
+  Object.fromEntries(
+    SIZE_SETTING_DEFS.map((def) => {
+      const defaultUnit = def.sizeUnits?.[0]?.value ?? 'MB'
+      return [
+        def.key,
+        {
+          amount: '',
+          unit: defaultUnit,
+          origAmount: '',
+          origUnit: defaultUnit,
+        },
+      ]
+    }),
+  ),
+)
+
+function trimTrailingDecimalZeros(value: string): string {
+  return value.includes('.') ? value.replace(/\.?0+$/, '') : value
+}
+
+function formatSizeSettingFields(
+  raw: string | undefined,
+  units: UnitOption[] = SIZE_UNIT_OPTIONS_MB_GB,
+): { amount: string; unit: string } {
+  const defaultUnit = units[0]?.value ?? 'MB'
+  const trimmed = (raw ?? '').trim()
+  if (!trimmed) return { amount: '', unit: defaultUnit }
+  if (!/^\d+$/.test(trimmed)) return { amount: trimmed, unit: defaultUnit }
+  const bytes = Number(trimmed)
+  if (!Number.isSafeInteger(bytes)) return { amount: trimmed, unit: defaultUnit }
+
+  const hasGB = units.some((u) => u.value === 'GB')
+  const hasMB = units.some((u) => u.value === 'MB')
+
+  // >= 1 GiB 且支持 GB 时，优先使用 GB（整数或可精确往返的 1~2 位小数），避免如 1.5 GB 回显为 1536 MB
+  if (hasGB && bytes >= UNIT_FACTOR.GB) {
+    if (bytes % UNIT_FACTOR.GB === 0) {
+      return { amount: String(bytes / UNIT_FACTOR.GB), unit: 'GB' }
+    }
+    for (let decimals = 1; decimals <= 2; decimals += 1) {
+      const candidate = trimTrailingDecimalZeros((bytes / UNIT_FACTOR.GB).toFixed(decimals))
+      if (Math.round(Number(candidate) * UNIT_FACTOR.GB) === bytes) {
+        return { amount: candidate, unit: 'GB' }
+      }
+    }
+  }
+  if (hasMB) {
+    if (bytes % UNIT_FACTOR.MB === 0) {
+      return { amount: String(bytes / UNIT_FACTOR.MB), unit: 'MB' }
+    }
+    for (let decimals = 1; decimals <= 7; decimals += 1) {
+      const candidate = trimTrailingDecimalZeros((bytes / UNIT_FACTOR.MB).toFixed(decimals))
+      if (Math.round(Number(candidate) * UNIT_FACTOR.MB) === bytes) {
+        return { amount: candidate, unit: 'MB' }
+      }
+    }
+    return { amount: trimTrailingDecimalZeros((bytes / UNIT_FACTOR.MB).toFixed(7)), unit: 'MB' }
+  }
+  const factor = UNIT_FACTOR[defaultUnit] ?? UNIT_FACTOR.MB
+  return { amount: trimTrailingDecimalZeros((bytes / factor).toFixed(7)), unit: defaultUnit }
+}
+
+function formatSizeBound(bytes: number, units: UnitOption[] = SIZE_UNIT_OPTIONS_MB_GB): string {
+  const { amount, unit } = formatSizeSettingFields(String(bytes), units)
+  return `${amount} ${unit}`
+}
+
+function syncSizeSetting(key: string, raw: string | undefined): void {
+  const def = SIZE_SETTING_DEF_MAP[key]
+  const st = sizeSettings[key]
+  if (!def || !st) return
+  const { amount, unit } = formatSizeSettingFields(raw, def.sizeUnits ?? SIZE_UNIT_OPTIONS_MB_GB)
+  st.amount = amount
+  st.unit = unit
+  st.origAmount = amount
+  st.origUnit = unit
+}
+
+function syncAllSizeSettings(map: Record<string, string>): void {
+  for (const def of SIZE_SETTING_DEFS) {
+    syncSizeSetting(def.key, map[def.key])
+  }
+}
+
+function setSizeSettingAmount(key: string, amount: string): void {
+  const st = sizeSettings[key]
+  if (st) st.amount = amount
+}
+
+function setSizeSettingUnit(key: string, unit: string): void {
+  const st = sizeSettings[key]
+  if (st) st.unit = unit
+}
+
+function isSizeSettingDirty(key: string): boolean {
+  const st = sizeSettings[key]
+  if (!st) return false
+  return st.amount.trim() !== st.origAmount.trim() || st.unit !== st.origUnit
+}
+
+function isSettingItemDirty(item: SettingFieldDef): boolean {
+  if (item.kind === 'size') return isSizeSettingDirty(item.key)
+  return (settingsMap.value[item.key] ?? '') !== (originalSettings.value[item.key] ?? '')
+}
+
+function parseAndValidateSizeSetting(
+  def: SettingFieldDef,
+  rawAmount: string,
+  unit: string,
+): { ok: true; bytes: number } | { ok: false; error: string } {
+  const units = def.sizeUnits ?? SIZE_UNIT_OPTIONS_MB_GB
+  const min = def.sizeMinBytes
+  const max = def.sizeMaxBytes
+  const rangeHint =
+    min !== undefined && max !== undefined
+      ? `必须在 ${formatSizeBound(min, units)} ~ ${formatSizeBound(max, units)} 之间（${min} ~ ${max} 字节）`
+      : min !== undefined
+        ? `不能小于 ${formatSizeBound(min, units)}（${min} 字节）`
+        : max !== undefined
+          ? `不能大于 ${formatSizeBound(max, units)}（${max} 字节）`
+          : '必须为有效非负数值'
+
+  const trimmed = rawAmount.trim()
+  if (!SIZE_AMOUNT_RE.test(trimmed)) {
+    return { ok: false, error: `${def.label}格式无效，${rangeHint}` }
+  }
+  const factor = UNIT_FACTOR[unit]
+  if (!factor || !units.some((u) => u.value === unit)) {
+    return { ok: false, error: `${def.label}单位无效` }
+  }
+  const bytes = Math.round(Number(trimmed) * factor)
+  if (!Number.isFinite(bytes)) {
+    return { ok: false, error: `${def.label}${rangeHint}` }
+  }
+  if ((min !== undefined && bytes < min) || (max !== undefined && bytes > max)) {
+    return { ok: false, error: `${def.label}${rangeHint}` }
+  }
+  return { ok: true, bytes }
+}
+
 const dirtySettingKeys = computed(() => {
   const orig = originalSettings.value
   const curr = settingsMap.value
   const keys = new Set([...Object.keys(orig), ...Object.keys(curr)])
   const out: string[] = []
   for (const k of keys) {
-    if (k.startsWith('upload.cache_')) continue
+    if (k.startsWith('upload.cache_') || k in SIZE_SETTING_DEF_MAP) continue
     if ((curr[k] ?? '') !== (orig[k] ?? '')) {
       out.push(k)
     }
@@ -397,9 +566,14 @@ const dirtySettingKeys = computed(() => {
   return out
 })
 
+const dirtySizeSettingKeys = computed(() =>
+  SIZE_SETTING_DEFS.filter((def) => isSizeSettingDirty(def.key)).map((def) => def.key),
+)
+
 const dirtyCount = computed(
   () =>
     dirtySettingKeys.value.length +
+    dirtySizeSettingKeys.value.length +
     (cacheDirtyEnabled.value ? 1 : 0) +
     (cacheDirtyDir.value ? 1 : 0) +
     (cacheDirtyMax.value ? 1 : 0),
@@ -413,6 +587,13 @@ function toggleSettingBool(key: string): void {
 function discardSettings(): void {
   if (formLocked.value) return
   settingsMap.value = { ...originalSettings.value }
+  for (const def of SIZE_SETTING_DEFS) {
+    const st = sizeSettings[def.key]
+    if (st) {
+      st.amount = st.origAmount
+      st.unit = st.origUnit
+    }
+  }
   Object.assign(cacheForm, { ...cacheOrig })
 }
 
@@ -429,6 +610,7 @@ async function loadSettings(): Promise<void> {
     if (!gate.isLatest(token)) return
     originalSettings.value = { ...res }
     settingsMap.value = { ...res }
+    syncAllSizeSettings(res)
     keyring.value = keysRes
     applyUploadCacheStatus(cacheRes)
   } catch (err) {
@@ -444,6 +626,18 @@ async function loadSettings(): Promise<void> {
 
 async function saveSettings(): Promise<void> {
   if (formLocked.value || dirtyCount.value === 0) return
+  const sizePatch: Record<string, string> = {}
+  for (const key of dirtySizeSettingKeys.value) {
+    const def = SIZE_SETTING_DEF_MAP[key]
+    const st = sizeSettings[key]
+    if (!def || !st) continue
+    const parsed = parseAndValidateSizeSetting(def, st.amount, st.unit)
+    if (!parsed.ok) {
+      toasts.error('参数不合法', parsed.error)
+      return
+    }
+    sizePatch[key] = String(parsed.bytes)
+  }
   const needSaveCache = cacheDirty.value
   let cacheMaxBytes = 0
   if (needSaveCache) {
@@ -453,16 +647,19 @@ async function saveSettings(): Promise<void> {
       return
     }
   }
+  const hasSettingPatch = dirtySettingKeys.value.length > 0 || Object.keys(sizePatch).length > 0
   saveBusy.value = true
   try {
-    if (dirtySettingKeys.value.length > 0) {
+    if (hasSettingPatch) {
       const patch: Record<string, string> = {}
       for (const k of dirtySettingKeys.value) {
         patch[k] = settingsMap.value[k] ?? ''
       }
+      Object.assign(patch, sizePatch)
       const updated = await api.put<Record<string, string>>('/api/admin/settings', patch)
       originalSettings.value = { ...updated }
       settingsMap.value = { ...updated }
+      syncAllSizeSettings(updated)
       void session.reloadSiteInfo()
     }
     if (needSaveCache) {
@@ -475,6 +672,7 @@ async function saveSettings(): Promise<void> {
       const latest = await api.get<Record<string, string>>('/api/admin/settings')
       originalSettings.value = { ...latest }
       settingsMap.value = { ...latest }
+      syncAllSizeSettings(latest)
     }
     toasts.success('系统设置已保存')
   } catch (err) {
@@ -521,6 +719,9 @@ async function doResetSetting(): Promise<void> {
     const nextVal = latest[target.key] ?? ''
     originalSettings.value = { ...originalSettings.value, [target.key]: nextVal }
     settingsMap.value = { ...settingsMap.value, [target.key]: nextVal }
+    if (target.key in SIZE_SETTING_DEF_MAP) {
+      syncSizeSetting(target.key, nextVal)
+    }
     toasts.success(`已将「${target.key}」恢复默认`)
     void session.reloadSiteInfo()
   } catch (err) {
@@ -825,7 +1026,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
                   <div class="ac-setting-row__top">
                     <span class="ac-setting-row__label" :title="item.key">{{ item.label }}</span>
                     <span
-                      v-if="(settingsMap[item.key] ?? '') !== (originalSettings[item.key] ?? '')"
+                      v-if="isSettingItemDirty(item)"
                       class="ac-setting-row__dirty"
                       title="已修改尚未保存"
                     />
@@ -862,6 +1063,16 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
                     :options="item.options"
                     :disabled="formLocked"
                     @update:model-value="settingsMap[item.key] = $event"
+                  />
+                  <SizeUnitInput
+                    v-else-if="item.kind === 'size'"
+                    :amount="sizeSettings[item.key]?.amount ?? ''"
+                    :unit="sizeSettings[item.key]?.unit ?? item.sizeUnits?.[0]?.value ?? 'MB'"
+                    :options="item.sizeUnits ?? SIZE_UNIT_OPTIONS_MB_GB"
+                    :placeholder="item.sizePlaceholder"
+                    :disabled="formLocked"
+                    @update:amount="setSizeSettingAmount(item.key, $event)"
+                    @update:unit="setSizeSettingUnit(item.key, $event)"
                   />
                   <input
                     v-else
