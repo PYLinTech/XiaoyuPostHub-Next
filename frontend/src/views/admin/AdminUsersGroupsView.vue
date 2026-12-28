@@ -78,6 +78,7 @@ const QUOTA_METRICS = [
   { key: 'mail_storage', label: '邮件存储配额' },
   { key: 'traffic_daily', label: '每日下行流量' },
   { key: 'traffic_monthly', label: '每月下行流量' },
+  { key: 'direct_traffic_monthly', label: '直链每月流量' },
 ] as const
 
 const UNIT_BYTES = {
@@ -448,11 +449,17 @@ const groupForm = reactive({
     mail_storage: { unit: 'unlimited', amount: '' } as QuotaFieldState,
     traffic_daily: { unit: 'unlimited', amount: '' } as QuotaFieldState,
     traffic_monthly: { unit: 'unlimited', amount: '' } as QuotaFieldState,
+    direct_traffic_monthly: { unit: 'unlimited', amount: '' } as QuotaFieldState,
   },
 })
 
 const isEditingAdminGroup = computed(() => editingGroupName.value === 'admin')
 const isEditingGuestGroup = computed(() => editingGroupName.value === 'guest')
+const editableQuotaMetrics = computed(() =>
+  isEditingGuestGroup.value
+    ? QUOTA_METRICS.filter((m) => m.key !== 'direct_traffic_monthly')
+    : QUOTA_METRICS,
+)
 const groupLevelDisabled = computed(
   () => groupSaveBusy.value || isEditingAdminGroup.value || isEditingGuestGroup.value,
 )
@@ -573,6 +580,10 @@ async function submitGroup(): Promise<void> {
   }
   const quotas: Record<string, number | null> = {}
   for (const m of QUOTA_METRICS) {
+    if (isEditingGuestGroup.value && m.key === 'direct_traffic_monthly') {
+      quotas[m.key] = null
+      continue
+    }
     const q = groupForm.quotas[m.key]
     if (q.unit === 'unlimited') {
       quotas[m.key] = null
@@ -852,7 +863,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
               <span>用户组</span>
               <span class="g-col-prio">级别</span>
               <span class="g-col-stg">默认存储池</span>
-              <span class="g-col-quota">配额（网盘 / 邮件 · 日 / 月流量）</span>
+              <span class="g-col-quota">配额（网盘 / 邮件 · 常规 / 直链流量）</span>
               <span class="ac-cell ac-cell--right" aria-hidden="true" />
             </div>
 
@@ -881,6 +892,9 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
                 </span>
                 <span class="badge mono">
                   日 {{ formatQuotaVal(g.quotas?.traffic_daily) }} · 月 {{ formatQuotaVal(g.quotas?.traffic_monthly) }}
+                </span>
+                <span v-if="g.Name !== 'guest'" class="badge mono">
+                  直链月 {{ formatQuotaVal(g.quotas?.direct_traffic_monthly) }}
                 </span>
               </div>
               <div class="ac-cell ac-cell--right ac-row-actions" @click.stop>
@@ -1150,7 +1164,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
         </div>
 
         <div class="ac-form-grid">
-          <FormField v-for="m in QUOTA_METRICS" :key="m.key" :label="m.label">
+          <FormField v-for="m in editableQuotaMetrics" :key="m.key" :label="m.label">
             <SizeUnitInput
               v-model:amount="groupForm.quotas[m.key].amount"
               v-model:unit="groupForm.quotas[m.key].unit"

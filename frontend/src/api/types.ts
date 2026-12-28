@@ -406,17 +406,28 @@ export interface DirectLinkItem {
   size: number
   expiresAt: number
   maxHits: number
+  maxBytesPerIpDaily: number
   hits: number
   bytesServed: number
+  bytesServedMonth: number
   disabled: boolean
   createdAt: number
   updatedAt: number
   targetAvailable: boolean
 }
 
+export interface DirectLinkQuotaSummary {
+  bypass: boolean
+  monthlyUsed: number
+  monthlyLimit: number | null
+  totalBytesServed: number
+  monthPeriod: string
+}
+
 export interface CreateDirectLinkRequest {
   path: string
   maxHits: number
+  maxBytesPerIpDaily?: number
   expiresAt: number
 }
 

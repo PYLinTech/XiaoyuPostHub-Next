@@ -78,22 +78,28 @@ func toDirectLink(p service.Principal, dl store.DirectLink) map[string]any {
 	if dl.MaxDownloads != nil {
 		maxHits = *dl.MaxDownloads
 	}
+	var maxIPDaily int64
+	if dl.MaxBytesPerIPDaily != nil {
+		maxIPDaily = *dl.MaxBytesPerIPDaily
+	}
 	return map[string]any{
-		"id":              dl.Token,
-		"ownerId":         dl.UserID,
-		"checksum":        dl.FileChecksum,
-		"sourcePath":      p.RelativeWorkspacePath(dl.LogicalPath),
-		"sourceName":      dl.FileName,
-		"mimeType":        dl.MimeType,
-		"size":            dl.SizePlain,
-		"expiresAt":       exp,
-		"maxHits":         maxHits,
-		"hits":            dl.Downloads,
-		"bytesServed":     dl.BytesServed,
-		"disabled":        !dl.Enabled,
-		"createdAt":       dl.CreatedAt,
-		"updatedAt":       dl.UpdatedAt,
-		"targetAvailable": dl.TargetAvailable,
+		"id":                 dl.Token,
+		"ownerId":            dl.UserID,
+		"checksum":           dl.FileChecksum,
+		"sourcePath":         p.RelativeWorkspacePath(dl.LogicalPath),
+		"sourceName":         dl.FileName,
+		"mimeType":           dl.MimeType,
+		"size":               dl.SizePlain,
+		"expiresAt":          exp,
+		"maxHits":            maxHits,
+		"maxBytesPerIpDaily": maxIPDaily,
+		"hits":               dl.Downloads,
+		"bytesServed":        dl.BytesServed,
+		"bytesServedMonth":   dl.BytesServedMonth,
+		"disabled":           !dl.Enabled,
+		"createdAt":          dl.CreatedAt,
+		"updatedAt":          dl.UpdatedAt,
+		"targetAvailable":    dl.TargetAvailable,
 	}
 }
 
@@ -566,6 +572,11 @@ func (s *Server) handleListDirectLinks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	quota, err := s.svc.GetDirectLinkQuotaSummary(r.Context(), p, items)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	limit := clampLimit(r.URL.Query().Get("limit"), 100, 500)
 	offset := clampOffset(r.URL.Query().Get("offset"))
 	page := paginateSlice(items, limit, offset)
@@ -573,7 +584,10 @@ func (s *Server) handleListDirectLinks(w http.ResponseWriter, r *http.Request) {
 	for _, it := range page {
 		out = append(out, toDirectLink(p, it))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": out,
+		"quota": quota,
+	})
 }
 
 func (s *Server) handleCreateDirectLink(w http.ResponseWriter, r *http.Request) {
@@ -586,22 +600,27 @@ func (s *Server) handleCreateDirectLink(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		Path         string `json:"path"`
-		ExpiresAt    int64  `json:"expiresAt"`
-		MaxHits      int64  `json:"maxHits"`
-		ExpiresInSec *int64 `json:"expiresInSec"`
+		Path               string `json:"path"`
+		ExpiresAt          int64  `json:"expiresAt"`
+		MaxHits            int64  `json:"maxHits"`
+		MaxBytesPerIPDaily int64  `json:"maxBytesPerIpDaily"`
+		ExpiresInSec       *int64 `json:"expiresInSec"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
-	if req.ExpiresAt < 0 || req.MaxHits < 0 {
-		writeErr(w, fmt.Errorf("%w: 有效期与次数上限不得为负", service.ErrBadRequest))
+	if req.ExpiresAt < 0 || req.MaxHits < 0 || req.MaxBytesPerIPDaily < 0 {
+		writeErr(w, fmt.Errorf("%w: 有效期、次数上限与单 IP 流量上限不得为负", service.ErrBadRequest))
 		return
 	}
 	var maxD *int64
 	if req.MaxHits > 0 {
 		maxD = store.Int64Ptr(req.MaxHits)
+	}
+	var maxIPDaily *int64
+	if req.MaxBytesPerIPDaily > 0 {
+		maxIPDaily = store.Int64Ptr(req.MaxBytesPerIPDaily)
 	}
 	expSec := req.ExpiresInSec
 	if expSec == nil && req.ExpiresAt > 0 {
@@ -612,7 +631,7 @@ func (s *Server) handleCreateDirectLink(w http.ResponseWriter, r *http.Request) 
 		}
 		expSec = store.Int64Ptr(diff)
 	}
-	dl, err := s.svc.CreateDirectLink(r.Context(), p, req.Path, maxD, expSec)
+	dl, err := s.svc.CreateDirectLink(r.Context(), p, req.Path, maxD, maxIPDaily, expSec)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -632,12 +651,13 @@ func (s *Server) handleUpdateDirectLink(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		Path            *string `json:"path"`
-		Disabled        *bool   `json:"disabled"`
-		MaxHits         *int64  `json:"maxHits"`
-		ExpiresAt       *int64  `json:"expiresAt"`
-		ExpiresInSec    *int64  `json:"expiresInSec"`
-		ExpectUpdatedAt int64   `json:"expectUpdatedAt"`
+		Path               *string `json:"path"`
+		Disabled           *bool   `json:"disabled"`
+		MaxHits            *int64  `json:"maxHits"`
+		MaxBytesPerIPDaily *int64  `json:"maxBytesPerIpDaily"`
+		ExpiresAt          *int64  `json:"expiresAt"`
+		ExpiresInSec       *int64  `json:"expiresInSec"`
+		ExpectUpdatedAt    int64   `json:"expectUpdatedAt"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, err)
@@ -661,6 +681,18 @@ func (s *Server) handleUpdateDirectLink(w http.ResponseWriter, r *http.Request) 
 			in.MaxDownloads = nil
 		} else {
 			in.MaxDownloads = req.MaxHits
+		}
+	}
+	if req.MaxBytesPerIPDaily != nil {
+		if *req.MaxBytesPerIPDaily < 0 {
+			writeErr(w, fmt.Errorf("%w: maxBytesPerIpDaily 不得为负", service.ErrBadRequest))
+			return
+		}
+		in.MaxBytesPerIPDailySet = true
+		if *req.MaxBytesPerIPDaily == 0 {
+			in.MaxBytesPerIPDaily = nil
+		} else {
+			in.MaxBytesPerIPDaily = req.MaxBytesPerIPDaily
 		}
 	}
 	if req.ExpiresAt != nil {

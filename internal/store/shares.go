@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -53,22 +54,24 @@ type PickupCode struct {
 }
 
 type DirectLink struct {
-	ID              string `json:"id"`
-	Token           string `json:"token"`
-	UserID          int64  `json:"userId"`
-	LogicalPath     string `json:"logicalPath"`
-	FileChecksum    string `json:"fileChecksum"`
-	FileName        string `json:"fileName"`
-	MimeType        string `json:"mimeType"`
-	MaxDownloads    *int64 `json:"maxDownloads"`
-	Downloads       int64  `json:"downloads"`
-	BytesServed     int64  `json:"bytesServed"`
-	Enabled         bool   `json:"enabled"`
-	ExpiresAt       *int64 `json:"expiresAt"`
-	CreatedAt       int64  `json:"createdAt"`
-	UpdatedAt       int64  `json:"updatedAt"`
-	SizePlain       int64  `json:"-"`
-	TargetAvailable bool   `json:"-"`
+	ID                 string `json:"id"`
+	Token              string `json:"token"`
+	UserID             int64  `json:"userId"`
+	LogicalPath        string `json:"logicalPath"`
+	FileChecksum       string `json:"fileChecksum"`
+	FileName           string `json:"fileName"`
+	MimeType           string `json:"mimeType"`
+	MaxDownloads       *int64 `json:"maxDownloads"`
+	MaxBytesPerIPDaily *int64 `json:"maxBytesPerIpDaily"`
+	Downloads          int64  `json:"downloads"`
+	BytesServed        int64  `json:"bytesServed"`
+	BytesServedMonth   int64  `json:"-"`
+	Enabled            bool   `json:"enabled"`
+	ExpiresAt          *int64 `json:"expiresAt"`
+	CreatedAt          int64  `json:"createdAt"`
+	UpdatedAt          int64  `json:"updatedAt"`
+	SizePlain          int64  `json:"-"`
+	TargetAvailable    bool   `json:"-"`
 }
 
 type DownloadTicket struct {
@@ -361,10 +364,10 @@ func (db *DB) DeletePickupCode(ctx context.Context, userID int64, code string) e
 func scanDirectLink(sc rowScanner) (DirectLink, error) {
 	var d DirectLink
 	var enabled int
-	var maxD, exp sql.NullInt64
+	var maxD, maxIPBytes, exp sql.NullInt64
 	err := sc.Scan(
 		&d.ID, &d.Token, &d.UserID, &d.LogicalPath, &d.FileChecksum, &d.FileName,
-		&d.MimeType, &maxD, &d.Downloads, &d.BytesServed, &enabled, &exp, &d.CreatedAt, &d.UpdatedAt,
+		&d.MimeType, &maxD, &maxIPBytes, &d.Downloads, &d.BytesServed, &enabled, &exp, &d.CreatedAt, &d.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -373,6 +376,7 @@ func scanDirectLink(sc rowScanner) (DirectLink, error) {
 		return DirectLink{}, err
 	}
 	d.MaxDownloads = fromNullInt64(maxD)
+	d.MaxBytesPerIPDaily = fromNullInt64(maxIPBytes)
 	d.ExpiresAt = fromNullInt64(exp)
 	d.Enabled = enabled == 1
 	return d, nil
@@ -381,16 +385,17 @@ func scanDirectLink(sc rowScanner) (DirectLink, error) {
 func scanDirectLinkWithTarget(sc rowScanner) (DirectLink, error) {
 	var d DirectLink
 	var enabled, avail int
-	var maxD, exp sql.NullInt64
+	var maxD, maxIPBytes, exp sql.NullInt64
 	err := sc.Scan(
 		&d.ID, &d.Token, &d.UserID, &d.LogicalPath, &d.FileChecksum, &d.FileName,
-		&d.MimeType, &maxD, &d.Downloads, &d.BytesServed, &enabled, &exp, &d.CreatedAt, &d.UpdatedAt,
-		&d.SizePlain, &avail,
+		&d.MimeType, &maxD, &maxIPBytes, &d.Downloads, &d.BytesServed, &enabled, &exp, &d.CreatedAt, &d.UpdatedAt,
+		&d.SizePlain, &avail, &d.BytesServedMonth,
 	)
 	if err != nil {
 		return DirectLink{}, err
 	}
 	d.MaxDownloads = fromNullInt64(maxD)
+	d.MaxBytesPerIPDaily = fromNullInt64(maxIPBytes)
 	d.ExpiresAt = fromNullInt64(exp)
 	d.Enabled = enabled == 1
 	d.TargetAvailable = avail == 1
@@ -399,16 +404,18 @@ func scanDirectLinkWithTarget(sc rowScanner) (DirectLink, error) {
 
 const directLinkCols = `
 	id, token, user_id, logical_path, file_checksum, file_name,
-	mime_type, max_downloads, downloads, bytes_served, enabled, expires_at, created_at, updated_at`
+	mime_type, max_downloads, max_bytes_per_ip_daily, downloads, bytes_served, enabled, expires_at, created_at, updated_at`
 
 const directLinkJoinSelect = `
 	SELECT dl.id, dl.token, dl.user_id, dl.logical_path, dl.file_checksum, dl.file_name,
-		dl.mime_type, dl.max_downloads, dl.downloads, dl.bytes_served, dl.enabled, dl.expires_at, dl.created_at, dl.updated_at,
+		dl.mime_type, dl.max_downloads, dl.max_bytes_per_ip_daily, dl.downloads, dl.bytes_served, dl.enabled, dl.expires_at, dl.created_at, dl.updated_at,
 		COALESCE(f.size_plain, 0),
-		CASE WHEN f.status = ? AND un.node_type = ? AND un.file_checksum = dl.file_checksum THEN 1 ELSE 0 END
+		CASE WHEN f.status = ? AND un.node_type = ? AND un.file_checksum = dl.file_checksum THEN 1 ELSE 0 END,
+		COALESCE(mu.bytes_served, 0)
 	FROM direct_links dl
 	LEFT JOIN files f ON f.checksum = dl.file_checksum
-	LEFT JOIN user_nodes un ON un.user_id = dl.user_id AND un.logical_path = dl.logical_path `
+	LEFT JOIN user_nodes un ON un.user_id = dl.user_id AND un.logical_path = dl.logical_path
+	LEFT JOIN direct_link_monthly_usage mu ON mu.direct_link_id = dl.id AND mu.month = ? `
 
 func (db *DB) CreateDirectLink(ctx context.Context, d DirectLink) (DirectLink, error) {
 	now := time.Now().Unix()
@@ -424,9 +431,9 @@ func (db *DB) CreateDirectLink(ctx context.Context, d DirectLink) (DirectLink, e
 	}
 	_, err := db.write.ExecContext(ctx, `
 		INSERT INTO direct_links (`+directLinkCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
 		d.ID, d.Token, d.UserID, d.LogicalPath, d.FileChecksum, d.FileName,
-		d.MimeType, nullInt64Arg(d.MaxDownloads), boolToInt(d.Enabled), nullInt64Arg(d.ExpiresAt), d.CreatedAt, d.UpdatedAt,
+		d.MimeType, nullInt64Arg(d.MaxDownloads), nullInt64Arg(d.MaxBytesPerIPDaily), boolToInt(d.Enabled), nullInt64Arg(d.ExpiresAt), d.CreatedAt, d.UpdatedAt,
 	)
 	if err != nil {
 		if isUniqueConstraint(err) {
@@ -449,9 +456,10 @@ func (db *DB) ListDirectLinksByChecksums(ctx context.Context, userID int64, chec
 	if len(checksums) == 0 {
 		return nil, nil
 	}
+	monthPeriod := time.Now().UTC().Format("2006-01")
 	placeholders := make([]string, len(checksums))
-	args := make([]any, 0, len(checksums)+3)
-	args = append(args, FileNormal, NodeFile, userID)
+	args := make([]any, 0, len(checksums)+4)
+	args = append(args, FileNormal, NodeFile, monthPeriod, userID)
 	for i, cs := range checksums {
 		placeholders[i] = "?"
 		args = append(args, cs)
@@ -475,9 +483,10 @@ func (db *DB) ListDirectLinksByChecksums(ctx context.Context, userID int64, chec
 }
 
 func (db *DB) ListDirectLinksByUser(ctx context.Context, userID int64) ([]DirectLink, error) {
+	monthPeriod := time.Now().UTC().Format("2006-01")
 	rows, err := db.read.QueryContext(ctx,
 		directLinkJoinSelect+`WHERE dl.user_id = ? ORDER BY dl.created_at DESC`,
-		FileNormal, NodeFile, userID)
+		FileNormal, NodeFile, monthPeriod, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -493,6 +502,17 @@ func (db *DB) ListDirectLinksByUser(ctx context.Context, userID int64) ([]Direct
 	return out, rows.Err()
 }
 
+func (db *DB) GetDirectLinkMonthlyBytes(ctx context.Context, id, monthPeriod string) (int64, error) {
+	var used int64
+	err := db.read.QueryRowContext(ctx, `
+		SELECT bytes_served FROM direct_link_monthly_usage WHERE direct_link_id = ? AND month = ?`,
+		id, monthPeriod).Scan(&used)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return used, err
+}
+
 func (db *DB) UpdateDirectLink(ctx context.Context, d DirectLink) (DirectLink, error) {
 	d.UpdatedAt = time.Now().Unix()
 	if d.MimeType == "" {
@@ -500,10 +520,10 @@ func (db *DB) UpdateDirectLink(ctx context.Context, d DirectLink) (DirectLink, e
 	}
 	res, err := db.write.ExecContext(ctx, `
 		UPDATE direct_links SET logical_path = ?, file_checksum = ?, file_name = ?, mime_type = ?,
-			enabled = ?, max_downloads = ?, expires_at = ?, updated_at = ?
+			enabled = ?, max_downloads = ?, max_bytes_per_ip_daily = ?, expires_at = ?, updated_at = ?
 		WHERE id = ? AND user_id = ?`,
 		d.LogicalPath, d.FileChecksum, d.FileName, d.MimeType,
-		boolToInt(d.Enabled), nullInt64Arg(d.MaxDownloads), nullInt64Arg(d.ExpiresAt), d.UpdatedAt, d.ID, d.UserID,
+		boolToInt(d.Enabled), nullInt64Arg(d.MaxDownloads), nullInt64Arg(d.MaxBytesPerIPDaily), nullInt64Arg(d.ExpiresAt), d.UpdatedAt, d.ID, d.UserID,
 	)
 	if err != nil {
 		return DirectLink{}, err
@@ -533,10 +553,81 @@ func (db *DB) DecrementDirectLinkDownloads(ctx context.Context, id string) error
 	return err
 }
 
-func (db *DB) AddDirectLinkBytesServed(ctx context.Context, id string, deltaBytes int64) error {
-	_, err := db.write.ExecContext(ctx, `
+func (db *DB) AddDirectLinkBytesServed(ctx context.Context, id, monthPeriod string, deltaBytes int64) error {
+	if deltaBytes <= 0 {
+		return nil
+	}
+	now := time.Now().Unix()
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE direct_links SET bytes_served = bytes_served + ?, updated_at = ?
-		WHERE id = ?`, deltaBytes, time.Now().Unix(), id)
+		WHERE id = ?`, deltaBytes, now, id); err != nil {
+		return err
+	}
+	if monthPeriod != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO direct_link_monthly_usage (direct_link_id, month, bytes_served, updated_at)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(direct_link_id, month) DO UPDATE SET
+				bytes_served = direct_link_monthly_usage.bytes_served + excluded.bytes_served,
+				updated_at = excluded.updated_at`,
+			id, monthPeriod, deltaBytes, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ReserveDirectLinkIPQuotaTx 在单写事务内原子校验并扣减单条直链的单 IP 每日流量限额。
+func (db *DB) ReserveDirectLinkIPQuotaTx(ctx context.Context, directLinkID, ipKey, day string, limit, size int64) error {
+	if size <= 0 {
+		return nil
+	}
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var used int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT used_bytes FROM direct_link_ip_usage WHERE direct_link_id = ? AND ip_key = ? AND day = ?`,
+		directLinkID, ipKey, day).Scan(&used)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if used+size > limit {
+		return fmt.Errorf("%w: 该直链单 IP 今日流量已达上限", ErrQuotaExceeded)
+	}
+	now := time.Now().Unix()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO direct_link_ip_usage (direct_link_id, ip_key, day, used_bytes, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(direct_link_id, ip_key, day) DO UPDATE SET
+			used_bytes = direct_link_ip_usage.used_bytes + excluded.used_bytes,
+			updated_at = excluded.updated_at`,
+		directLinkID, ipKey, day, size, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (db *DB) AddDirectLinkIPUsage(ctx context.Context, directLinkID, ipKey, day string, deltaBytes int64) error {
+	if deltaBytes == 0 {
+		return nil
+	}
+	now := time.Now().Unix()
+	_, err := db.write.ExecContext(ctx, `
+		INSERT INTO direct_link_ip_usage (direct_link_id, ip_key, day, used_bytes, updated_at)
+		VALUES (?, ?, ?, MAX(0, ?), ?)
+		ON CONFLICT(direct_link_id, ip_key, day) DO UPDATE SET
+			used_bytes = MAX(0, direct_link_ip_usage.used_bytes + ?),
+			updated_at = excluded.updated_at`,
+		directLinkID, ipKey, day, deltaBytes, now, deltaBytes)
 	return err
 }
 

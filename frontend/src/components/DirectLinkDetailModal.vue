@@ -10,8 +10,17 @@ import AppSelect, { type SelectOption } from '@/components/ui/AppSelect.vue'
 import FileKindIcon from '@/components/ui/FileKindIcon.vue'
 import FormField from '@/components/ui/FormField.vue'
 import NumberStepperInput from '@/components/ui/NumberStepperInput.vue'
+import SizeUnitInput from '@/components/ui/SizeUnitInput.vue'
 import { copyWithToast, describeError, logError } from '@/lib/async'
-import { buildDirectLinkSnippet, directUrlFor, type DirectLinkSnippetKind } from '@/lib/directLink'
+import {
+  buildDirectLinkSnippet,
+  decodeDirectIpLimitBytes,
+  DIRECT_IP_LIMIT_UNITS,
+  directUrlFor,
+  encodeDirectIpLimitBytes,
+  type DirectIpLimitUnit,
+  type DirectLinkSnippetKind,
+} from '@/lib/directLink'
 import { formatBytes, formatTime, parentPath } from '@/lib/format'
 import { useToasts } from '@/stores/toast'
 
@@ -37,6 +46,8 @@ const editEnabled = ref<'enabled' | 'disabled'>('enabled')
 const editExpiry = ref('keep')
 const editDownloadsMode = ref<'unlimited' | 'limited'>('unlimited')
 const editMaxDownloads = ref(20)
+const editIpDailyUnit = ref<DirectIpLimitUnit>('unlimited')
+const editIpDailyAmount = ref('')
 const saveBusy = ref(false)
 const toggleBusy = ref(false)
 
@@ -68,8 +79,16 @@ const statusBadge = computed<{ label: string; cls: string }>(() => {
   if (!dl) return { label: '', cls: '' }
   if (dl.disabled) return { label: '已停用', cls: 'badge--danger' }
   if (isExpired(dl)) return { label: '已过期', cls: 'badge--warn' }
+  if (!dl.targetAvailable) return { label: '目标失效', cls: 'badge--warn' }
   return { label: '生效中', cls: 'badge--success' }
 })
+
+function isSameBoundTarget(node: UserNode | null, dl: DirectLinkItem | null): boolean {
+  if (!node || !dl) return false
+  if (node.nodeType !== 0 || node.path !== dl.sourcePath) return false
+  if (!dl.targetAvailable) return false
+  return Boolean(node.checksum) && node.checksum === dl.checksum
+}
 
 const directUrl = computed(() =>
   props.link ? directUrlFor(props.link.id) : '',
@@ -80,6 +99,9 @@ function syncForm(dl: DirectLinkItem): void {
   editExpiry.value = 'keep'
   editDownloadsMode.value = dl.maxHits > 0 ? 'limited' : 'unlimited'
   editMaxDownloads.value = dl.maxHits > 0 ? dl.maxHits : 20
+  const decodedIp = decodeDirectIpLimitBytes(dl.maxBytesPerIpDaily)
+  editIpDailyUnit.value = decodedIp.unit
+  editIpDailyAmount.value = decodedIp.amount
 }
 
 watch(
@@ -114,7 +136,7 @@ async function confirmRetarget(nodeOverride?: UserNode): Promise<void> {
   const dl = props.link
   const target = nodeOverride ?? pickedNode.value
   if (!dl || !target || target.nodeType !== 0 || retargetBusy.value) return
-  if (target.path === dl.sourcePath) {
+  if (isSameBoundTarget(target, dl)) {
     cancelRetarget()
     return
   }
@@ -158,10 +180,17 @@ async function saveSettings(): Promise<void> {
   const dl = props.link
   if (!dl || modalBusy.value) return
 
+  const ipLimit = encodeDirectIpLimitBytes(editIpDailyUnit.value, editIpDailyAmount.value)
+  if (!ipLimit.ok) {
+    toasts.error(ipLimit.error)
+    return
+  }
+
   const nextDisabled = editEnabled.value !== 'enabled'
   const payload: {
     disabled: boolean
     maxHits: number
+    maxBytesPerIpDaily: number
     expiresAt?: number
   } = {
     disabled: nextDisabled,
@@ -169,6 +198,7 @@ async function saveSettings(): Promise<void> {
       editDownloadsMode.value === 'limited'
         ? Math.max(1, Math.floor(editMaxDownloads.value || 1))
         : 0,
+    maxBytesPerIpDaily: ipLimit.bytes,
   }
 
   if (editExpiry.value === 'keep') {
@@ -259,7 +289,13 @@ const modalBusy = computed(() => saveBusy.value || toggleBusy.value || retargetB
         <div class="dlm-retarget-banner__text">
           <span>当前绑定：</span>
           <code class="mono truncate">{{ link.sourcePath }}</code>
-          <span class="faint">（更换后原直链地址保持不变）</span>
+          <span class="faint">
+            {{
+              link.targetAvailable
+                ? '（更换后原直链地址保持不变）'
+                : '（原文件已删除或内容已变更，可重新选择同名或其他文件恢复直链）'
+            }}
+          </span>
         </div>
       </div>
 
@@ -319,6 +355,11 @@ const modalBusy = computed(() => saveBusy.value || toggleBusy.value || retargetB
           </div>
         </div>
 
+        <div v-if="!link.targetAvailable" class="dlm-target-warn">
+          <AppIcon name="info" :size="14" class="dlm-target-warn__icon" />
+          <span>原绑定文件已删除或内容已变更，直链当前不可访问，点击「更换文件」可重新绑定同名或新文件。</span>
+        </div>
+
         <div class="dlm-hero__body">
           <div class="dlm-url">
             <input :value="directUrl" type="text" class="input mono dlm-input" readonly />
@@ -348,14 +389,24 @@ const modalBusy = computed(() => saveBusy.value || toggleBusy.value || retargetB
 
         <div class="dlm-stats">
           <div class="dlm-stat">
-            <span class="dlm-stat__label">下载</span>
+            <span class="dlm-stat__label">下载次数</span>
             <span class="dlm-stat__val">
               {{ link.hits }} / {{ link.maxHits <= 0 ? '不限' : link.maxHits }}
             </span>
           </div>
           <div class="dlm-stat">
-            <span class="dlm-stat__label">流量</span>
+            <span class="dlm-stat__label">本月流量</span>
+            <span class="dlm-stat__val">{{ formatBytes(link.bytesServedMonth || 0) }}</span>
+          </div>
+          <div class="dlm-stat">
+            <span class="dlm-stat__label">累计流量</span>
             <span class="dlm-stat__val">{{ formatBytes(link.bytesServed) }}</span>
+          </div>
+          <div class="dlm-stat">
+            <span class="dlm-stat__label">单 IP 日限</span>
+            <span class="dlm-stat__val">
+              {{ link.maxBytesPerIpDaily <= 0 ? '不限' : `${formatBytes(link.maxBytesPerIpDaily)}/日` }}
+            </span>
           </div>
           <div class="dlm-stat">
             <span class="dlm-stat__label">有效期</span>
@@ -389,21 +440,37 @@ const modalBusy = computed(() => saveBusy.value || toggleBusy.value || retargetB
           </FormField>
         </div>
 
-        <FormField label="下载次数上限" class="dlm-field">
-          <div class="dlm-limit">
-            <AppSelect
-              v-model="editDownloadsMode"
-              :options="limitOptions"
+        <div class="dlm-grid">
+          <FormField label="下载次数上限" class="dlm-field">
+            <div class="dlm-limit">
+              <AppSelect
+                v-model="editDownloadsMode"
+                :options="limitOptions"
+                :disabled="saveBusy"
+              />
+              <NumberStepperInput
+                v-if="editDownloadsMode === 'limited'"
+                v-model="editMaxDownloads"
+                :min="1"
+                :disabled="saveBusy"
+              />
+            </div>
+          </FormField>
+
+          <FormField
+            label="单 IP 每日流量上限"
+            hint="按访问者 IP 每日单独限额，与次数上限并存"
+            class="dlm-field"
+          >
+            <SizeUnitInput
+              v-model:amount="editIpDailyAmount"
+              v-model:unit="editIpDailyUnit"
+              :options="DIRECT_IP_LIMIT_UNITS"
+              placeholder="输入每日流量上限"
               :disabled="saveBusy"
             />
-            <NumberStepperInput
-              v-if="editDownloadsMode === 'limited'"
-              v-model="editMaxDownloads"
-              :min="1"
-              :disabled="saveBusy"
-            />
-          </div>
-        </FormField>
+          </FormField>
+        </div>
       </form>
     </div>
 
@@ -416,7 +483,7 @@ const modalBusy = computed(() => saveBusy.value || toggleBusy.value || retargetB
         <AppButton
           variant="primary"
           :loading="retargetBusy"
-          :disabled="!pickedNode || pickedNode.nodeType !== 0 || pickedNode.path === link?.sourcePath"
+          :disabled="!pickedNode || pickedNode.nodeType !== 0 || isSameBoundTarget(pickedNode, link)"
           @click="confirmRetarget()"
         >
           确认更换
@@ -603,7 +670,7 @@ const modalBusy = computed(() => saveBusy.value || toggleBusy.value || retargetB
 
 .dlm-stats {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   border-top: 1px solid var(--c-border-line);
 }
 
@@ -615,8 +682,12 @@ const modalBusy = computed(() => saveBusy.value || toggleBusy.value || retargetB
   padding: 10px 12px;
 }
 
-.dlm-stat + .dlm-stat {
+.dlm-stat:not(:nth-child(3n + 1)) {
   border-left: 1px solid var(--c-border-line);
+}
+
+.dlm-stat:nth-child(n + 4) {
+  border-top: 1px solid var(--c-border-line);
 }
 
 @media (max-width: 540px) {
@@ -624,8 +695,12 @@ const modalBusy = computed(() => saveBusy.value || toggleBusy.value || retargetB
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .dlm-stat:nth-child(odd) {
+  .dlm-stat:not(:nth-child(3n + 1)) {
     border-left: 0;
+  }
+
+  .dlm-stat:nth-child(even) {
+    border-left: 1px solid var(--c-border-line);
   }
 
   .dlm-stat:nth-child(n + 3) {
@@ -671,7 +746,8 @@ const modalBusy = computed(() => saveBusy.value || toggleBusy.value || retargetB
 }
 
 .dlm-field :deep(.custom-select),
-.dlm-field :deep(.stepper-input) {
+.dlm-field :deep(.stepper-input),
+.dlm-field :deep(.unit-input) {
   height: 36px;
   min-height: 36px;
   background: var(--c-surface);
@@ -728,6 +804,24 @@ const modalBusy = computed(() => saveBusy.value || toggleBusy.value || retargetB
 
 .dlm-retarget-banner__text code {
   color: var(--c-text);
+}
+
+.dlm-target-warn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 14px 10px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--c-warn) 35%, var(--c-border-line));
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--c-warn) 10%, var(--c-surface));
+  font-size: var(--fs-xs);
+  color: var(--c-text-muted);
+}
+
+.dlm-target-warn__icon {
+  flex: none;
+  color: var(--c-warn);
 }
 
 .dlm-foot {

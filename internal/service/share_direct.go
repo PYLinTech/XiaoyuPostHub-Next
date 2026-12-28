@@ -366,6 +366,55 @@ func (s *Service) DeletePickupCode(ctx context.Context, p Principal, code string
 	return err
 }
 
+type DirectLinkQuotaSummary struct {
+	Bypass           bool   `json:"bypass"`
+	MonthlyUsed      int64  `json:"monthlyUsed"`
+	MonthlyLimit     *int64 `json:"monthlyLimit"`
+	TotalBytesServed int64  `json:"totalBytesServed"`
+	MonthPeriod      string `json:"monthPeriod"`
+}
+
+func directLinkIPKey(ip string) string {
+	raw := strings.TrimSpace(ip)
+	if addr := ipAddrOrInvalid(raw); addr.IsValid() {
+		return addr.Unmap().String()
+	}
+	if raw == "" {
+		return "unknown"
+	}
+	return raw
+}
+
+func (s *Service) GetDirectLinkQuotaSummary(ctx context.Context, p Principal, items []store.DirectLink) (DirectLinkQuotaSummary, error) {
+	if p.IsGuest {
+		return DirectLinkQuotaSummary{}, ErrUnauthorized
+	}
+	monthPeriod := time.Now().UTC().Format("2006-01")
+	used, err := s.DB.GetQuotaUsage(ctx, store.ActorUser, formatInt64(p.User.ID), "direct_traffic_monthly", monthPeriod)
+	if err != nil {
+		return DirectLinkQuotaSummary{}, err
+	}
+	var totalBytes int64
+	for _, it := range items {
+		totalBytes += it.BytesServed
+	}
+	bypass := p.HasPerm(perm.BypassQuota)
+	var limit *int64
+	if !bypass {
+		if q := p.Quotas["direct_traffic_monthly"]; q != nil {
+			v := *q
+			limit = &v
+		}
+	}
+	return DirectLinkQuotaSummary{
+		Bypass:           bypass,
+		MonthlyUsed:      used,
+		MonthlyLimit:     limit,
+		TotalBytesServed: totalBytes,
+		MonthPeriod:      monthPeriod,
+	}, nil
+}
+
 func (s *Service) ListDirectLinks(ctx context.Context, p Principal) ([]store.DirectLink, error) {
 	if p.IsGuest {
 		return nil, ErrUnauthorized
@@ -822,7 +871,7 @@ func (s *Service) PreparePickupDelivery(ctx context.Context, p Principal, code, 
 	return s.prepareShareTargetDelivery(ctx, p, sh, targetPath, relPath, purpose, preferMode, clientPublicKey, pc.Code)
 }
 
-func (s *Service) CreateDirectLink(ctx context.Context, p Principal, logicalPath string, maxDownloads, expiresInSec *int64) (store.DirectLink, error) {
+func (s *Service) CreateDirectLink(ctx context.Context, p Principal, logicalPath string, maxDownloads, maxBytesPerIPDaily, expiresInSec *int64) (store.DirectLink, error) {
 	if p.IsGuest {
 		return store.DirectLink{}, ErrUnauthorized
 	}
@@ -837,6 +886,9 @@ func (s *Service) CreateDirectLink(ctx context.Context, p Principal, logicalPath
 	}
 	if maxDownloads != nil && *maxDownloads <= 0 {
 		return store.DirectLink{}, fmt.Errorf("%w: maxDownloads 必须大于 0（不限制请留空）", ErrBadRequest)
+	}
+	if maxBytesPerIPDaily != nil && *maxBytesPerIPDaily <= 0 {
+		return store.DirectLink{}, fmt.Errorf("%w: maxBytesPerIpDaily 必须大于 0（不限制请留空）", ErrBadRequest)
 	}
 	if expiresInSec != nil && *expiresInSec <= 0 {
 		return store.DirectLink{}, fmt.Errorf("%w: expiresInSec 必须大于 0（永不过期请留空）", ErrBadRequest)
@@ -859,7 +911,8 @@ func (s *Service) CreateDirectLink(ctx context.Context, p Principal, logicalPath
 	}
 	dl, err := s.DB.CreateDirectLink(ctx, store.DirectLink{
 		Token: tok, UserID: p.User.ID, LogicalPath: norm, FileChecksum: node.FileChecksum,
-		FileName: node.Name, MimeType: detectMimeType(node.Name, ""), MaxDownloads: maxDownloads, Enabled: true, ExpiresAt: exp,
+		FileName: node.Name, MimeType: detectMimeType(node.Name, ""),
+		MaxDownloads: maxDownloads, MaxBytesPerIPDaily: maxBytesPerIPDaily, Enabled: true, ExpiresAt: exp,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) {
@@ -875,13 +928,15 @@ func (s *Service) CreateDirectLink(ctx context.Context, p Principal, logicalPath
 }
 
 type UpdateDirectLinkInput struct {
-	Path            *string
-	Enabled         *bool
-	MaxDownloadsSet bool
-	MaxDownloads    *int64
-	ExpiresAtSet    bool
-	ExpiresAt       *int64
-	ExpectUpdatedAt int64
+	Path                  *string
+	Enabled               *bool
+	MaxDownloadsSet       bool
+	MaxDownloads          *int64
+	MaxBytesPerIPDailySet bool
+	MaxBytesPerIPDaily    *int64
+	ExpiresAtSet          bool
+	ExpiresAt             *int64
+	ExpectUpdatedAt       int64
 }
 
 func (s *Service) UpdateDirectLink(ctx context.Context, p Principal, id string, in UpdateDirectLinkInput) (store.DirectLink, error) {
@@ -939,6 +994,12 @@ func (s *Service) UpdateDirectLink(ctx context.Context, p Principal, id string, 
 		}
 		dl.MaxDownloads = in.MaxDownloads
 	}
+	if in.MaxBytesPerIPDailySet {
+		if in.MaxBytesPerIPDaily != nil && *in.MaxBytesPerIPDaily <= 0 {
+			return store.DirectLink{}, fmt.Errorf("%w: maxBytesPerIpDaily 必须大于 0（不限制请留空）", ErrBadRequest)
+		}
+		dl.MaxBytesPerIPDaily = in.MaxBytesPerIPDaily
+	}
 	if in.ExpiresAtSet {
 		if in.ExpiresAt != nil && *in.ExpiresAt <= 0 {
 			return store.DirectLink{}, fmt.Errorf("%w: expiresAt 必须大于 0（永不过期请留空）", ErrBadRequest)
@@ -953,10 +1014,16 @@ func (s *Service) UpdateDirectLink(ctx context.Context, p Principal, id string, 
 		return store.DirectLink{}, err
 	}
 	updated.SizePlain, updated.TargetAvailable = s.DescribeDirectLinkTarget(ctx, updated)
+	monthPeriod := time.Now().UTC().Format("2006-01")
+	if mb, merr := s.DB.GetDirectLinkMonthlyBytes(ctx, updated.ID, monthPeriod); merr == nil {
+		updated.BytesServedMonth = mb
+	}
 	return updated, nil
 }
 
 // ServeDirectLink 处理公共直链 /d/{token}，始终以服务端流式解密返回原文并支持 HTTP 206 Range。
+// 直链流量配额单独按所有者所属用户组的 direct_traffic_monthly 计费，与常规下行及访客配额隔离；
+// 同时支持单条直链的单 IP 每日流量支出限制（与下载次数上限并存）。
 func (s *Service) ServeDirectLink(ctx context.Context, token, ip string, w http.ResponseWriter, r *http.Request) error {
 	if !s.Settings.Runtime(ctx).Site.DirectLinkEnabled {
 		return ErrDisabled
@@ -971,6 +1038,16 @@ func (s *Service) ServeDirectLink(ctx context.Context, token, ip string, w http.
 	}
 	if dl.MaxDownloads != nil && dl.Downloads >= *dl.MaxDownloads {
 		return fmt.Errorf("%w: 直链下载次数已达上限", ErrForbidden)
+	}
+	owner, err := s.DB.GetUserByID(ctx, dl.UserID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if owner.Status != store.UserEnabled {
+		return ErrDisabled
 	}
 	// 确认绑定的用户节点依然存在，避免文件被删除但物理对象因其他用户去重存在时仍可通过直链下载。
 	node, err := s.DB.GetNode(ctx, dl.UserID, dl.LogicalPath)
@@ -1005,6 +1082,19 @@ func (s *Service) ServeDirectLink(ctx context.Context, token, ip string, w http.
 		return preErr
 	}
 
+	ownerGroup, err := s.DB.GetUserGroup(ctx, owner.GroupName)
+	if err != nil {
+		return err
+	}
+	ownerQuotas, err := s.DB.GetGroupQuotas(ctx, ownerGroup.Name)
+	if err != nil {
+		return err
+	}
+	ownerIDStr := formatInt64(owner.ID)
+	nowUTC := time.Now().UTC()
+	dayPeriod := nowUTC.Format("2006-01-02")
+	monthPeriod := nowUTC.Format("2006-01")
+
 	var chargeBytes int64
 	if totalSize > 0 {
 		chargeBytes = end - start + 1
@@ -1015,11 +1105,38 @@ func (s *Service) ServeDirectLink(ctx context.Context, token, ip string, w http.
 		}
 		return err
 	}
-	guestP := Principal{IsGuest: true, IP: ip}
-	reserved, err := s.checkAndReserveTraffic(ctx, guestP, chargeBytes)
-	if err != nil {
-		_ = s.DB.DecrementDirectLinkDownloads(ctx, dl.ID)
-		return err
+
+	var ipKey string
+	var reservedIPBytes int64
+	if dl.MaxBytesPerIPDaily != nil && chargeBytes > 0 {
+		ipKey = directLinkIPKey(ip)
+		if err := s.DB.ReserveDirectLinkIPQuotaTx(ctx, dl.ID, ipKey, dayPeriod, *dl.MaxBytesPerIPDaily, chargeBytes); err != nil {
+			_ = s.DB.DecrementDirectLinkDownloads(ctx, dl.ID)
+			if errors.Is(err, store.ErrQuotaExceeded) {
+				return fmt.Errorf("%w: 该直链单 IP 今日流量已达上限", ErrTooManyRequests)
+			}
+			return err
+		}
+		reservedIPBytes = chargeBytes
+	}
+
+	var ownerMonthlyLimit *int64
+	if !perm.Has(ownerGroup.Permissions, perm.BypassQuota) {
+		ownerMonthlyLimit = ownerQuotas["direct_traffic_monthly"]
+	}
+	var reservedOwnerBytes int64
+	if chargeBytes > 0 {
+		if err := s.DB.ReserveDirectTrafficMonthlyTx(ctx, ownerIDStr, monthPeriod, ownerMonthlyLimit, chargeBytes); err != nil {
+			if reservedIPBytes > 0 {
+				_ = s.DB.AddDirectLinkIPUsage(ctx, dl.ID, ipKey, dayPeriod, -reservedIPBytes)
+			}
+			_ = s.DB.DecrementDirectLinkDownloads(ctx, dl.ID)
+			if errors.Is(err, store.ErrQuotaExceeded) {
+				return fmt.Errorf("%w: %v", ErrQuotaExceeded, err)
+			}
+			return err
+		}
+		reservedOwnerBytes = chargeBytes
 	}
 
 	written, copyErr, preErr := s.streamFileResponse(
@@ -1028,14 +1145,25 @@ func (s *Service) ServeDirectLink(ctx context.Context, token, ip string, w http.
 		start, end, totalSize, isRange,
 	)
 	if preErr != nil {
-		s.refundTraffic(ctx, guestP, reserved)
+		if reservedOwnerBytes > 0 {
+			_ = s.DB.AddQuotaUsage(ctx, store.ActorUser, ownerIDStr, "direct_traffic_monthly", monthPeriod, -reservedOwnerBytes)
+		}
+		if reservedIPBytes > 0 {
+			_ = s.DB.AddDirectLinkIPUsage(ctx, dl.ID, ipKey, dayPeriod, -reservedIPBytes)
+		}
 		_ = s.DB.DecrementDirectLinkDownloads(ctx, dl.ID)
 		return preErr
 	}
+	if reservedOwnerBytes > 0 && written < reservedOwnerBytes {
+		_ = s.DB.AddQuotaUsage(ctx, store.ActorUser, ownerIDStr, "direct_traffic_monthly", monthPeriod, written-reservedOwnerBytes)
+	}
+	if reservedIPBytes > 0 && written < reservedIPBytes {
+		_ = s.DB.AddDirectLinkIPUsage(ctx, dl.ID, ipKey, dayPeriod, written-reservedIPBytes)
+	}
 	if copyErr == nil || written > 0 {
 		_ = s.DB.RecordTraffic(ctx, store.TrafficLog{
-			ActorType:    string(store.ActorGuest),
-			ActorID:      guestP.ActorID(),
+			ActorType:    string(store.ActorUser),
+			ActorID:      ownerIDStr,
 			OwnerUserID:  dl.UserID,
 			Purpose:      string(store.PurposeDownload),
 			Mode:         string(store.DeliveryProxyDecrypt),
@@ -1044,7 +1172,7 @@ func (s *Service) ServeDirectLink(ctx context.Context, token, ip string, w http.
 			IP:           ip,
 		})
 		if written > 0 {
-			_ = s.DB.AddDirectLinkBytesServed(ctx, dl.ID, written)
+			_ = s.DB.AddDirectLinkBytesServed(ctx, dl.ID, monthPeriod, written)
 		}
 	}
 	return nil

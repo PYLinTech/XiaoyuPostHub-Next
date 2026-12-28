@@ -2902,3 +2902,374 @@ func TestGroupLevelHierarchyAndPermissions(t *testing.T) {
 		t.Fatalf("admin should be able to re-enable DirectLink on itself: %d %+v", c, r.Error)
 	}
 }
+
+func TestDirectLinkOwnerBillingAndSamePathRebind(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	master := make([]byte, 32)
+	_, _ = rand.Read(master)
+	box, err := secretbox.New(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(tmp, "dl_owner_billing.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st := settings.NewStore(db, box)
+	svc, err := service.NewService(ctx, db, st, box, service.Options{
+		TempDir:          filepath.Join(tmp, "tmp"),
+		MailAuthResolver: stubTXTResolver{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appSrv := httptest.NewServer(httpapi.New(svc, nil))
+	defer appSrv.Close()
+
+	code, res := doReq(t, "POST", appSrv.URL+"/api/setup", "", map[string]any{
+		"token": svc.SetupToken(ctx), "account": "dladmin", "password": "Password123!",
+		"siteName": "DLBillingTest", "systemMode": "both",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("setup failed: %d %+v", code, res.Error)
+	}
+	var setupRes service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &setupRes)
+	adminTok := setupRes.Token
+
+	if code, _ = doReq(t, "POST", appSrv.URL+"/api/admin/storages", adminTok, map[string]any{
+		"name": "LocalMain", "driver": "local", "status": "active", "isDefault": true, "priority": 1,
+		"local": map[string]any{"rootDir": filepath.Join(tmp, "blobs"), "atomicWrite": false},
+	}); code != 200 {
+		t.Fatalf("create storage failed: %d", code)
+	}
+	if code, _ = doReq(t, "PUT", appSrv.URL+"/api/admin/settings", adminTok, map[string]string{
+		"auth.register_mode": "open",
+	}); code != 200 {
+		t.Fatalf("settings update failed: %d", code)
+	}
+
+	code, res = doReq(t, "POST", appSrv.URL+"/api/auth/register", "", map[string]any{
+		"account": "dlowner", "password": "Password123!", "displayName": "DL Owner",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("register owner failed: %d %+v", code, res.Error)
+	}
+	var ownerAuth service.AuthSessionResult
+	_ = json.Unmarshal(res.Data, &ownerAuth)
+	ownerTok := ownerAuth.Token
+	ownerIDStr := strconv.FormatInt(ownerAuth.User.ID, 10)
+
+	uploadFile := func(name string, content []byte) {
+		t.Helper()
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("parentPath", "/")
+		fw, err := mw.CreateFormFile("file", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write(content); err != nil {
+			t.Fatal(err)
+		}
+		_ = mw.Close()
+		req, _ := http.NewRequest("POST", appSrv.URL+"/api/fs/upload", &buf)
+		req.Header.Set("Authorization", "Bearer "+ownerTok)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("upload %s failed: status=%d body=%s", name, resp.StatusCode, string(body))
+		}
+	}
+
+	v1 := []byte("direct-link-owner-billing-v1-content")
+	uploadFile("same.txt", v1)
+
+	type dlView struct {
+		ID                 string `json:"id"`
+		Checksum           string `json:"checksum"`
+		SourcePath         string `json:"sourcePath"`
+		Hits               int64  `json:"hits"`
+		MaxHits            int64  `json:"maxHits"`
+		MaxBytesPerIPDaily int64  `json:"maxBytesPerIpDaily"`
+		BytesServed        int64  `json:"bytesServed"`
+		BytesServedMonth   int64  `json:"bytesServedMonth"`
+		TargetAvailable    bool   `json:"targetAvailable"`
+	}
+	type dlQuotaView struct {
+		Bypass           bool   `json:"bypass"`
+		MonthlyUsed      int64  `json:"monthlyUsed"`
+		MonthlyLimit     *int64 `json:"monthlyLimit"`
+		TotalBytesServed int64  `json:"totalBytesServed"`
+		MonthPeriod      string `json:"monthPeriod"`
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/direct-link", ownerTok, map[string]any{
+		"path":               "/same.txt",
+		"maxHits":            5,
+		"maxBytesPerIpDaily": len(v1) + 2,
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("create direct link failed: %d %+v", code, res.Error)
+	}
+	var dlWrap struct {
+		Link dlView `json:"link"`
+	}
+	_ = json.Unmarshal(res.Data, &dlWrap)
+	dl := dlWrap.Link
+	if !dl.TargetAvailable || dl.Checksum == "" || dl.MaxHits != 5 || dl.MaxBytesPerIPDaily != int64(len(v1)+2) {
+		t.Fatalf("expected valid created direct link with limits, got %+v", dl)
+	}
+
+	// 1. 将访客流量与普通下行流量都设为极小值（1B），仅给直链月流量分配 2 次下载的额度，验证三者完全独立计费。
+	if c, r := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/guest", adminTok, map[string]any{
+		"DisplayName": "访客",
+		"Permissions": perm.Of(perm.Download, perm.Preview),
+		"Priority":    perm.LevelGuest,
+		"quotas": map[string]any{
+			"traffic_daily": 1,
+		},
+	}); c != 200 {
+		t.Fatalf("update guest quotas failed: %d %+v", c, r.Error)
+	}
+	normalPerms := perm.Of(perm.Upload, perm.Download, perm.Preview, perm.Share, perm.Pickup, perm.DirectLink, perm.ManageOwnNodes, perm.MailAccess)
+	directMonthlyQuota := int64(len(v1)*2 + 2)
+	if c, r := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/normal", adminTok, map[string]any{
+		"DisplayName": "普通用户",
+		"Permissions": normalPerms,
+		"Priority":    perm.LevelNormal,
+		"quotas": map[string]any{
+			"traffic_daily":          1,
+			"traffic_monthly":        1,
+			"direct_traffic_monthly": directMonthlyQuota,
+		},
+	}); c != 200 {
+		t.Fatalf("update normal quotas failed: %d %+v", c, r.Error)
+	}
+
+	// 第 1 次直链下载：不受访客 1B 和普通下行 1B 限额影响，扣减 direct_traffic_monthly 与单 IP 日限。
+	resp1, err := http.Get(appSrv.URL + "/d/" + dl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != 200 || !bytes.Equal(body1, v1) {
+		t.Fatalf("expected 200 with v1 content despite guest & regular traffic 1B quotas, got status=%d body=%q", resp1.StatusCode, string(body1))
+	}
+
+	nowUTC := time.Now().UTC()
+	dayPeriod := nowUTC.Format("2006-01-02")
+	monthPeriod := nowUTC.Format("2006-01")
+	directUsed, err := db.GetQuotaUsage(ctx, store.ActorUser, ownerIDStr, "direct_traffic_monthly", monthPeriod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if directUsed != int64(len(v1)) {
+		t.Fatalf("expected owner direct_traffic_monthly usage %d, got %d", len(v1), directUsed)
+	}
+	if regDay, err := db.GetQuotaUsage(ctx, store.ActorUser, ownerIDStr, "traffic_daily", dayPeriod); err != nil || regDay != 0 {
+		t.Fatalf("expected regular traffic_daily to stay 0, got %d err=%v", regDay, err)
+	}
+	if regMon, err := db.GetQuotaUsage(ctx, store.ActorUser, ownerIDStr, "traffic_monthly", monthPeriod); err != nil || regMon != 0 {
+		t.Fatalf("expected regular traffic_monthly to stay 0, got %d err=%v", regMon, err)
+	}
+	if guestUsed, err := db.GetQuotaUsage(ctx, store.ActorGuest, "guest:127.0.0.0/24", "traffic_daily", dayPeriod); err != nil || guestUsed != 0 {
+		t.Fatalf("expected guest daily quota usage to stay 0 for direct link, got %d err=%v", guestUsed, err)
+	}
+	logs, _, err := db.ListTrafficLogs(ctx, 10, 0)
+	if err != nil || len(logs) == 0 {
+		t.Fatalf("list traffic logs failed: %v len=%d", err, len(logs))
+	}
+	if logs[0].ActorType != string(store.ActorUser) || logs[0].ActorID != ownerIDStr || logs[0].OwnerUserID != ownerAuth.User.ID || logs[0].Bytes != int64(len(v1)) {
+		t.Fatalf("unexpected direct link traffic log: %+v", logs[0])
+	}
+
+	// 同 IP 第 2 次直链下载：触发单 IP 每日流量上限（429），并回滚下载次数与月度直链用量。
+	respIPLimit, err := http.Get(appSrv.URL + "/d/" + dl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respIPLimit.Body.Close()
+	if respIPLimit.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when per-IP daily limit exceeded, got %d", respIPLimit.StatusCode)
+	}
+	gotDL, err := db.GetDirectLinkByToken(ctx, dl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDL.Downloads != 1 {
+		t.Fatalf("expected direct link downloads rolled back to 1 after 429, got %d", gotDL.Downloads)
+	}
+
+	// 用户调高单 IP 日限后，第 2 次下载成功，第 3 次触发所有者直链月度配额上限（507）。
+	if c, r := doReq(t, "PATCH", appSrv.URL+"/api/direct-link/"+dl.ID, ownerTok, map[string]any{
+		"maxBytesPerIpDaily": len(v1) * 5,
+	}); c != 200 {
+		t.Fatalf("raise maxBytesPerIpDaily failed: %d %+v", c, r.Error)
+	}
+	resp2, err := http.Get(appSrv.URL + "/d/" + dl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != 200 {
+		t.Fatalf("expected 200 on 2nd download after raising IP limit, got %d", resp2.StatusCode)
+	}
+	resp3, err := http.Get(appSrv.URL + "/d/" + dl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 when owner direct_traffic_monthly exceeded, got %d", resp3.StatusCode)
+	}
+	gotDL, _ = db.GetDirectLinkByToken(ctx, dl.ID)
+	if gotDL.Downloads != 2 {
+		t.Fatalf("expected direct link downloads rolled back to 2 after 507, got %d", gotDL.Downloads)
+	}
+
+	// 验证 GET /api/direct-link 返回分链接本月/累计消耗与用户直链月度额度总览。
+	code, res = doReq(t, "GET", appSrv.URL+"/api/direct-link", ownerTok, nil)
+	if code != 200 || !res.OK {
+		t.Fatalf("list direct links failed: %d %+v", code, res.Error)
+	}
+	var listWithQuota struct {
+		Items []dlView    `json:"items"`
+		Quota dlQuotaView `json:"quota"`
+	}
+	_ = json.Unmarshal(res.Data, &listWithQuota)
+	if len(listWithQuota.Items) != 1 ||
+		listWithQuota.Items[0].BytesServed != int64(len(v1)*2) ||
+		listWithQuota.Items[0].BytesServedMonth != int64(len(v1)*2) ||
+		listWithQuota.Items[0].MaxBytesPerIPDaily != int64(len(v1)*5) {
+		t.Fatalf("unexpected per-link usage view: %+v", listWithQuota.Items)
+	}
+	if listWithQuota.Quota.Bypass ||
+		listWithQuota.Quota.MonthlyUsed != int64(len(v1)*2) ||
+		listWithQuota.Quota.MonthlyLimit == nil || *listWithQuota.Quota.MonthlyLimit != directMonthlyQuota ||
+		listWithQuota.Quota.TotalBytesServed != int64(len(v1)*2) {
+		t.Fatalf("unexpected direct link quota summary: %+v", listWithQuota.Quota)
+	}
+
+	// 验证与下载次数上限并存：放开月额度后，将 maxHits 设为 2（已用 2 次），应返回 403。
+	if c, r := doReq(t, "PUT", appSrv.URL+"/api/admin/groups/normal", adminTok, map[string]any{
+		"DisplayName": "普通用户",
+		"Permissions": normalPerms,
+		"Priority":    perm.LevelNormal,
+		"quotas": map[string]any{
+			"traffic_daily":          nil,
+			"traffic_monthly":        nil,
+			"direct_traffic_monthly": nil,
+		},
+	}); c != 200 {
+		t.Fatalf("clear normal quotas failed: %d %+v", c, r.Error)
+	}
+	if c, r := doReq(t, "PATCH", appSrv.URL+"/api/direct-link/"+dl.ID, ownerTok, map[string]any{
+		"maxHits": 2,
+	}); c != 200 {
+		t.Fatalf("set maxHits=2 failed: %d %+v", c, r.Error)
+	}
+	respMaxHits, err := http.Get(appSrv.URL + "/d/" + dl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respMaxHits.Body.Close()
+	if respMaxHits.StatusCode != 403 {
+		t.Fatalf("expected 403 when maxHits reached alongside IP limit, got %d", respMaxHits.StatusCode)
+	}
+	// 清空 maxHits 与单 IP 日限（传 0 表示不限制）
+	if c, r := doReq(t, "PATCH", appSrv.URL+"/api/direct-link/"+dl.ID, ownerTok, map[string]any{
+		"maxHits":            0,
+		"maxBytesPerIpDaily": 0,
+	}); c != 200 {
+		t.Fatalf("clear direct link limits failed: %d %+v", c, r.Error)
+	}
+
+	// 所有者被禁用后，直链应返回 403。
+	if c, r := doReq(t, "PATCH", fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, ownerAuth.User.ID), adminTok, map[string]any{
+		"status": store.UserDisabled,
+	}); c != 200 {
+		t.Fatalf("disable owner failed: %d %+v", c, r.Error)
+	}
+	respDisabled, err := http.Get(appSrv.URL + "/d/" + dl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respDisabled.Body.Close()
+	if respDisabled.StatusCode != 403 {
+		t.Fatalf("expected 403 when direct link owner disabled, got %d", respDisabled.StatusCode)
+	}
+
+	// 重新启用所有者并重新登录，验证删除后重传同名文件并重绑同路径。
+	if c, r := doReq(t, "PATCH", fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, ownerAuth.User.ID), adminTok, map[string]any{
+		"status": store.UserEnabled,
+	}); c != 200 {
+		t.Fatalf("re-enable owner failed: %d %+v", c, r.Error)
+	}
+	code, res = doReq(t, "POST", appSrv.URL+"/api/auth/login", "", map[string]any{
+		"account": "dlowner", "password": "Password123!",
+	})
+	if code != 200 || !res.OK {
+		t.Fatalf("re-login owner failed: %d %+v", code, res.Error)
+	}
+	_ = json.Unmarshal(res.Data, &ownerAuth)
+	ownerTok = ownerAuth.Token
+
+	if c, r := doReq(t, "POST", appSrv.URL+"/api/fs/delete", ownerTok, map[string]any{"path": "/same.txt"}); c != 200 {
+		t.Fatalf("delete /same.txt failed: %d %+v", c, r.Error)
+	}
+	v2 := []byte("direct-link-owner-billing-v2-replaced-same-name")
+	uploadFile("same.txt", v2)
+
+	// 原直链此时 targetAvailable=false 且访问 404。
+	code, res = doReq(t, "GET", appSrv.URL+"/api/direct-link", ownerTok, nil)
+	if code != 200 || !res.OK {
+		t.Fatalf("list direct links failed: %d %+v", code, res.Error)
+	}
+	var listWrap struct {
+		Items []dlView `json:"items"`
+	}
+	_ = json.Unmarshal(res.Data, &listWrap)
+	if len(listWrap.Items) != 1 || listWrap.Items[0].TargetAvailable || listWrap.Items[0].Checksum != dl.Checksum {
+		t.Fatalf("expected targetAvailable=false with old checksum after delete+reupload, got %+v", listWrap.Items)
+	}
+	resp404, err := http.Get(appSrv.URL + "/d/" + dl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp404.Body.Close()
+	if resp404.StatusCode != 404 {
+		t.Fatalf("expected 404 before rebind, got %d", resp404.StatusCode)
+	}
+
+	// 传入相同路径重新绑定，应更新 checksum 并恢复可访问。
+	code, res = doReq(t, "PATCH", appSrv.URL+"/api/direct-link/"+dl.ID, ownerTok, map[string]any{"path": "/same.txt"})
+	if code != 200 || !res.OK {
+		t.Fatalf("rebind same-path direct link failed: %d %+v", code, res.Error)
+	}
+	var rebindWrap struct {
+		Link dlView `json:"link"`
+	}
+	_ = json.Unmarshal(res.Data, &rebindWrap)
+	if !rebindWrap.Link.TargetAvailable || rebindWrap.Link.Checksum == dl.Checksum || rebindWrap.Link.SourcePath != "/same.txt" {
+		t.Fatalf("unexpected rebound direct link: %+v (old checksum=%s)", rebindWrap.Link, dl.Checksum)
+	}
+
+	respV2, err := http.Get(appSrv.URL + "/d/" + dl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyV2, _ := io.ReadAll(respV2.Body)
+	_ = respV2.Body.Close()
+	if respV2.StatusCode != 200 || !bytes.Equal(bodyV2, v2) {
+		t.Fatalf("expected 200 with v2 content after rebind, got status=%d body=%q", respV2.StatusCode, string(bodyV2))
+	}
+}

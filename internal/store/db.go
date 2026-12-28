@@ -126,6 +126,13 @@ func ensureSchemaUpgrades(ctx context.Context, writeDB *sql.DB) error {
 		`ALTER TABLE mail_messages ADD COLUMN system_purge_at INTEGER NOT NULL DEFAULT 0`); err != nil {
 		return err
 	}
+	if err := ensureColumn(ctx, writeDB, "direct_links", "max_bytes_per_ip_daily",
+		`ALTER TABLE direct_links ADD COLUMN max_bytes_per_ip_daily INTEGER DEFAULT NULL CHECK (max_bytes_per_ip_daily IS NULL OR max_bytes_per_ip_daily > 0)`); err != nil {
+		return err
+	}
+	if err := ensureGroupQuotasDirectMetric(ctx, writeDB); err != nil {
+		return err
+	}
 	if _, err := writeDB.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_mail_messages_sys_purge ON mail_messages(system_deleted_at, system_purge_at)`); err != nil {
 		return err
 	}
@@ -133,6 +140,44 @@ func ensureSchemaUpgrades(ctx context.Context, writeDB *sql.DB) error {
 		return err
 	}
 	return nil
+}
+
+// ensureGroupQuotasDirectMetric 升级存量数据库的 group_quotas 表，允许 direct_traffic_monthly 配额项。
+func ensureGroupQuotasDirectMetric(ctx context.Context, writeDB *sql.DB) error {
+	var ddl string
+	err := writeDB.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'group_quotas'`).Scan(&ddl)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(ddl, "direct_traffic_monthly") {
+		return nil
+	}
+	tx, err := writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE group_quotas_new (
+			group_name  TEXT NOT NULL REFERENCES user_groups(name) ON DELETE CASCADE,
+			metric      TEXT NOT NULL CHECK (metric IN ('storage', 'traffic_daily', 'traffic_monthly', 'direct_traffic_monthly', 'mail_storage')),
+			limit_bytes INTEGER DEFAULT NULL CHECK (limit_bytes IS NULL OR limit_bytes >= 0),
+			PRIMARY KEY (group_name, metric)
+		) STRICT, WITHOUT ROWID`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO group_quotas_new (group_name, metric, limit_bytes)
+		SELECT group_name, metric, limit_bytes FROM group_quotas`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE group_quotas`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE group_quotas_new RENAME TO group_quotas`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // reconcileTwoTierArchiveRefs 是一次性数据迁移（PRAGMA user_version < 1）：

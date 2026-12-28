@@ -10,8 +10,16 @@ import AppSelect, { type SelectOption } from '@/components/ui/AppSelect.vue'
 import FileKindIcon from '@/components/ui/FileKindIcon.vue'
 import FormField from '@/components/ui/FormField.vue'
 import NumberStepperInput from '@/components/ui/NumberStepperInput.vue'
+import SizeUnitInput from '@/components/ui/SizeUnitInput.vue'
 import { copyWithToast, describeError, logError } from '@/lib/async'
-import { buildDirectLinkSnippet, directUrlFor, type DirectLinkSnippetKind } from '@/lib/directLink'
+import {
+  buildDirectLinkSnippet,
+  DIRECT_IP_LIMIT_UNITS,
+  directUrlFor,
+  encodeDirectIpLimitBytes,
+  type DirectIpLimitUnit,
+  type DirectLinkSnippetKind,
+} from '@/lib/directLink'
 import { useToasts } from '@/stores/toast'
 
 const props = withDefaults(
@@ -49,6 +57,8 @@ function onPickerConfirm(node: UserNode): void {
 const expiryPreset = ref('never')
 const downloadsMode = ref<'unlimited' | 'limited'>('unlimited')
 const maxDownloads = ref(20)
+const ipDailyUnit = ref<DirectIpLimitUnit>('unlimited')
+const ipDailyAmount = ref('')
 const submitting = ref(false)
 
 const createdLink = ref<DirectLinkItem | null>(null)
@@ -74,6 +84,8 @@ function resetState(): void {
   expiryPreset.value = 'never'
   downloadsMode.value = 'unlimited'
   maxDownloads.value = 20
+  ipDailyUnit.value = 'unlimited'
+  ipDailyAmount.value = ''
   submitting.value = false
   createdLink.value = null
   if (props.initialNode && props.initialNode.nodeType === 0) {
@@ -111,10 +123,17 @@ async function submitDirectLink(): Promise<void> {
     }
   }
 
+  const ipLimit = encodeDirectIpLimitBytes(ipDailyUnit.value, ipDailyAmount.value)
+  if (!ipLimit.ok) {
+    toasts.error(ipLimit.error)
+    return
+  }
+
   const payload: CreateDirectLinkRequest = {
     path: target.path,
     maxHits:
       downloadsMode.value === 'limited' ? Math.max(1, Math.floor(maxDownloads.value || 1)) : 0,
+    maxBytesPerIpDaily: ipLimit.bytes,
     expiresAt,
   }
 
@@ -214,6 +233,20 @@ const modalTitle = computed(() => {
               </div>
             </FormField>
           </div>
+
+          <FormField
+            label="单 IP 每日流量上限"
+            hint="按访问者 IP 每日单独计算，与下载次数上限同时生效"
+            class="dlc-field"
+          >
+            <SizeUnitInput
+              v-model:amount="ipDailyAmount"
+              v-model:unit="ipDailyUnit"
+              :options="DIRECT_IP_LIMIT_UNITS"
+              placeholder="输入每日流量上限"
+              :disabled="submitting"
+            />
+          </FormField>
         </div>
 
         <p class="dlc-note">
@@ -364,7 +397,8 @@ const modalTitle = computed(() => {
 }
 
 .dlc-field :deep(.custom-select),
-.dlc-field :deep(.stepper-input) {
+.dlc-field :deep(.stepper-input),
+.dlc-field :deep(.unit-input) {
   height: 36px;
   min-height: 36px;
   background: var(--c-surface);

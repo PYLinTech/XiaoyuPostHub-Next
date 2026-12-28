@@ -372,7 +372,7 @@ func (s *Service) AdminUpsertGroup(ctx context.Context, admin Principal, req Gro
 
 	for metric, limit := range req.Quotas {
 		switch metric {
-		case "storage", "traffic_daily", "traffic_monthly", "mail_storage":
+		case "storage", "traffic_daily", "traffic_monthly", "direct_traffic_monthly", "mail_storage":
 		default:
 			return fmt.Errorf("%w: 不支持的配额项 %q", ErrBadRequest, metric)
 		}

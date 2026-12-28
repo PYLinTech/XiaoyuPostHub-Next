@@ -361,6 +361,46 @@ func (db *DB) ReserveTrafficQuotaTx(ctx context.Context, actorType ActorType, ac
 	return tx.Commit()
 }
 
+// ReserveDirectTrafficMonthlyTx 在单写事务内原子校验并扣减用户的直链月流量配额（direct_traffic_monthly），
+// 独立于常规下行流量与访客配额；monthLimit 为 nil 时仍记录实际用量以便用户查看本月消耗。
+func (db *DB) ReserveDirectTrafficMonthlyTx(ctx context.Context, actorID, monthPeriod string, monthLimit *int64, size int64) error {
+	if size <= 0 {
+		return nil
+	}
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if monthLimit != nil {
+		var used int64
+		err := tx.QueryRowContext(ctx, `
+			SELECT used_bytes FROM quota_counters
+			WHERE actor_type = ? AND actor_id = ? AND metric = 'direct_traffic_monthly' AND period = ?`,
+			string(ActorUser), actorID, monthPeriod).Scan(&used)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if used+size > *monthLimit {
+			return fmt.Errorf("%w: 本月直链流量配额已用尽", ErrQuotaExceeded)
+		}
+	}
+
+	now := time.Now().Unix()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO quota_counters (actor_type, actor_id, metric, period, used_bytes, updated_at)
+		VALUES (?, ?, 'direct_traffic_monthly', ?, MAX(0, ?), ?)
+		ON CONFLICT(actor_type, actor_id, metric, period) DO UPDATE SET
+			used_bytes = MAX(0, quota_counters.used_bytes + ?),
+			updated_at = excluded.updated_at`,
+		string(ActorUser), actorID, monthPeriod, size, now, size,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (db *DB) RecordTraffic(ctx context.Context, l TrafficLog) error {
 	if l.CreatedAt == 0 {
 		l.CreatedAt = time.Now().Unix()

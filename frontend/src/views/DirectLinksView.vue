@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '@/api/client'
-import type { DirectLinkItem } from '@/api/types'
+import type { DirectLinkItem, DirectLinkQuotaSummary } from '@/api/types'
 import DirectLinkCreateModal from '@/components/DirectLinkCreateModal.vue'
 import DirectLinkDetailModal from '@/components/DirectLinkDetailModal.vue'
 import AppButton from '@/components/ui/AppButton.vue'
@@ -23,6 +23,7 @@ const toasts = useToasts()
 const listGate = createRequestGate()
 
 const rawLinks = ref<DirectLinkItem[]>([])
+const quotaSummary = ref<DirectLinkQuotaSummary | null>(null)
 const loading = ref(false)
 const tab = ref<DirectLinkTab>('all')
 const keyword = ref('')
@@ -39,6 +40,7 @@ function isLinkExpired(dl: DirectLinkItem, now = nowSec.value): boolean {
 function linkStatusInfo(dl: DirectLinkItem, now = nowSec.value): { label: string; dotCls: string } {
   if (dl.disabled) return { label: '已停用', dotCls: 'sdot--disabled' }
   if (isLinkExpired(dl, now)) return { label: '已过期', dotCls: 'sdot--expired' }
+  if (!dl.targetAvailable) return { label: '目标失效', dotCls: 'sdot--expired' }
   return { label: '生效中', dotCls: 'sdot--active' }
 }
 
@@ -64,6 +66,45 @@ const totalBytesServed = computed(() =>
   rawLinks.value.reduce((acc, dl) => acc + (dl.bytesServed || 0), 0),
 )
 
+const monthlyUsedBytes = computed(() => {
+  if (quotaSummary.value) return quotaSummary.value.monthlyUsed || 0
+  return rawLinks.value.reduce((acc, dl) => acc + (dl.bytesServedMonth || 0), 0)
+})
+
+const monthlyLimitBytes = computed<number | null>(() => {
+  if (!quotaSummary.value || quotaSummary.value.bypass) return null
+  return quotaSummary.value.monthlyLimit
+})
+
+const monthlyLimitLabel = computed(() => {
+  if (quotaSummary.value?.bypass) return '不限（免配额）'
+  const lim = monthlyLimitBytes.value
+  if (lim === null) return '不限'
+  return formatBytes(lim)
+})
+
+const monthlyQuotaPercent = computed<number | null>(() => {
+  const lim = monthlyLimitBytes.value
+  if (lim === null) return null
+  if (lim <= 0) return 100
+  return Math.min(100, Math.round((monthlyUsedBytes.value / lim) * 1000) / 10)
+})
+
+const monthlyQuotaTone = computed<'normal' | 'warn' | 'danger'>(() => {
+  const pct = monthlyQuotaPercent.value
+  if (pct === null) return 'normal'
+  if (pct >= 100) return 'danger'
+  if (pct >= 80) return 'warn'
+  return 'normal'
+})
+
+const monthlyRemainingLabel = computed(() => {
+  const lim = monthlyLimitBytes.value
+  if (lim === null) return ''
+  const rem = Math.max(0, lim - monthlyUsedBytes.value)
+  return `剩余 ${formatBytes(rem)}`
+})
+
 const filteredLinks = computed(() => {
   const now = nowSec.value
   const q = keyword.value.trim().toLowerCase()
@@ -85,7 +126,10 @@ const filteredLinks = computed(() => {
     .map((dl) => ({
       dl,
       status: linkStatusInfo(dl, now),
+      monthBytesLabel: formatBytes(dl.bytesServedMonth || 0),
       bytesLabel: formatBytes(dl.bytesServed),
+      ipDailyLabel:
+        dl.maxBytesPerIpDaily > 0 ? `${formatBytes(dl.maxBytesPerIpDaily)}/日` : '',
       expiryLabel: dl.expiresAt <= 0 ? '永久有效' : formatTime(dl.expiresAt),
     }))
 })
@@ -98,10 +142,14 @@ async function loadLinks(): Promise<void> {
   const token = listGate.next()
   loading.value = true
   try {
-    const res = await api.get<{ items?: DirectLinkItem[] } | null>('/api/direct-link')
+    const res = await api.get<{
+      items?: DirectLinkItem[]
+      quota?: DirectLinkQuotaSummary
+    } | null>('/api/direct-link')
     if (!listGate.isLatest(token)) return
     nowSec.value = Math.floor(Date.now() / 1000)
     rawLinks.value = Array.isArray(res?.items) ? res.items : []
+    quotaSummary.value = res?.quota ?? null
     if (detailLinkId.value && !rawLinks.value.some((dl) => dl.id === detailLinkId.value)) {
       detailLinkId.value = null
     }
@@ -308,7 +356,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
       </div>
     </header>
 
-    <!-- 状态筛选子栏 -->
+    <!-- 状态筛选与流量额度子栏 -->
     <div class="dl-subbar">
       <div class="dl-tabs" role="tablist" aria-label="直链筛选">
         <button
@@ -357,7 +405,43 @@ const listScroll = useOverlayScroll(listEl, 'y')
         </button>
       </div>
 
-      <span class="dl-subbar__total">共 {{ filteredLinks.length }} 条直链</span>
+      <div class="dl-quota-pill" aria-label="直链流量额度">
+        <div
+          class="dl-quota-seg"
+          :title="
+            quotaSummary?.monthPeriod
+              ? `${quotaSummary.monthPeriod} (UTC)${monthlyRemainingLabel ? ` · ${monthlyRemainingLabel}` : ''}`
+              : '本月直链流量额度'
+          "
+        >
+          <AppIcon name="activity" :size="13" class="dl-quota-icon" />
+          <span class="dl-quota-k">本月</span>
+          <span class="dl-quota-v mono">
+            <strong>{{ formatBytes(monthlyUsedBytes) }}</strong>
+            <span class="dl-quota-slash">/</span>
+            <span>{{ monthlyLimitLabel }}</span>
+          </span>
+          <span v-if="monthlyQuotaPercent !== null" class="dl-quota-meter">
+            <span class="dl-quota-track">
+              <span
+                class="dl-quota-fill"
+                :class="`dl-quota-fill--${monthlyQuotaTone}`"
+                :style="{ width: `${monthlyQuotaPercent}%` }"
+              />
+            </span>
+            <span class="dl-quota-pct mono">{{ monthlyQuotaPercent }}%</span>
+          </span>
+        </div>
+
+        <span class="dl-quota-divider" aria-hidden="true" />
+
+        <div class="dl-quota-seg" title="当前所有直链的历史累计流出流量">
+          <span class="dl-quota-k">累计</span>
+          <span class="dl-quota-v mono">
+            <strong>{{ formatBytes(totalBytesServed) }}</strong>
+          </span>
+        </div>
+      </div>
     </div>
 
     <!-- 全宽表格式直链列表 -->
@@ -390,14 +474,14 @@ const listScroll = useOverlayScroll(listEl, 'y')
           <div class="dlhead dlgrid">
             <span class="dlcell">文件</span>
             <span class="dlcell dlcell--status">状态</span>
-            <span class="dlcell dlcell--downloads">下载</span>
-            <span class="dlcell dlcell--bytes">累计流量</span>
+            <span class="dlcell dlcell--downloads">下载 / 单 IP 日限</span>
+            <span class="dlcell dlcell--bytes">本月 / 累计流量</span>
             <span class="dlcell dlcell--expiry">有效期</span>
             <span class="dlcell dlcell--ops" aria-hidden="true" />
           </div>
 
           <div
-            v-for="{ dl, status, bytesLabel, expiryLabel } in filteredLinks"
+            v-for="{ dl, status, monthBytesLabel, bytesLabel, ipDailyLabel, expiryLabel } in filteredLinks"
             :key="dl.id"
             class="dlrow dlgrid"
             :class="{
@@ -420,10 +504,14 @@ const listScroll = useOverlayScroll(listEl, 'y')
                   <span>{{ status.label }}</span>
                   <span>·</span>
                   <span>
-                    {{ dl.hits }}{{ dl.maxHits <= 0 ? '' : `/${dl.maxHits}` }} 次下载
+                    {{ dl.hits }}{{ dl.maxHits <= 0 ? '' : `/${dl.maxHits}` }} 次
                   </span>
                   <span>·</span>
-                  <span>{{ bytesLabel }}</span>
+                  <span>本月 {{ monthBytesLabel }} / 累计 {{ bytesLabel }}</span>
+                  <template v-if="ipDailyLabel">
+                    <span>·</span>
+                    <span>IP ≤ {{ ipDailyLabel }}</span>
+                  </template>
                 </span>
               </div>
             </div>
@@ -436,14 +524,22 @@ const listScroll = useOverlayScroll(listEl, 'y')
             </div>
 
             <div class="dlcell dlcell--downloads">
-              <span class="dlrow__metric">
-                <AppIcon name="download" :size="13" />
-                <span>{{ dl.hits }}{{ dl.maxHits <= 0 ? '' : ` / ${dl.maxHits}` }}</span>
-              </span>
+              <div class="dlrow__stack">
+                <span class="dlrow__metric">
+                  <AppIcon name="download" :size="13" />
+                  <span>{{ dl.hits }}{{ dl.maxHits <= 0 ? '' : ` / ${dl.maxHits}` }}</span>
+                </span>
+                <span v-if="ipDailyLabel" class="dlrow__subval mono">
+                  IP ≤ {{ ipDailyLabel }}
+                </span>
+              </div>
             </div>
 
             <div class="dlcell dlcell--bytes">
-              <span class="dlrow__bytes">{{ bytesLabel }}</span>
+              <div class="dlrow__stack">
+                <span class="dlrow__bytes mono">本月 {{ monthBytesLabel }}</span>
+                <span class="dlrow__subval mono">累计 {{ bytesLabel }}</span>
+              </div>
             </div>
 
             <div class="dlcell dlcell--expiry">
@@ -480,7 +576,8 @@ const listScroll = useOverlayScroll(listEl, 'y')
     <!-- 底部状态栏 -->
     <footer class="dl-status">
       <span>
-        共 {{ tabCounts.all }} 条直链 · 生效中 {{ tabCounts.active }} 条 · 累计流量
+        共 {{ tabCounts.all }} 条直链 · 生效中 {{ tabCounts.active }} 条 · 本月直链流量
+        {{ formatBytes(monthlyUsedBytes) }} / {{ monthlyLimitLabel }} · 累计消耗
         {{ formatBytes(totalBytesServed) }}
       </span>
     </footer>
@@ -706,7 +803,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
   animation: spin 0.8s linear infinite;
 }
 
-/* ---------------------------------------------------------------- 状态筛选子栏 */
+/* ---------------------------------------------------------------- 状态筛选与流量额度子栏 */
 
 .dl-subbar {
   min-height: 44px;
@@ -718,12 +815,11 @@ const listScroll = useOverlayScroll(listEl, 'y')
   padding: 0 var(--sp-4);
   border-bottom: 1px solid var(--c-border-line);
   background: var(--c-surface);
-  flex-wrap: wrap;
 }
 
 .dl-tabs {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
   gap: var(--sp-1);
@@ -780,10 +876,98 @@ const listScroll = useOverlayScroll(listEl, 'y')
   color: var(--c-accent);
 }
 
-.dl-subbar__total {
+.dl-quota-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--c-border-line);
+  border-radius: var(--r-sm);
+  background: var(--c-surface-2);
   font-size: var(--fs-xs);
-  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.dl-quota-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.dl-quota-icon {
   color: var(--c-text-faint);
+  flex: none;
+}
+
+.dl-quota-k {
+  color: var(--c-text-faint);
+}
+
+.dl-quota-v {
+  color: var(--c-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-quota-v strong {
+  color: var(--c-text);
+  font-weight: 600;
+}
+
+.dl-quota-slash {
+  margin: 0 3px;
+  color: var(--c-text-faint);
+}
+
+.dl-quota-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 2px;
+}
+
+.dl-quota-track {
+  display: inline-block;
+  width: 56px;
+  height: 5px;
+  border-radius: var(--r-pill);
+  background: var(--c-surface-sunken);
+  overflow: hidden;
+  vertical-align: middle;
+}
+
+.dl-quota-fill {
+  display: block;
+  height: 100%;
+  border-radius: var(--r-pill);
+  transition: width 0.2s ease;
+}
+
+.dl-quota-fill--normal {
+  background: var(--c-accent);
+}
+
+.dl-quota-fill--warn {
+  background: var(--c-warn);
+}
+
+.dl-quota-fill--danger {
+  background: var(--c-danger);
+}
+
+.dl-quota-pct {
+  font-size: 11px;
+  color: var(--c-text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-quota-divider {
+  width: 1px;
+  height: 12px;
+  background: var(--c-border-line);
+  flex: none;
 }
 
 /* ---------------------------------------------------------------- 全宽表格式列表 */
@@ -846,7 +1030,7 @@ const listScroll = useOverlayScroll(listEl, 'y')
 
 .dlgrid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 84px 116px 96px 136px 68px;
+  grid-template-columns: minmax(0, 1fr) 84px 136px 136px 136px 68px;
   align-items: center;
   gap: var(--sp-3);
   width: 100%;
@@ -926,8 +1110,10 @@ const listScroll = useOverlayScroll(listEl, 'y')
 .dlrow__sub-mobile {
   display: none;
   align-items: center;
-  gap: 5px;
+  flex-wrap: wrap;
+  gap: 2px 5px;
   font-size: 11px;
+  line-height: 1.4;
   color: var(--c-text-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -958,6 +1144,20 @@ const listScroll = useOverlayScroll(listEl, 'y')
 
 .sdot--expired {
   background: var(--c-warn);
+}
+
+.dlrow__stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.dlrow__subval {
+  font-size: 11px;
+  color: var(--c-text-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .dlrow__metric {
@@ -1017,7 +1217,8 @@ const listScroll = useOverlayScroll(listEl, 'y')
 
 @media (max-width: 1080px) {
   .dlgrid {
-    grid-template-columns: minmax(0, 1fr) 84px 116px 96px 68px;
+    grid-template-columns: minmax(0, 1fr) 76px 116px 124px 64px;
+    gap: var(--sp-2);
   }
 
   .dlcell--expiry {
@@ -1025,17 +1226,39 @@ const listScroll = useOverlayScroll(listEl, 'y')
   }
 }
 
-@media (max-width: 860px) {
-  .dlgrid {
-    grid-template-columns: minmax(0, 1fr) 84px 116px 68px;
+@media (max-width: 960px) {
+  .dl-subbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    padding: 0;
   }
 
-  .dlcell--bytes {
-    display: none;
+  .dl-tabs {
+    width: 100%;
+    padding: 0 var(--sp-4);
+    border-bottom: 1px solid var(--c-border-line);
+    box-sizing: border-box;
+  }
+
+  .dl-quota-pill {
+    width: 100%;
+    box-sizing: border-box;
+    flex-wrap: wrap;
+    min-height: 34px;
+    padding: 6px var(--sp-4);
+    gap: 6px 12px;
+    border: 0;
+    border-radius: 0;
+    background: var(--c-surface-2);
+  }
+
+  .dl-quota-divider {
+    height: 10px;
   }
 }
 
-@media (max-width: 680px) {
+@media (max-width: 720px) {
   .dl-topbar {
     gap: var(--sp-2);
     padding: 0 var(--sp-3);
@@ -1051,16 +1274,23 @@ const listScroll = useOverlayScroll(listEl, 'y')
     display: none;
   }
 
-  .dl-subbar {
+  .dl-tabs {
     padding: 0 var(--sp-3);
   }
 
   .dl-tab {
+    height: 40px;
     padding: 0 var(--sp-2);
+    font-size: var(--fs-xs);
   }
 
-  .dl-subbar__total {
-    display: none;
+  .dl-quota-pill {
+    padding: 6px var(--sp-3);
+    gap: 6px 10px;
+  }
+
+  .dl-quota-track {
+    width: 44px;
   }
 
   .dlhead {
@@ -1068,8 +1298,10 @@ const listScroll = useOverlayScroll(listEl, 'y')
   }
 
   .dlgrid {
-    grid-template-columns: minmax(0, 1fr) 68px;
+    grid-template-columns: minmax(0, 1fr) 64px;
     gap: var(--sp-2);
+    padding-left: var(--sp-3);
+    padding-right: var(--sp-3);
   }
 
   .dlcell--status,

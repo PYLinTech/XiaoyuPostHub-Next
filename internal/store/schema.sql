@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS user_groups (
 
 CREATE TABLE IF NOT EXISTS group_quotas (
     group_name  TEXT NOT NULL REFERENCES user_groups(name) ON DELETE CASCADE,
-    metric      TEXT NOT NULL CHECK (metric IN ('storage', 'traffic_daily', 'traffic_monthly', 'mail_storage')),
+    metric      TEXT NOT NULL CHECK (metric IN ('storage', 'traffic_daily', 'traffic_monthly', 'direct_traffic_monthly', 'mail_storage')),
     limit_bytes INTEGER DEFAULT NULL CHECK (limit_bytes IS NULL OR limit_bytes >= 0),
     PRIMARY KEY (group_name, metric)
 ) STRICT, WITHOUT ROWID;
@@ -291,25 +291,43 @@ CREATE INDEX IF NOT EXISTS idx_pickup_codes_share ON pickup_codes(share_id);
 CREATE INDEX IF NOT EXISTS idx_pickup_codes_user  ON pickup_codes(user_id);
 
 CREATE TABLE IF NOT EXISTS direct_links (
-    id            TEXT PRIMARY KEY,
-    token         TEXT NOT NULL UNIQUE,
-    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    logical_path  TEXT NOT NULL,
-    file_checksum TEXT NOT NULL REFERENCES files(checksum),
-    file_name     TEXT NOT NULL,
-    mime_type     TEXT NOT NULL DEFAULT 'application/octet-stream',
-    max_downloads INTEGER DEFAULT NULL CHECK (max_downloads IS NULL OR max_downloads > 0),
-    downloads     INTEGER NOT NULL DEFAULT 0,
-    bytes_served  INTEGER NOT NULL DEFAULT 0,
-    enabled       INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-    expires_at    INTEGER DEFAULT NULL CHECK (expires_at IS NULL OR expires_at > 0),
-    created_at    INTEGER NOT NULL,
-    updated_at    INTEGER NOT NULL
+    id                     TEXT PRIMARY KEY,
+    token                  TEXT NOT NULL UNIQUE,
+    user_id                INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    logical_path           TEXT NOT NULL,
+    file_checksum          TEXT NOT NULL REFERENCES files(checksum),
+    file_name              TEXT NOT NULL,
+    mime_type              TEXT NOT NULL DEFAULT 'application/octet-stream',
+    max_downloads          INTEGER DEFAULT NULL CHECK (max_downloads IS NULL OR max_downloads > 0),
+    max_bytes_per_ip_daily INTEGER DEFAULT NULL CHECK (max_bytes_per_ip_daily IS NULL OR max_bytes_per_ip_daily > 0),
+    downloads              INTEGER NOT NULL DEFAULT 0,
+    bytes_served           INTEGER NOT NULL DEFAULT 0,
+    enabled                INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    expires_at             INTEGER DEFAULT NULL CHECK (expires_at IS NULL OR expires_at > 0),
+    created_at             INTEGER NOT NULL,
+    updated_at             INTEGER NOT NULL
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_direct_links_user     ON direct_links(user_id);
 CREATE INDEX IF NOT EXISTS idx_direct_links_path     ON direct_links(user_id, logical_path);
 CREATE INDEX IF NOT EXISTS idx_direct_links_checksum ON direct_links(file_checksum);
+
+CREATE TABLE IF NOT EXISTS direct_link_ip_usage (
+    direct_link_id TEXT NOT NULL REFERENCES direct_links(id) ON DELETE CASCADE,
+    ip_key         TEXT NOT NULL,
+    day            TEXT NOT NULL,
+    used_bytes     INTEGER NOT NULL DEFAULT 0,
+    updated_at     INTEGER NOT NULL,
+    PRIMARY KEY (direct_link_id, ip_key, day)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS direct_link_monthly_usage (
+    direct_link_id TEXT NOT NULL REFERENCES direct_links(id) ON DELETE CASCADE,
+    month          TEXT NOT NULL,
+    bytes_served   INTEGER NOT NULL DEFAULT 0,
+    updated_at     INTEGER NOT NULL,
+    PRIMARY KEY (direct_link_id, month)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS download_tickets (
     id             TEXT PRIMARY KEY,
