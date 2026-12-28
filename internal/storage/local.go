@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -77,7 +78,7 @@ func (s *LocalStore) checkFreeSpace(needed int64) error {
 	return nil
 }
 
-func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, size int64, _ PutOptions) error {
+func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, size int64, opts PutOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -96,14 +97,15 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, size int6
 	}
 
 	writeTo := dst
-	if s.cfg.AtomicWrite {
+	atomic := s.cfg.AtomicWrite || opts.ForbidOverwrite
+	if atomic {
 		var rnd [6]byte
 		_, _ = rand.Read(rnd[:])
 		writeTo = dst + ".tmp." + hex.EncodeToString(rnd[:])
 	}
 
 	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
-	if s.cfg.AtomicWrite {
+	if atomic {
 		flags = os.O_CREATE | os.O_EXCL | os.O_WRONLY
 	}
 	f, err := os.OpenFile(writeTo, flags, 0o644)
@@ -111,7 +113,7 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, size int6
 		return err
 	}
 	written, copyErr := copyWithContext(ctx, f, r)
-	if copyErr == nil && s.cfg.AtomicWrite {
+	if copyErr == nil && atomic {
 		copyErr = f.Sync()
 	}
 	closeErr := f.Close()
@@ -127,8 +129,8 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, size int6
 		_ = os.Remove(writeTo)
 		return fmt.Errorf("写入长度不匹配: got=%d want=%d", written, size)
 	}
-	if s.cfg.AtomicWrite {
-		if err := os.Rename(writeTo, dst); err != nil {
+	if atomic {
+		if err := publishLocalObject(ctx, writeTo, dst, opts.ForbidOverwrite); err != nil {
 			_ = os.Remove(writeTo)
 			return err
 		}
@@ -137,7 +139,7 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, size int6
 	return nil
 }
 
-func (s *LocalStore) InitMultipart(ctx context.Context, key string, _ string) (string, error) {
+func (s *LocalStore) InitMultipart(ctx context.Context, key string, _ string, _ ...PutOptions) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -220,7 +222,7 @@ func (s *LocalStore) UploadPart(ctx context.Context, key, uploadID string, partN
 	}, nil
 }
 
-func (s *LocalStore) CompleteMultipart(ctx context.Context, key, uploadID string, parts []UploadedPart) error {
+func (s *LocalStore) CompleteMultipart(ctx context.Context, key, uploadID string, parts []UploadedPart, opts ...PutOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -260,7 +262,9 @@ func (s *LocalStore) CompleteMultipart(ctx context.Context, key, uploadID string
 
 	writeTo := dst
 	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
-	if s.cfg.AtomicWrite {
+	forbidOverwrite := len(opts) > 0 && opts[0].ForbidOverwrite
+	atomic := s.cfg.AtomicWrite || forbidOverwrite
+	if atomic {
 		var rnd [6]byte
 		_, _ = rand.Read(rnd[:])
 		writeTo = dst + ".tmp." + hex.EncodeToString(rnd[:])
@@ -298,8 +302,8 @@ func (s *LocalStore) CompleteMultipart(ctx context.Context, key, uploadID string
 		_ = os.Remove(writeTo)
 		return closeErr
 	}
-	if s.cfg.AtomicWrite {
-		if err := os.Rename(writeTo, dst); err != nil {
+	if atomic {
+		if err := publishLocalObject(ctx, writeTo, dst, forbidOverwrite); err != nil {
 			_ = os.Remove(writeTo)
 			return err
 		}
@@ -307,6 +311,79 @@ func (s *LocalStore) CompleteMultipart(ctx context.Context, key, uploadID string
 	}
 	_ = os.RemoveAll(dir)
 	return nil
+}
+
+func publishLocalObject(ctx context.Context, temp, dst string, forbidOverwrite bool) error {
+	if !forbidOverwrite {
+		return os.Rename(temp, dst)
+	}
+	if err := linkLocalObject(temp, dst); err != nil {
+		if !linkUnsupported(err) {
+			return err
+		}
+		if err := copyLocalObjectExclusive(ctx, temp, dst); err != nil {
+			return err
+		}
+	}
+	_ = os.Remove(temp)
+	return nil
+}
+
+func linkUnsupported(err error) bool {
+	return errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EXDEV)
+}
+
+func linkLocalObject(src, dst string) error {
+	err := os.Link(src, dst)
+	if errors.Is(err, os.ErrExist) {
+		return ErrObjectExists
+	}
+	return err
+}
+
+func copyLocalObjectExclusive(ctx context.Context, src, dst string) error {
+	source, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	destination, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		return ErrObjectExists
+	}
+	if err != nil {
+		return err
+	}
+	_, copyErr := copyWithContext(ctx, destination, source)
+	err = errors.Join(copyErr, destination.Sync(), destination.Close())
+	if err != nil {
+		_ = os.Remove(dst)
+	}
+	return err
+}
+
+// CopyNewObject publishes a verified staged object without replacing another object.
+func (s *LocalStore) CopyNewObject(ctx context.Context, from, to string) error {
+	src, err := s.objectPath(from)
+	if err != nil {
+		return err
+	}
+	dst, err := s.objectPath(to)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	err = linkLocalObject(src, dst)
+	if linkUnsupported(err) {
+		err = copyLocalObjectExclusive(ctx, src, dst)
+	}
+	if err == nil {
+		syncDir(filepath.Dir(dst))
+	}
+	return err
 }
 
 func syncDir(dir string) {

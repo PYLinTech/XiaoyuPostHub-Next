@@ -107,3 +107,44 @@ func TestLocalStoreMultipartAndKeyValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalObjectWritesDoNotReplaceExistingKey(t *testing.T) {
+	ctx := context.Background()
+	for _, atomic := range []bool{false, true} {
+		local, err := NewLocalStore(LocalConfig{RootDir: t.TempDir(), AtomicWrite: atomic})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := "objects/test.xph"
+		if err := local.Put(ctx, key, bytes.NewBufferString("old"), 3, PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		safe := PutOptions{ForbidOverwrite: true}
+		if err := local.Put(ctx, key, bytes.NewBufferString("new"), 3, safe); !errors.Is(err, ErrObjectExists) {
+			t.Fatalf("put (atomic=%v): %v", atomic, err)
+		}
+		uploadID, err := local.InitMultipart(ctx, key, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		part, err := local.UploadPart(ctx, key, uploadID, 1, bytes.NewBufferString("new"), 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := local.CompleteMultipart(ctx, key, uploadID, []UploadedPart{part}, safe); !errors.Is(err, ErrObjectExists) {
+			t.Fatalf("complete multipart (atomic=%v): %v", atomic, err)
+		}
+		if err := local.CompleteMultipart(ctx, "objects/another.xph", uploadID, []UploadedPart{part}, safe); err != nil {
+			t.Fatalf("retry multipart: %v", err)
+		}
+		body, _, err := local.OpenRange(ctx, key, 0, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(body)
+		_ = body.Close()
+		if err != nil || string(got) != "old" {
+			t.Fatalf("existing object was changed: %q %v", got, err)
+		}
+	}
+}

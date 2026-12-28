@@ -443,7 +443,7 @@ func (s *Service) deleteClaimedPhysicalObject(ctx context.Context, claimed store
 		return ErrNoStorage
 	}
 	s.removeSyncLocalAndJob(ctx, claimed.Checksum)
-	if derr := managed.Store.Delete(ctx, claimed.ObjectKey); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
+	if derr := deleteFileObject(ctx, managed.Store, claimed); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
 		_ = s.DB.RevertClaimedPurge(ctx, claimed.Checksum, claimed.Status, claimed.ArchivePurgeAt)
 		return derr
 	}
@@ -529,6 +529,11 @@ func (s *Service) AdminPurgeAllSystemArchive(ctx context.Context, admin Principa
 
 // RunMaintenanceTick 后台周期任务：清理过期会话、上传任务、下载票据、到期归档对象和到期邮件。
 func (s *Service) RunMaintenanceTick(ctx context.Context) {
+	if objects, err := s.DB.ListRetiredObjects(ctx, time.Now(), 100); err == nil {
+		for _, object := range objects {
+			s.cleanRetiredObject(ctx, object)
+		}
+	}
 	now := time.Now().Unix()
 	rt := s.Settings.Runtime(ctx)
 
@@ -557,12 +562,12 @@ func (s *Service) RunMaintenanceTick(ctx context.Context) {
 			if claimed.CacheDir != "" {
 				cleanupCacheStaging(claimed)
 			} else {
-				if claimed.UploadID != "" {
+				if claimed.UploadID != "" && !claimed.HasStoredParts() {
 					if aerr := m.Store.AbortMultipart(ctx, claimed.ObjectKey, claimed.UploadID); aerr != nil && !errors.Is(aerr, storage.ErrNotFound) {
 						cleanOK = false
 					}
 				}
-				if derr := m.Store.Delete(ctx, claimed.ObjectKey); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
+				if derr := deleteUploadObject(ctx, m.Store, claimed); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
 					cleanOK = false
 				}
 			}
@@ -589,7 +594,7 @@ func (s *Service) RunMaintenanceTick(ctx context.Context) {
 				continue
 			}
 			s.removeSyncLocalAndJob(ctx, claimed.Checksum)
-			if derr := m.Store.Delete(ctx, claimed.ObjectKey); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
+			if derr := deleteFileObject(ctx, m.Store, claimed); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
 				log.Printf("[WARN] 清理物理对象 %s 失败: %v", claimed.ObjectKey, derr)
 				_ = s.DB.RevertClaimedPurge(ctx, claimed.Checksum, claimed.Status, claimed.ArchivePurgeAt)
 			}

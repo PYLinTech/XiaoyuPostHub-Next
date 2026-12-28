@@ -41,6 +41,12 @@ type UploadTask struct {
 	UpdatedAt        int64                  `json:"updatedAt"`
 }
 
+const StoredPartsUploadID = "xph-stored-parts"
+
+func (t UploadTask) HasStoredParts() bool {
+	return t.UploadID == StoredPartsUploadID
+}
+
 func scanUploadTask(sc rowScanner) (UploadTask, error) {
 	var t UploadTask
 	var partsJSON string
@@ -216,6 +222,9 @@ func (db *DB) MarkUploadChunkReceived(ctx context.Context, id string, index int,
 		replaced := false
 		for i := range t.Parts {
 			if t.Parts[i].PartNumber == part.PartNumber {
+				if part.StagedKey != "" {
+					return t, nil
+				}
 				t.Parts[i] = *part
 				replaced = true
 				break
@@ -274,13 +283,14 @@ func (db *DB) ListExpiredUploadTasks(ctx context.Context, now int64, activeStora
 		placeholders[i] = "?"
 		args = append(args, sid)
 	}
-	args = append(args, now, now-1800, limit)
+	args = append(args, now, now-1800, StoredPartsUploadID, now, limit)
 	rows, err := db.read.QueryContext(ctx, `
 		SELECT `+uploadSelectCols+` FROM upload_tasks
 		WHERE storage_id IN (`+strings.Join(placeholders, ",")+`)
 		  AND (
 		    (state IN ('receiving', 'error', 'cancelled') AND expires_at <= ?)
 		    OR (state = 'finalizing' AND updated_at <= ?)
+		    OR (state = 'done' AND upload_id = ? AND parts_json != '[]' AND expires_at <= ?)
 		  )
 		  AND NOT EXISTS (
 		    SELECT 1 FROM files f WHERE f.storage_id = upload_tasks.storage_id AND f.object_key = upload_tasks.object_key
@@ -314,6 +324,9 @@ func (db *DB) ClaimExpiredUploadTask(ctx context.Context, id string) (UploadTask
 		return UploadTask{}, err
 	}
 	if t.State == "done" {
+		if t.HasStoredParts() && len(t.Parts) != 0 && t.ExpiresAt <= time.Now().Unix() {
+			return t, nil
+		}
 		return UploadTask{}, ErrConflict
 	}
 	var ref int
@@ -342,6 +355,11 @@ func (db *DB) ClaimExpiredUploadTask(ctx context.Context, id string) (UploadTask
 
 func (db *DB) DeleteUploadTask(ctx context.Context, id string) error {
 	_, err := db.write.ExecContext(ctx, `DELETE FROM upload_tasks WHERE id = ?`, id)
+	return err
+}
+
+func (db *DB) ClearStoredUploadParts(ctx context.Context, id string) error {
+	_, err := db.write.ExecContext(ctx, `UPDATE upload_tasks SET parts_json = '[]' WHERE id = ? AND upload_id = ?`, id, StoredPartsUploadID)
 	return err
 }
 

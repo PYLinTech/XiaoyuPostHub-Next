@@ -133,6 +133,17 @@ CREATE INDEX IF NOT EXISTS idx_files_storage_status ON files(storage_id, status)
 CREATE INDEX IF NOT EXISTS idx_files_status_purge   ON files(status, archive_purge_at);
 CREATE INDEX IF NOT EXISTS idx_files_created_at     ON files(created_at DESC);
 
+CREATE TABLE IF NOT EXISTS reserved_object_keys (
+    object_key TEXT PRIMARY KEY
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS retired_object_keys (
+    storage_id TEXT NOT NULL REFERENCES storage_backends(id) ON DELETE RESTRICT,
+    object_key TEXT NOT NULL,
+    delete_after INTEGER NOT NULL,
+    PRIMARY KEY (storage_id, object_key)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS user_nodes (
     user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     logical_path  TEXT NOT NULL,
@@ -210,6 +221,7 @@ CREATE TABLE IF NOT EXISTS upload_tasks (
 CREATE INDEX IF NOT EXISTS idx_upload_tasks_user_state ON upload_tasks(user_id, state);
 CREATE INDEX IF NOT EXISTS idx_upload_tasks_exp        ON upload_tasks(expires_at);
 CREATE INDEX IF NOT EXISTS idx_upload_tasks_storage    ON upload_tasks(storage_id);
+CREATE INDEX IF NOT EXISTS idx_upload_tasks_object     ON upload_tasks(storage_id, object_key);
 
 CREATE TABLE IF NOT EXISTS cloud_download_tasks (
     id                 TEXT PRIMARY KEY,

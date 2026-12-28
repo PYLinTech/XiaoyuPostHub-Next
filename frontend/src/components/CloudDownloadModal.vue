@@ -288,39 +288,64 @@ const isInitialLoading = computed(() => !cloud.loaded.value && cloud.loading.val
     @close="emit('close')"
   >
     <div class="cdm">
-      <!-- 创建任务表单 -->
-      <form class="cdm-card" novalidate @submit.prevent="submitDownload">
+      <form class="cdm-form" novalidate @submit.prevent="submitDownload">
         <FormField label="下载链接" for-id="cdm-url-input" required :error="formError || undefined">
-          <input
-            id="cdm-url-input"
-            ref="urlInputRef"
-            v-model="url"
-            type="url"
-            class="input cdm-input"
-            placeholder="https://example.com/file.zip"
-            autocomplete="off"
-            :disabled="submitting"
-          />
+          <div class="cdm-url">
+            <AppIcon name="link" :size="17" class="cdm-url__icon" aria-hidden="true" />
+            <input
+              id="cdm-url-input"
+              ref="urlInputRef"
+              v-model="url"
+              type="url"
+              class="input"
+              placeholder="https://example.com/file.zip"
+              autocomplete="off"
+              spellcheck="false"
+              required
+              :disabled="submitting"
+            />
+          </div>
+        </FormField>
+
+        <FormField label="保存目录">
+          <div class="cdm-dir-row">
+            <div class="cdm-dir-box">
+              <AppIcon name="folder" :size="16" class="cdm-dir-box__icon" aria-hidden="true" />
+              <code class="mono truncate cdm-dir-box__path" :title="targetDir">
+                {{ targetDir || '/' }}
+              </code>
+            </div>
+            <AppButton
+              icon="chevronDown"
+              class="cdm-dir-toggle"
+              :disabled="submitting"
+              :aria-expanded="pickerOpen"
+              :aria-controls="pickerOpen ? 'cdm-dir-picker' : undefined"
+              @click="pickerOpen = !pickerOpen"
+            >
+              {{ pickerOpen ? '收起目录' : '选择目录' }}
+            </AppButton>
+          </div>
+
+          <div v-if="pickerOpen" id="cdm-dir-picker" class="cdm-picker-wrap">
+            <FolderPicker v-model="targetDir" />
+          </div>
         </FormField>
 
         <div class="cdm-grid">
-          <FormField
-            label="文件名（可选）"
-            for-id="cdm-filename-input"
-            hint="留空将按响应头或链接自动命名"
-          >
+          <FormField label="文件名（可选）" for-id="cdm-filename-input">
             <input
               id="cdm-filename-input"
               v-model="fileName"
               type="text"
-              class="input cdm-input"
+              class="input"
               placeholder="留空则自动命名"
               autocomplete="off"
               :disabled="submitting"
             />
           </FormField>
 
-          <FormField label="重名处理" class="cdm-field">
+          <FormField label="重名处理">
             <AppSelect
               :model-value="conflictAction"
               :options="conflictOptions"
@@ -330,32 +355,8 @@ const isInitialLoading = computed(() => !cloud.loaded.value && cloud.loading.val
           </FormField>
         </div>
 
-        <FormField label="保存目录">
-          <div class="cdm-dir-row">
-            <div class="cdm-dir-box">
-              <AppIcon name="folder" :size="15" class="cdm-dir-box__icon" />
-              <code class="mono truncate cdm-dir-box__path" :title="targetDir">
-                {{ targetDir || '/' }}
-              </code>
-            </div>
-            <AppButton
-              size="sm"
-              :icon="pickerOpen ? 'chevronDown' : 'folder'"
-              :disabled="submitting"
-              :aria-expanded="pickerOpen"
-              @click="pickerOpen = !pickerOpen"
-            >
-              {{ pickerOpen ? '收起目录' : '选择目录' }}
-            </AppButton>
-          </div>
-
-          <div v-if="pickerOpen" class="cdm-picker-wrap">
-            <FolderPicker v-model="targetDir" />
-          </div>
-        </FormField>
-
         <div class="cdm-submit-row">
-          <span class="faint cdm-submit-hint">文件将在服务端异步拉取并保存至网盘</span>
+          <span class="cdm-submit-hint">关闭窗口后，任务会继续下载。</span>
           <AppButton
             type="submit"
             variant="primary"
@@ -561,52 +562,53 @@ const isInitialLoading = computed(() => !cloud.loaded.value && cloud.loading.val
   gap: var(--sp-4);
 }
 
-.cdm-card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-3);
-  padding: 14px 16px;
+.cdm-form {
+  display: grid;
+  gap: var(--sp-4);
+  padding: var(--sp-4);
   border: 1px solid var(--c-border-line);
-  border-radius: var(--r-md);
+  border-radius: var(--r-lg);
   background: var(--c-surface-2);
 }
 
-.cdm-input {
-  height: 36px;
-  min-height: 36px;
-  background: var(--c-surface);
+.cdm-url {
+  position: relative;
 }
 
-.cdm-input:focus {
-  border-color: var(--c-accent);
-  box-shadow: none;
+.cdm-url__icon {
+  position: absolute;
+  inset-inline-start: var(--sp-3);
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--c-text-muted);
+  pointer-events: none;
 }
 
-.cdm-field :deep(.custom-select) {
-  height: 36px;
-  min-height: 36px;
-  background: var(--c-surface);
+.cdm-url:focus-within .cdm-url__icon {
+  color: var(--c-accent);
+}
+
+.cdm-url .input {
+  padding-inline-start: calc(var(--sp-3) + 17px + var(--sp-2));
 }
 
 .cdm-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
   gap: var(--sp-3);
 }
 
 .cdm-dir-row {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .cdm-dir-box {
-  flex: 1;
-  min-width: 0;
-  height: 36px;
   padding: 0 var(--sp-3);
   border: 1px solid var(--c-border-strong);
-  border-radius: var(--r-sm);
+  border-inline-end: 0;
+  border-start-start-radius: var(--r-sm);
+  border-end-start-radius: var(--r-sm);
   background: var(--c-surface);
   display: flex;
   align-items: center;
@@ -614,16 +616,27 @@ const isInitialLoading = computed(() => !cloud.loaded.value && cloud.loading.val
 }
 
 .cdm-dir-box__icon {
+  flex: none;
   color: var(--c-accent);
 }
 
 .cdm-dir-box__path {
-  font-size: var(--fs-xs);
+  min-width: 0;
+  font-size: var(--fs-sm);
   color: var(--c-text);
 }
 
+.cdm-dir-toggle {
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+}
+
+.cdm-dir-toggle[aria-expanded='true'] :deep(.icon) {
+  transform: rotate(180deg);
+}
+
 .cdm-picker-wrap {
-  margin-top: var(--sp-2);
+  margin-top: var(--sp-1);
   padding: var(--sp-3);
   border: 1px solid var(--c-border-line);
   border-radius: var(--r-sm);
@@ -636,11 +649,13 @@ const isInitialLoading = computed(() => !cloud.loaded.value && cloud.loading.val
   justify-content: space-between;
   gap: var(--sp-3);
   flex-wrap: wrap;
-  padding-top: var(--sp-1);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--c-border-line);
 }
 
 .cdm-submit-hint {
   font-size: var(--fs-xs);
+  color: var(--c-text-muted);
 }
 
 /* ---------------------------------------------------------------- 任务列表 */
@@ -831,8 +846,16 @@ const isInitialLoading = computed(() => !cloud.loaded.value && cloud.loading.val
 }
 
 @media (max-width: 600px) {
+  .cdm-form {
+    padding: var(--sp-3);
+  }
+
   .cdm-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cdm-submit-row .btn {
+    width: 100%;
   }
 
   .cdm-item__top {

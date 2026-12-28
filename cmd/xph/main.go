@@ -106,7 +106,9 @@ func main() {
 	defer db.Close()
 
 	st := settings.NewStore(db, box)
-	ctx := context.Background()
+	stopCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	ctx := stopCtx
 	smtpTempDir := filepath.Join(*dataDir, "smtp-tmp")
 	svc, err := service.NewService(ctx, db, st, box, service.Options{
 		TempDir:     filepath.Join(*dataDir, "tmp"),
@@ -165,9 +167,6 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	stopCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	var wg sync.WaitGroup
 	waitSync := svc.StartUploadCacheSyncer(stopCtx)
 	wg.Add(1)
@@ -218,6 +217,7 @@ func main() {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutCtx)
+	svc.WaitObjectMigration()
 	wg.Wait()
 	_ = smtpSup.Close(shutCtx)
 	if serveErr != nil {

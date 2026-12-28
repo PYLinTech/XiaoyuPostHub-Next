@@ -1,7 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -28,15 +30,15 @@ const (
 
 // UploadCacheStatusView 返回给管理端的本地上传缓存配置与实时同步队列状态。
 type UploadCacheStatusView struct {
-	Enabled          bool                `json:"enabled"`
-	Dir              string              `json:"dir"`
-	MaxBytes         int64               `json:"maxBytes"`
-	Healthy          bool                `json:"healthy"`
-	HealthNote       string              `json:"healthNote,omitempty"`
-	DiskFreeBytes    *int64              `json:"diskFreeBytes"`
-	StagingBytes     int64               `json:"stagingBytes"`
-	PendingSyncBytes int64               `json:"pendingSyncBytes"`
-	UsedBytes        int64               `json:"usedBytes"`
+	Enabled          bool                 `json:"enabled"`
+	Dir              string               `json:"dir"`
+	MaxBytes         int64                `json:"maxBytes"`
+	Healthy          bool                 `json:"healthy"`
+	HealthNote       string               `json:"healthNote,omitempty"`
+	DiskFreeBytes    *int64               `json:"diskFreeBytes"`
+	StagingBytes     int64                `json:"stagingBytes"`
+	PendingSyncBytes int64                `json:"pendingSyncBytes"`
+	UsedBytes        int64                `json:"usedBytes"`
 	Queue            store.SyncQueueStats `json:"queue"`
 }
 
@@ -415,7 +417,7 @@ func (s *Service) syncOneCacheJob(ctx context.Context, job store.FileSyncJob) {
 		return
 	}
 
-	if err := s.uploadCachedFileToStore(ctx, managed, job); err != nil {
+	if err := s.writeCachedObject(ctx, managed, &job); err != nil {
 		failJob(err)
 		return
 	}
@@ -446,6 +448,66 @@ func (s *Service) syncOneCacheJob(ctx context.Context, job store.FileSyncJob) {
 	}
 }
 
+func (s *Service) writeCachedObject(ctx context.Context, managed *storage.ManagedStore, job *store.FileSyncJob) error {
+	for range objectKeyAttempts {
+		err := checkCachedObjectDestination(ctx, managed.Store, *job)
+		if errors.Is(err, storage.ErrNotFound) {
+			err = s.uploadCachedFileToStore(ctx, managed, *job)
+		}
+		if !errors.Is(err, storage.ErrObjectExists) {
+			return err
+		}
+		candidate, err := nextObjectKey(job.ObjectKey)
+		if err != nil {
+			return err
+		}
+		key, err := s.reserveObjectKey(ctx, managed, candidate)
+		if err != nil {
+			return err
+		}
+		if err := s.DB.RekeyCachedObject(ctx, *job, key); err != nil {
+			return err
+		}
+		job.ObjectKey = key
+	}
+	return storage.ErrObjectExists
+}
+
+// A sync may have finished writing before a restart interrupted its DB commit.
+func checkCachedObjectDestination(ctx context.Context, backing storage.BlobStore, job store.FileSyncJob) error {
+	info, err := backing.Stat(ctx, job.ObjectKey)
+	if err != nil {
+		return err
+	}
+	if info.Size != job.SizeWire {
+		return storage.ErrObjectExists
+	}
+	local, err := os.Open(job.LocalPath)
+	if err != nil {
+		return err
+	}
+	defer local.Close()
+	remote, err := openWholeObject(ctx, backing, job.ObjectKey, job.SizeWire)
+	if err != nil {
+		return err
+	}
+	defer remote.Close()
+
+	localHash := sha256.New()
+	if n, err := io.Copy(localHash, local); err != nil {
+		return err
+	} else if n != job.SizeWire {
+		return fmt.Errorf("本地缓存文件大小异常: got=%d want=%d", n, job.SizeWire)
+	}
+	remoteHash := sha256.New()
+	if n, err := io.Copy(remoteHash, remote); err != nil {
+		return err
+	} else if n != job.SizeWire || !bytes.Equal(localHash.Sum(nil), remoteHash.Sum(nil)) {
+		return storage.ErrObjectExists
+	}
+	return nil
+}
+
 func (s *Service) uploadCachedFileToStore(ctx context.Context, managed *storage.ManagedStore, job store.FileSyncJob) error {
 	f, err := os.Open(job.LocalPath)
 	if err != nil {
@@ -468,14 +530,14 @@ func (s *Service) uploadCachedFileToStore(ctx context.Context, managed *storage.
 	defer release()
 
 	if job.SizeWire <= syncSinglePutLimit {
-		return managed.Store.Put(ctx, job.ObjectKey, f, job.SizeWire, storage.PutOptions{ContentType: "application/octet-stream"})
+		return managed.Store.Put(ctx, job.ObjectKey, f, job.SizeWire, storage.PutOptions{ForbidOverwrite: true})
 	}
 
 	partSize := managed.Config.UploadChunkBytes
 	if partSize < 5<<20 {
 		partSize = 5 << 20
 	}
-	uploadID, err := managed.Store.InitMultipart(ctx, job.ObjectKey, "application/octet-stream")
+	uploadID, err := managed.Store.InitMultipart(ctx, job.ObjectKey, "application/octet-stream", storage.PutOptions{ForbidOverwrite: true})
 	if err != nil {
 		return err
 	}
@@ -496,7 +558,7 @@ func (s *Service) uploadCachedFileToStore(ctx context.Context, managed *storage.
 		parts = append(parts, up)
 		offset += n
 	}
-	if err := managed.Store.CompleteMultipart(ctx, job.ObjectKey, uploadID, parts); err != nil {
+	if err := managed.Store.CompleteMultipart(ctx, job.ObjectKey, uploadID, parts, storage.PutOptions{ForbidOverwrite: true}); err != nil {
 		_ = managed.Store.AbortMultipart(ctx, job.ObjectKey, uploadID)
 		return err
 	}

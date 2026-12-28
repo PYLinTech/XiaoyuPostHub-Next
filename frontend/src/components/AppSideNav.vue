@@ -359,7 +359,13 @@ const { visible: thumbVisible, style: thumbStyle } = useOverlayScroll(scrollEl, 
             <span class="account__name truncate">
               {{ session.state.user?.displayName || session.state.user?.account }}
             </span>
-            <span class="account__group truncate">{{ session.state.user?.groupName }}</span>
+            <span
+              v-if="session.state.user?.groupDisplayName"
+              class="account__group truncate"
+              :title="session.state.user.groupDisplayName"
+            >
+              {{ session.state.user.groupDisplayName }}
+            </span>
           </span>
           <AppIcon name="edit" :size="14" class="account__edit" />
         </button>

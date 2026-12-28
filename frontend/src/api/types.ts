@@ -41,6 +41,7 @@ export interface PublicUserView {
   account: string
   displayName: string
   groupName: string
+  groupDisplayName: string
   groupPriority?: number
   permissions: number
   permissionExt?: string

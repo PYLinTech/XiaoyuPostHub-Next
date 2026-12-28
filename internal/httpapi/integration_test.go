@@ -2726,6 +2726,16 @@ func TestGroupLevelHierarchyAndPermissions(t *testing.T) {
 	}
 	var svipUser service.PublicUserView
 	_ = json.Unmarshal(res.Data, &svipUser)
+	code, res = doReq(t, "POST", appSrv.URL+"/api/auth/login", "", map[string]any{
+		"account": "svipuser", "password": "Password123!",
+	})
+	var svipAuth service.AuthSessionResult
+	if code != 200 || json.Unmarshal(res.Data, &svipAuth) != nil {
+		t.Fatalf("svip login failed: %d %s", code, res.Data)
+	}
+	if svipAuth.User.GroupName != "svip" || svipAuth.User.GroupDisplayName != "SVIP Pro" {
+		t.Fatalf("unexpected group in login response: %q (%q)", svipAuth.User.GroupName, svipAuth.User.GroupDisplayName)
+	}
 	if c, r := doReq(t, "PATCH", fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, svipUser.ID), adminTok, map[string]any{
 		"displayName": "SVIP Updated",
 	}); c != 200 {
@@ -2831,6 +2841,16 @@ func TestGroupLevelHierarchyAndPermissions(t *testing.T) {
 		"DisplayName": "SVIP by Ops", "Permissions": svipPerms, "Priority": 350, "quotas": map[string]any{},
 	}); c != 200 {
 		t.Fatalf("ops(600) should edit lower svip(320) despite lacking business perms: %d %+v", c, r.Error)
+	}
+	code, res = doReq(t, "GET", appSrv.URL+"/api/auth/profile", svipAuth.Token, nil)
+	var svipProfile struct {
+		User service.PublicUserView `json:"user"`
+	}
+	if code != 200 || json.Unmarshal(res.Data, &svipProfile) != nil {
+		t.Fatalf("svip profile failed: %d %s", code, res.Data)
+	}
+	if svipProfile.User.GroupName != "svip" || svipProfile.User.GroupDisplayName != "SVIP by Ops" {
+		t.Fatalf("unexpected group in refreshed profile: %q (%q)", svipProfile.User.GroupName, svipProfile.User.GroupDisplayName)
 	}
 	if c, r := doReq(t, "PATCH", fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, svipUser.ID), opsTok, map[string]any{
 		"displayName": "SVIP Edited by Ops",

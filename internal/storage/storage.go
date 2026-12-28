@@ -98,6 +98,7 @@ const (
 
 var (
 	ErrNotFound             = errors.New("storage: 对象不存在")
+	ErrObjectExists         = errors.New("storage: 对象已存在")
 	ErrNoAvailableStorage   = errors.New("storage: 没有可用的写入存储池")
 	ErrStorageQuotaExceeded = errors.New("storage: 存储池剩余空间不足")
 	ErrStorageDisabled      = errors.New("storage: 存储池已停用")
@@ -332,7 +333,8 @@ func NewStore(cfg BackendConfig) (BlobStore, error) {
 
 // PutOptions 控制整对象上传参数。
 type PutOptions struct {
-	ContentType string
+	ContentType     string
+	ForbidOverwrite bool
 }
 
 // UploadedPart 表示已完成上传的一个分片凭证。
@@ -340,6 +342,7 @@ type UploadedPart struct {
 	PartNumber int    `json:"partNumber"`
 	ETag       string `json:"etag"`
 	Size       int64  `json:"size"`
+	StagedKey  string `json:"stagedKey,omitempty"`
 }
 
 // ObjectInfo 是存储对象的元信息。
@@ -359,9 +362,9 @@ type PresignOptions struct {
 type BlobStore interface {
 	Kind() Driver
 	Put(ctx context.Context, key string, r io.Reader, size int64, opts PutOptions) error
-	InitMultipart(ctx context.Context, key string, contentType string) (string, error)
+	InitMultipart(ctx context.Context, key string, contentType string, opts ...PutOptions) (string, error)
 	UploadPart(ctx context.Context, key, uploadID string, partNo int, r io.Reader, size int64) (UploadedPart, error)
-	CompleteMultipart(ctx context.Context, key, uploadID string, parts []UploadedPart) error
+	CompleteMultipart(ctx context.Context, key, uploadID string, parts []UploadedPart, opts ...PutOptions) error
 	AbortMultipart(ctx context.Context, key, uploadID string) error
 	OpenRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, int64, error)
 	Stat(ctx context.Context, key string) (ObjectInfo, error)

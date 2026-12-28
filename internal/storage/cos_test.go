@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,11 +21,11 @@ import (
 )
 
 type mockCOSServer struct {
-	mu      sync.Mutex
-	objects map[string][]byte
-	uploads map[string]map[int][]byte
-	seq     int
-	lastAuth string
+	mu        sync.Mutex
+	objects   map[string][]byte
+	uploads   map[string]map[int][]byte
+	seq       int
+	lastAuth  string
 	lastQuery url.Values
 }
 
@@ -294,5 +295,37 @@ func TestResolveCOSBaseURL(t *testing.T) {
 	u3, err := resolveCOSBaseURL("https://cos-sh-1334714800.cos.ap-shanghai.myqcloud.com", "cos-sh-1334714800")
 	if err != nil || u3.Host != "cos-sh-1334714800.cos.ap-shanghai.myqcloud.com" {
 		t.Fatalf("unexpected already-bucket-prefixed resolution: %v %v", u3, err)
+	}
+}
+
+func TestCOSNoOverwriteRequestsRecognizeExistingObject(t *testing.T) {
+	ctx := context.Background()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-cos-forbid-overwrite") != "true" {
+			http.Error(w, "missing overwrite guard", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer server.Close()
+
+	backing, err := NewCOSStore(ObjectConfig{
+		Provider: ProviderCOS, AccessKeyID: "test-access-key", AccessKeySecret: "test-secret",
+		Bucket: "test-bucket-1000000000", Region: "ap-shanghai",
+		EndpointPublic: server.URL, ServerFetchMode: FetchPublic,
+	}, 8<<20, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "objects/existing.xph"
+	safe := PutOptions{ForbidOverwrite: true}
+	if err := backing.Put(ctx, key, bytes.NewBufferString("new"), 3, safe); !errors.Is(err, ErrObjectExists) {
+		t.Fatalf("put: %v", err)
+	}
+	if _, err := backing.InitMultipart(ctx, key, "application/octet-stream", safe); !errors.Is(err, ErrObjectExists) {
+		t.Fatalf("init multipart: %v", err)
+	}
+	if err := backing.CompleteMultipart(ctx, key, "test-upload", []UploadedPart{{PartNumber: 1, ETag: "test"}}, safe); !errors.Is(err, ErrObjectExists) {
+		t.Fatalf("complete multipart: %v", err)
 	}
 }

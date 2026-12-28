@@ -225,6 +225,9 @@ func (s *COSStore) putSingle(ctx context.Context, key string, r io.Reader, size 
 		ct = "application/octet-stream"
 	}
 	hdrs.Set("Content-Type", ct)
+	if opts.ForbidOverwrite {
+		hdrs.Set("x-cos-forbid-overwrite", "true")
+	}
 
 	res, err := s.doSigned(ctx, http.MethodPut, uriPath, nil, body, size, hdrs)
 	if err != nil {
@@ -232,13 +235,16 @@ func (s *COSStore) putSingle(ctx context.Context, key string, r io.Reader, size 
 	}
 	defer drainAndClose(res.Body)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if opts.ForbidOverwrite && res.StatusCode == http.StatusConflict {
+			return ErrObjectExists
+		}
 		return cosHTTPError("put", res)
 	}
 	return nil
 }
 
 func (s *COSStore) putMultipartStream(ctx context.Context, key string, r io.Reader, expectedSize int64, opts PutOptions) error {
-	uploadID, err := s.InitMultipart(ctx, key, opts.ContentType)
+	uploadID, err := s.InitMultipart(ctx, key, opts.ContentType, opts)
 	if err != nil {
 		return err
 	}
@@ -358,7 +364,7 @@ func (s *COSStore) putMultipartStream(ctx context.Context, key string, r io.Read
 		abortWithTimeout()
 		return s.putSingle(ctx, key, bytes.NewReader(nil), 0, opts)
 	}
-	if err := s.CompleteMultipart(ctx, key, uploadID, parts); err != nil {
+	if err := s.CompleteMultipart(ctx, key, uploadID, parts, opts); err != nil {
 		abortWithTimeout()
 		return err
 	}
@@ -369,7 +375,7 @@ type cosInitMultipartXML struct {
 	UploadID string `xml:"UploadId"`
 }
 
-func (s *COSStore) InitMultipart(ctx context.Context, key string, contentType string) (string, error) {
+func (s *COSStore) InitMultipart(ctx context.Context, key string, contentType string, opts ...PutOptions) (string, error) {
 	uriPath, err := s.objectURIPath(key)
 	if err != nil {
 		return "", err
@@ -378,6 +384,10 @@ func (s *COSStore) InitMultipart(ctx context.Context, key string, contentType st
 	if contentType != "" {
 		hdrs.Set("Content-Type", contentType)
 	}
+	forbidOverwrite := len(opts) > 0 && opts[0].ForbidOverwrite
+	if forbidOverwrite {
+		hdrs.Set("x-cos-forbid-overwrite", "true")
+	}
 	query := url.Values{"uploads": {""}}
 	res, err := s.doSigned(ctx, http.MethodPost, uriPath, query, nil, 0, hdrs)
 	if err != nil {
@@ -385,6 +395,9 @@ func (s *COSStore) InitMultipart(ctx context.Context, key string, contentType st
 	}
 	defer drainAndClose(res.Body)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if forbidOverwrite && res.StatusCode == http.StatusConflict {
+			return "", ErrObjectExists
+		}
 		return "", cosHTTPError("init_multipart", res)
 	}
 	var out cosInitMultipartXML
@@ -463,7 +476,7 @@ type cosErrorXML struct {
 	Message string `xml:"Message"`
 }
 
-func (s *COSStore) CompleteMultipart(ctx context.Context, key, uploadID string, parts []UploadedPart) error {
+func (s *COSStore) CompleteMultipart(ctx context.Context, key, uploadID string, parts []UploadedPart, opts ...PutOptions) error {
 	if len(parts) == 0 {
 		return fmt.Errorf("%w: 分片列表不能为空", ErrInvalidConfig)
 	}
@@ -494,6 +507,10 @@ func (s *COSStore) CompleteMultipart(ctx context.Context, key, uploadID string, 
 	}
 	hdrs := http.Header{}
 	hdrs.Set("Content-Type", "application/xml")
+	forbidOverwrite := len(opts) > 0 && opts[0].ForbidOverwrite
+	if forbidOverwrite {
+		hdrs.Set("x-cos-forbid-overwrite", "true")
+	}
 	query := url.Values{"uploadId": {uploadID}}
 	res, err := s.doSigned(ctx, http.MethodPost, uriPath, query, bytes.NewReader(raw), int64(len(raw)), hdrs)
 	if err != nil {
@@ -501,6 +518,12 @@ func (s *COSStore) CompleteMultipart(ctx context.Context, key, uploadID string, 
 	}
 	defer drainAndClose(res.Body)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if forbidOverwrite && res.StatusCode == http.StatusConflict {
+			return ErrObjectExists
+		}
+		if res.StatusCode == http.StatusNotFound {
+			return ErrNotFound
+		}
 		return cosHTTPError("complete_multipart", res)
 	}
 	// COS / S3 在 200 OK 分片合并阶段若出错可能返回 <Error> XML 体。
@@ -512,6 +535,9 @@ func (s *COSStore) CompleteMultipart(ctx context.Context, key, uploadID string, 
 	if len(trimmed) > 0 && bytes.Contains(trimmed, []byte("<Error")) {
 		var cerr cosErrorXML
 		if uerr := xml.Unmarshal(trimmed, &cerr); uerr == nil && (cerr.Code != "" || cerr.Message != "") {
+			if forbidOverwrite && (cerr.Code == "FileAlreadyExists" || cerr.Code == "ObjectAlreadyExists") {
+				return ErrObjectExists
+			}
 			return fmt.Errorf("cos complete_multipart: %s: %s", cerr.Code, cerr.Message)
 		}
 	}

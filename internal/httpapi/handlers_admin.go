@@ -451,6 +451,67 @@ func (s *Server) handleAdminUpdateFileStatus(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]bool{"updated": true})
 }
 
+func (s *Server) handleAdminObjectMigration(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdminPerm(w, r, perm.AdminFiles)
+	if !ok {
+		return
+	}
+	status := s.svc.ObjectMigrationStatus()
+	if r.Method == http.MethodPost {
+		started, err := s.svc.StartObjectMigration(p)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		status = started
+	}
+	pending, err := s.svc.DB.CountRetiredObjects(r.Context())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		service.ObjectMigrationStatus
+		PendingCleanup int `json:"pendingCleanup"`
+	}{status, pending})
+}
+
+func (s *Server) handleAdminPendingObjectMigrations(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdminPerm(w, r, perm.AdminFiles); !ok {
+		return
+	}
+	items, next, err := s.svc.ListPendingObjectMigrations(r.Context(), r.URL.Query().Get("after"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next": next})
+}
+
+func (s *Server) handleAdminEmptyFolders(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdminPerm(w, r, perm.AdminFiles)
+	if !ok {
+		return
+	}
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, s.svc.ListEmptyFolders(r.Context()))
+		return
+	}
+	var req struct {
+		Items []service.EmptyFolderTarget `json:"items"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	out, err := s.svc.CleanEmptyFolders(r.Context(), p, req.Items)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (s *Server) handleAdminPurgeFile(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.requireAdminPerm(w, r, perm.AdminFiles)
 	if !ok {

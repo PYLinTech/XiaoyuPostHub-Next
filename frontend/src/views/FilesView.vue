@@ -1080,10 +1080,6 @@ const canvasScroll = useOverlayScroll(canvasEl, 'y')
               <AppIcon name="folder" :size="15" />
               <span>上传文件夹</span>
             </button>
-            <button type="button" class="dmenu__item" role="menuitem" @click="openCloudDownload">
-              <AppIcon name="cloudDownload" :size="15" />
-              <span>云下载</span>
-            </button>
           </div>
         </div>
 

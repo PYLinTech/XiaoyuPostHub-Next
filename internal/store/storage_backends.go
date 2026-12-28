@@ -171,7 +171,10 @@ func StorageObjectCount(ctx context.Context, db *DB, storageID string) (int64, e
 	if err := db.R().QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE storage_id = ? AND status != ?`, storageID, FilePurged).Scan(&fileCnt); err != nil {
 		return 0, err
 	}
-	if err := db.R().QueryRowContext(ctx, `SELECT COUNT(*) FROM upload_tasks WHERE storage_id = ? AND state IN ('receiving', 'finalizing')`, storageID).Scan(&taskCnt); err != nil {
+	if err := db.R().QueryRowContext(ctx, `
+		SELECT (SELECT COUNT(*) FROM upload_tasks WHERE storage_id = ? AND
+			(state IN ('receiving', 'finalizing') OR (upload_id = ? AND parts_json != '[]')))
+		+ (SELECT COUNT(*) FROM retired_object_keys WHERE storage_id = ?)`, storageID, StoredPartsUploadID, storageID).Scan(&taskCnt); err != nil {
 		return 0, err
 	}
 	return fileCnt + taskCnt, nil
@@ -192,7 +195,10 @@ func DeleteStorageBackend(ctx context.Context, db *DB, id string) error {
 	if cnt > 0 {
 		return ErrStorageInUse
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM upload_tasks WHERE storage_id = ? AND state NOT IN ('done', 'error', 'cancelled')`, id).Scan(&cnt); err != nil {
+	if err := tx.QueryRowContext(ctx, `
+		SELECT (SELECT COUNT(*) FROM upload_tasks WHERE storage_id = ? AND
+			(state IN ('receiving', 'finalizing') OR (upload_id = ? AND parts_json != '[]')))
+		+ (SELECT COUNT(*) FROM retired_object_keys WHERE storage_id = ?)`, id, StoredPartsUploadID, id).Scan(&cnt); err != nil {
 		return err
 	}
 	if cnt > 0 {

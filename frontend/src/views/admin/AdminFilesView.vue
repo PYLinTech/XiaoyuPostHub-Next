@@ -3,6 +3,7 @@ import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api } from '@/api/client'
 import type { AdminFileRecord } from '@/api/types'
+import FilePoolOptimizationModal from '@/components/FilePoolOptimizationModal.vue'
 import AppButton from '@/components/ui/AppButton.vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import AppModal from '@/components/ui/AppModal.vue'
@@ -46,6 +47,13 @@ const fileQuery = ref('')
 const fileStatusFilter = ref('')
 const fileOffset = ref(0)
 const fileLimit = 50
+const optimizationOpen = ref(false)
+const storedDeletionLabel = '已存储删除'
+
+function refreshOptimizedFiles(): void {
+  void loadFiles()
+  void loadArchive()
+}
 
 const fileStatusFilterOptions: SelectOption[] = [
   { value: '', label: '全部状态' },
@@ -53,7 +61,7 @@ const fileStatusFilterOptions: SelectOption[] = [
   { value: '2', label: '已封禁' },
   { value: '3', label: '系统回收站' },
   { value: '0', label: '上传中' },
-  { value: '4', label: '已删除' },
+  { value: '4', label: storedDeletionLabel },
 ]
 
 const fileStatusEditOptions: SelectOption[] = [
@@ -65,7 +73,7 @@ function fileStatusInfo(status: number): { label: string; dotCls: string } {
   if (status === 1) return { label: '正常', dotCls: 'ac-dot--success' }
   if (status === 2) return { label: '已封禁', dotCls: 'ac-dot--danger' }
   if (status === 3) return { label: '系统回收站', dotCls: 'ac-dot--warn' }
-  if (status === 4) return { label: '已删除', dotCls: '' }
+  if (status === 4) return { label: storedDeletionLabel, dotCls: '' }
   return { label: '上传中', dotCls: '' }
 }
 
@@ -141,7 +149,7 @@ function canEditFileStatus(f: AdminFileRecord): boolean {
 
 function statusBtnTitle(f: AdminFileRecord): string {
   if (f.Status === 3) return '系统回收站中的文件仅支持彻底删除'
-  if (f.Status === 4) return '文件已彻底删除'
+  if (f.Status === 4) return storedDeletionLabel
   if (f.Status === 0) return '文件上传中，暂不可操作'
   return '修改状态 / 封禁'
 }
@@ -407,6 +415,14 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
 
       <div class="ac-topbar__right">
         <AppButton
+          v-if="tab === 'files'"
+          size="sm"
+          icon="folder"
+          @click="optimizationOpen = true"
+        >
+          优化文件池
+        </AppButton>
+        <AppButton
           v-if="tab === 'archive'"
           size="sm"
           variant="danger"
@@ -426,6 +442,12 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
         </button>
       </div>
     </header>
+
+    <FilePoolOptimizationModal
+      :open="optimizationOpen"
+      @close="optimizationOpen = false"
+      @changed="refreshOptimizedFiles"
+    />
 
     <div class="ac-subbar">
       <div class="ac-tabs" role="tablist">
@@ -520,7 +542,7 @@ const scrollHandlers = useOverlayScroll(scrollEl, 'y')
                   type="button"
                   class="ac-row-btn ac-row-btn--danger"
                   :disabled="f.RefCount > 0 || f.Status === 4 || f.Status === 0"
-                  :title="f.Status === 4 ? '文件已彻底删除' : f.Status === 0 ? '文件上传中，暂不可删除' : f.RefCount > 0 ? '文件仍被用户或邮件引用，暂不可删除' : '彻底删除'"
+                  :title="f.Status === 4 ? storedDeletionLabel : f.Status === 0 ? '文件上传中，暂不可删除' : f.RefCount > 0 ? '文件仍被用户或邮件引用，暂不可删除' : '彻底删除'"
                   @click="openPurge(f)"
                 >
                   <AppIcon name="trash" :size="15" />

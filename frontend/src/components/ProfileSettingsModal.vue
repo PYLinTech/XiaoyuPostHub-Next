@@ -119,7 +119,13 @@ const modalBusy = computed(() => profileBusy.value || pwdBusy.value)
           <strong class="truncate">{{ user.displayName || user.account }}</strong>
           <code class="mono truncate ps-user__account">@{{ user.account }}</code>
         </div>
-        <span class="badge ps-user__group">{{ user.groupName }}</span>
+        <span
+          v-if="user.groupDisplayName"
+          class="badge ps-user__group truncate"
+          :title="user.groupDisplayName"
+        >
+          {{ user.groupDisplayName }}
+        </span>
       </div>
 
       <section class="ps-card">
@@ -270,7 +276,8 @@ const modalBusy = computed(() => profileBusy.value || pwdBusy.value)
 }
 
 .ps-user__group {
-  flex: none;
+  display: block;
+  max-width: 50%;
 }
 
 .ps-card {

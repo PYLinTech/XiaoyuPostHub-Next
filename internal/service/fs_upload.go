@@ -583,8 +583,8 @@ func (s *Service) ingestEncryptedBlob(ctx context.Context, creatorUserID int64, 
 	}
 
 	var (
-		computedHex string
-		plainReader io.Reader
+		computedHex  string
+		plainReader  io.ReadSeeker
 		cleanupSpool func()
 	)
 	if plainSize >= 0 && plainSize <= directMemSpoolLimit {
@@ -654,10 +654,6 @@ func (s *Service) ingestEncryptedBlob(ctx context.Context, creatorUserID int64, 
 		return store.File{}, err
 	}
 
-	enc, err := xph.NewEncryptor(plainReader, fc.dek, fc.hdr)
-	if err != nil {
-		return store.File{}, err
-	}
 	f := store.File{
 		Checksum:       checksum,
 		StorageID:      managed.Config.ID,
@@ -675,6 +671,17 @@ func (s *Service) ingestEncryptedBlob(ctx context.Context, creatorUserID int64, 
 	}
 
 	if cacheDir, releaseReserve, useCache := s.shouldUseUploadCache(ctx, managed, wireSize); useCache {
+		objectKey, err := s.reserveObjectKey(ctx, managed, fc.objectKey)
+		if err != nil {
+			releaseReserve()
+			return store.File{}, err
+		}
+		f.ObjectKey = objectKey
+		enc, err := xph.NewEncryptor(plainReader, fc.dek, fc.hdr)
+		if err != nil {
+			releaseReserve()
+			return store.File{}, err
+		}
 		readyPath := cacheReadyPath(cacheDir, store.NewID("blob")+".xph")
 		var (
 			stored  store.File
@@ -691,7 +698,7 @@ func (s *Service) ingestEncryptedBlob(ctx context.Context, creatorUserID int64, 
 			job := &store.FileSyncJob{
 				Checksum:  checksum,
 				StorageID: managed.Config.ID,
-				ObjectKey: fc.objectKey,
+				ObjectKey: f.ObjectKey,
 				LocalPath: readyPath,
 				SizeWire:  wireSize,
 			}
@@ -702,7 +709,7 @@ func (s *Service) ingestEncryptedBlob(ctx context.Context, creatorUserID int64, 
 			}
 		}()
 		if cerr != nil {
-			if deduped {
+			if deduped && stored.Checksum != "" {
 				if stored.Status == store.FileDisabled {
 					return store.File{}, ErrDisabled
 				}
@@ -720,14 +727,24 @@ func (s *Service) ingestEncryptedBlob(ctx context.Context, creatorUserID int64, 
 	}
 	defer release()
 
-	if err := managed.Store.Put(ctx, fc.objectKey, enc, wireSize, storage.PutOptions{ContentType: "application/octet-stream"}); err != nil {
+	f.ObjectKey, err = s.putNewObject(ctx, managed, fc.objectKey, wireSize, func() (io.ReadCloser, error) {
+		if _, err := plainReader.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		reader, err := xph.NewEncryptor(plainReader, fc.dek, fc.hdr)
+		if err != nil {
+			return nil, err
+		}
+		return io.NopCloser(reader), nil
+	})
+	if err != nil {
 		return store.File{}, err
 	}
 
 	stored, _, err := s.DB.UpsertFileForIngest(ctx, f)
 	if err != nil {
-		_ = managed.Store.Delete(ctx, fc.objectKey)
-		if errors.Is(err, store.ErrConflict) {
+		_ = managed.Store.Delete(ctx, f.ObjectKey)
+		if errors.Is(err, store.ErrConflict) && stored.Checksum != "" {
 			if stored.Status == store.FileDisabled {
 				return store.File{}, ErrDisabled
 			}
@@ -792,7 +809,7 @@ func (s *Service) cleanupUnreferencedFile(ctx context.Context, checksum string) 
 	}
 	s.removeSyncLocalAndJob(ctx, claimed.Checksum)
 	if m, merr := s.Storage.Get(claimed.StorageID); merr == nil {
-		if derr := m.Store.Delete(ctx, claimed.ObjectKey); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
+		if derr := deleteFileObject(ctx, m.Store, claimed); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
 			_ = s.DB.RevertClaimedPurge(ctx, claimed.Checksum, claimed.Status, claimed.ArchivePurgeAt)
 		}
 	} else if claimed.SyncState != store.FileSyncCached {
@@ -909,13 +926,28 @@ func (s *Service) InitUpload(ctx context.Context, p Principal, req InitUploadReq
 			cacheDir = ""
 		}
 	}
-	if !useCache && chunkTotal > 1 {
-		uploadID, err = managed.Store.InitMultipart(ctx, fc.objectKey, "application/octet-stream")
-		if err != nil {
-			return InitUploadResponse{}, err
-		}
+	candidate := fc.objectKey
+	if !useCache {
+		candidate = uploadObjectPrefix + strings.TrimPrefix(candidate, "objects/")
 	}
-
+	if !useCache && chunkTotal > 1 && managed.Store.Kind() == storage.DriverObject {
+		uploadID = store.StoredPartsUploadID
+		fc.objectKey, err = s.reserveObjectKey(ctx, managed, candidate)
+	} else if !useCache && chunkTotal > 1 {
+		fc.objectKey, err = s.writeNewObject(ctx, managed, candidate, func(key string) error {
+			var initErr error
+			uploadID, initErr = managed.Store.InitMultipart(ctx, key, "application/octet-stream", storage.PutOptions{ForbidOverwrite: true})
+			return initErr
+		})
+	} else {
+		fc.objectKey, err = s.reserveObjectKey(ctx, managed, candidate)
+	}
+	if err != nil {
+		if cacheDir != "" {
+			_ = os.RemoveAll(cacheStagingDir(cacheDir, taskID))
+		}
+		return InitUploadResponse{}, err
+	}
 	conflict := req.ConflictAction
 	if conflict == "" {
 		conflict = "rename"
@@ -945,7 +977,7 @@ func (s *Service) InitUpload(ctx context.Context, p Principal, req InitUploadReq
 	if err != nil {
 		if cacheDir != "" {
 			_ = os.RemoveAll(cacheStagingDir(cacheDir, taskID))
-		} else if uploadID != "" {
+		} else if uploadID != "" && uploadID != store.StoredPartsUploadID {
 			_ = managed.Store.AbortMultipart(ctx, fc.objectKey, uploadID)
 		}
 		return InitUploadResponse{}, err
@@ -1081,8 +1113,11 @@ func (s *Service) UploadChunk(ctx context.Context, p Principal, taskID string, i
 		}
 		defer release()
 
+		if task.HasStoredParts() {
+			return s.putStoredUploadPart(ctx, managed, task, index, wireBytes)
+		}
 		if task.ChunkTotal == 1 {
-			if err := managed.Store.Put(ctx, task.ObjectKey, bytes.NewReader(wireBytes), int64(len(wireBytes)), storage.PutOptions{ContentType: "application/octet-stream"}); err != nil {
+			if err := s.putSingleUploadChunk(ctx, managed, task, wireBytes); err != nil {
 				return store.UploadTask{}, err
 			}
 		} else {
@@ -1154,8 +1189,12 @@ func (s *Service) CompleteUpload(ctx context.Context, p Principal, taskID string
 			return store.UserNode{}, err
 		}
 	} else {
-		if task.ChunkTotal > 1 {
-			if err := managed.Store.CompleteMultipart(ctx, task.ObjectKey, task.UploadID, task.Parts); err != nil {
+		if task.ChunkTotal > 1 && !task.HasStoredParts() {
+			if err := s.completeUploadParts(ctx, managed, &task); err != nil {
+				if errors.Is(err, storage.ErrObjectExists) {
+					_ = managed.Store.AbortMultipart(ctx, task.ObjectKey, task.UploadID)
+					_ = s.DB.AbandonUploadObject(ctx, task.ID, task.ObjectKey)
+				}
 				_ = s.DB.UpdateUploadTaskState(ctx, task.ID, "error", err.Error())
 				return store.UserNode{}, err
 			}
@@ -1164,7 +1203,7 @@ func (s *Service) CompleteUpload(ctx context.Context, p Principal, taskID string
 		// 验证全密文与加密头完整性并校验明文真实 SHA-256，防止伪造 checksum 污染全局秒传库。
 		computedChecksum, err = s.verifyAndHashObject(ctx, managed.Store, task)
 		if err != nil {
-			_ = managed.Store.Delete(ctx, task.ObjectKey)
+			_ = deleteUploadObject(ctx, managed.Store, task)
 			_ = s.DB.UpdateUploadTaskState(ctx, task.ID, "error", err.Error())
 			return store.UserNode{}, err
 		}
@@ -1174,7 +1213,7 @@ func (s *Service) CompleteUpload(ctx context.Context, p Principal, taskID string
 		if cachedReadyPath != "" {
 			_ = os.Remove(cachedReadyPath)
 		} else if task.CacheDir == "" {
-			_ = managed.Store.Delete(ctx, task.ObjectKey)
+			_ = deleteUploadObject(ctx, managed.Store, task)
 		}
 		cleanupCacheStaging(task)
 	}
@@ -1193,6 +1232,20 @@ func (s *Service) CompleteUpload(ctx context.Context, p Principal, taskID string
 		return store.UserNode{}, err
 	}
 
+	finalKey := task.ObjectKey
+	staged := strings.HasPrefix(task.ObjectKey, uploadObjectPrefix)
+	if staged {
+		candidate, err := s.newObjectKey(computedChecksum)
+		if err == nil {
+			finalKey, err = s.publishUploadObject(ctx, managed, candidate, task)
+		}
+		if err != nil {
+			cleanupTaskArtifacts()
+			_ = s.DB.UpdateUploadTaskState(ctx, task.ID, "error", err.Error())
+			return store.UserNode{}, err
+		}
+	}
+
 	syncState := store.FileSyncSynced
 	if cachedReadyPath != "" {
 		syncState = store.FileSyncCached
@@ -1208,7 +1261,7 @@ func (s *Service) CompleteUpload(ctx context.Context, p Principal, taskID string
 	stored, _, err := s.DB.UpsertFileWithSyncJob(ctx, store.File{
 		Checksum:       computedChecksum,
 		StorageID:      task.StorageID,
-		ObjectKey:      task.ObjectKey,
+		ObjectKey:      finalKey,
 		SizePlain:      task.SizePlain,
 		SizeWire:       task.SizeWire,
 		EncAlgo:        "XPH1",
@@ -1221,13 +1274,18 @@ func (s *Service) CompleteUpload(ctx context.Context, p Principal, taskID string
 		SyncState:      syncState,
 		CreatedBy:      p.User.ID,
 	}, syncJob)
-	dedupHit := errors.Is(err, store.ErrConflict)
+	if staged {
+		if err := deleteUploadObject(ctx, managed.Store, task); err == nil && task.HasStoredParts() {
+			_ = s.DB.ClearStoredUploadParts(ctx, task.ID)
+		}
+	}
+	dedupHit := errors.Is(err, store.ErrConflict) && stored.Checksum != ""
 	if err != nil {
-		if stored.ObjectKey != task.ObjectKey {
+		if stored.ObjectKey != finalKey {
 			if cachedReadyPath != "" {
 				_ = os.Remove(cachedReadyPath)
 			} else {
-				_ = managed.Store.Delete(ctx, task.ObjectKey)
+				_ = managed.Store.Delete(ctx, finalKey)
 			}
 		}
 		if !dedupHit {
@@ -1295,7 +1353,7 @@ func (s *Service) decryptAndHashUpload(r io.Reader, task store.UploadTask, buf [
 }
 
 func (s *Service) verifyAndHashObject(ctx context.Context, st storage.BlobStore, task store.UploadTask) (string, error) {
-	rc, _, err := st.OpenRange(ctx, task.ObjectKey, 0, task.SizeWire)
+	rc, err := openStagedUpload(ctx, st, task)
 	if err != nil {
 		return "", err
 	}
@@ -1347,10 +1405,10 @@ func (s *Service) AbortUpload(ctx context.Context, p Principal, taskID string) e
 	if task.CacheDir != "" {
 		cleanupCacheStaging(task)
 	} else if managed, err := s.Storage.Get(task.StorageID); err == nil {
-		if task.UploadID != "" {
+		if task.UploadID != "" && !task.HasStoredParts() {
 			_ = managed.Store.AbortMultipart(ctx, task.ObjectKey, task.UploadID)
 		}
-		_ = managed.Store.Delete(ctx, task.ObjectKey)
+		_ = deleteUploadObject(ctx, managed.Store, task)
 	}
 	return nil
 }
@@ -1471,10 +1529,12 @@ func (s *Service) ResolveUploadChecksum(ctx context.Context, p Principal, taskID
 	if claimed.CacheDir != "" {
 		cleanupCacheStaging(claimed)
 	} else if managed, merr := s.Storage.Get(claimed.StorageID); merr == nil {
-		if claimed.UploadID != "" {
+		if claimed.UploadID != "" && !claimed.HasStoredParts() {
 			_ = managed.Store.AbortMultipart(ctx, claimed.ObjectKey, claimed.UploadID)
 		}
-		_ = managed.Store.Delete(ctx, claimed.ObjectKey)
+		if err := deleteUploadObject(ctx, managed.Store, claimed); err == nil && claimed.HasStoredParts() {
+			_ = s.DB.ClearStoredUploadParts(ctx, claimed.ID)
+		}
 	}
 	_ = s.DB.UpdateUploadTaskState(ctx, claimed.ID, "done", "")
 	mapped := p.mapNodeForCaller(node)

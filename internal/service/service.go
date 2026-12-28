@@ -67,6 +67,11 @@ type Service struct {
 	cloudWake      chan struct{}
 	cloudCancelsMu sync.Mutex
 	cloudCancels   map[string]context.CancelFunc
+
+	objectMigrationContext context.Context
+	objectMigrationMu      sync.Mutex
+	objectMigrationWG      sync.WaitGroup
+	objectMigration        ObjectMigrationStatus
 }
 
 // Options 配置 Service 初始化参数。
@@ -100,20 +105,21 @@ func NewService(ctx context.Context, db *store.DB, st *settings.Store, box *secr
 		fetcher = safenet.NewSafeClient(safenet.Config{})
 	}
 	svc := &Service{
-		DB:                   db,
-		Settings:             st,
-		Box:                  box,
-		Storage:              storage.NewRegistry(),
-		Throttle:             auth.NewLoginThrottle(rt.Auth.MaxFailDelay),
-		TempDir:              tempDir,
-		SMTPTempDir:          strings.TrimSpace(opts.SMTPTempDir),
-		MailAuthResolver:     opts.MailAuthResolver,
-		CloudDownloadFetcher: fetcher,
-		keks:                 make(map[int64][]byte),
-		nameKeys:             make(map[int64][]byte),
-		syncWake:             make(chan struct{}, 1),
-		cloudWake:            make(chan struct{}, 1),
-		cloudCancels:         make(map[string]context.CancelFunc),
+		DB:                     db,
+		Settings:               st,
+		Box:                    box,
+		Storage:                storage.NewRegistry(),
+		Throttle:               auth.NewLoginThrottle(rt.Auth.MaxFailDelay),
+		TempDir:                tempDir,
+		SMTPTempDir:            strings.TrimSpace(opts.SMTPTempDir),
+		MailAuthResolver:       opts.MailAuthResolver,
+		CloudDownloadFetcher:   fetcher,
+		keks:                   make(map[int64][]byte),
+		nameKeys:               make(map[int64][]byte),
+		syncWake:               make(chan struct{}, 1),
+		cloudWake:              make(chan struct{}, 1),
+		cloudCancels:           make(map[string]context.CancelFunc),
+		objectMigrationContext: ctx,
 	}
 
 	userCount, err := db.CountUsers(ctx)
