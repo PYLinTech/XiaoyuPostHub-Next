@@ -125,16 +125,9 @@ func detectMimeType(fileName, fallback string) string {
 	return "application/octet-stream"
 }
 
-func trafficBillingTarget(p Principal) (store.ActorType, string) {
-	if !p.IsGuest {
-		return store.ActorUser, formatInt64(p.User.ID)
-	}
-	return p.ActorType(), p.ActorID()
-}
-
-func (s *Service) checkAndReserveTraffic(ctx context.Context, p Principal, size int64) (int64, error) {
+func (s *Service) deliveryTrafficReservation(ctx context.Context, p Principal, size int64) (bytes int64, dayLimit, monthLimit *int64) {
 	if size <= 0 {
-		return 0, nil
+		return 0, nil, nil
 	}
 	group := p.Group
 	quotas := p.Quotas
@@ -147,33 +140,10 @@ func (s *Service) checkAndReserveTraffic(ctx context.Context, p Principal, size 
 		quotas, _ = s.DB.GetGroupQuotas(ctx, groupName)
 	}
 	if perm.Has(group.Permissions, perm.BypassQuota) {
-		return 0, nil
+		return 0, nil, nil
 	}
 
-	now := time.Now().UTC()
-	dayPeriod := now.Format("2006-01-02")
-	monthPeriod := now.Format("2006-01")
-	targetType, targetID := trafficBillingTarget(p)
-
-	if err := s.DB.ReserveTrafficQuotaTx(ctx, targetType, targetID, dayPeriod, monthPeriod, quotas["traffic_daily"], quotas["traffic_monthly"], size); err != nil {
-		if errors.Is(err, store.ErrQuotaExceeded) {
-			return 0, fmt.Errorf("%w: %v", ErrQuotaExceeded, err)
-		}
-		return 0, err
-	}
-	return size, nil
-}
-
-func (s *Service) refundTraffic(ctx context.Context, p Principal, size int64) {
-	if size <= 0 {
-		return
-	}
-	now := time.Now().UTC()
-	dayPeriod := now.Format("2006-01-02")
-	monthPeriod := now.Format("2006-01")
-	targetType, targetID := trafficBillingTarget(p)
-	_ = s.DB.AddQuotaUsage(ctx, targetType, targetID, "traffic_daily", dayPeriod, -size)
-	_ = s.DB.AddQuotaUsage(ctx, targetType, targetID, "traffic_monthly", monthPeriod, -size)
+	return size, quotas["traffic_daily"], quotas["traffic_monthly"]
 }
 
 // PrepareDelivery 统一生成 3 模式（direct / proxy / proxy_decrypt）下载/预览票据与计划。
@@ -196,34 +166,10 @@ func (s *Service) PrepareDelivery(ctx context.Context, p Principal, req Delivery
 
 	rt := s.Settings.Runtime(ctx)
 
-	hasClientKey := strings.TrimSpace(req.ClientPublicKey) != ""
-	policy := managed.Config.EffectiveDeliveryPolicy()
-	canDirect := managed.Config.CanPresign() && req.File.SyncState != store.FileSyncCached
-
-	var mode store.DeliveryMode
-	switch {
-	case req.PreferMode == store.DeliveryProxyDecrypt:
-		mode = store.DeliveryProxyDecrypt
-	case policy == storage.DeliveryProxyDecryptOnly || !hasClientKey:
-		mode = store.DeliveryProxyDecrypt
-	case req.PreferMode == store.DeliveryDirect && canDirect:
-		mode = store.DeliveryDirect
-	case req.PreferMode == store.DeliveryProxy:
-		mode = store.DeliveryProxy
-	case policy == storage.DeliveryDirectPreferred && canDirect:
-		mode = store.DeliveryDirect
-	default:
-		mode = store.DeliveryProxy
-	}
-	if req.Purpose == store.PurposeDownload &&
-		mode != store.DeliveryProxyDecrypt &&
-		rt.Delivery.LocalDecryptMaxBytes > 0 &&
-		req.File.SizePlain > rt.Delivery.LocalDecryptMaxBytes {
-		mode = store.DeliveryProxyDecrypt
-	}
+	mode := selectDeliveryMode(req, managed.Config, rt.Delivery.LocalDecryptMaxBytes)
 
 	var keyEnvelope string
-	if mode == store.DeliveryDirect || mode == store.DeliveryProxy {
+	if mode != store.DeliveryProxyDecrypt {
 		dek, err := s.decryptFileDEK(req.File)
 		if err != nil {
 			return DeliveryPlan{}, err
@@ -243,54 +189,23 @@ func (s *Service) PrepareDelivery(ctx context.Context, p Principal, req Delivery
 		bindIP = rawClientIP
 	}
 
-	// 在 JWK、clientIp 等参数验证无误后再扣除/预占流量配额，避免无效请求白白扣减用户额度。
-	reserved, err := s.checkAndReserveTraffic(ctx, p, req.File.SizePlain)
-	if err != nil {
-		return DeliveryPlan{}, err
-	}
-
-	shareDownReserved := false
-	if req.ShareID != "" && req.Purpose == store.PurposeDownload {
-		if err := s.DB.TryIncrementShareDownloads(ctx, req.ShareID); err != nil {
-			s.refundTraffic(ctx, p, reserved)
-			if errors.Is(err, store.ErrConflict) {
-				return DeliveryPlan{}, fmt.Errorf("%w: 分享下载次数已达上限", ErrForbidden)
-			}
-			return DeliveryPlan{}, err
-		}
-		shareDownReserved = true
-	}
-
 	ttl := rt.Delivery.TicketTTL
 	if ttl <= 0 {
 		ttl = 15 * time.Minute
 	}
-	exp := time.Now().Add(ttl).Unix()
 	mimeType := detectMimeType(req.FileName, req.MimeType)
 
 	var directURL string
-
 	if mode == store.DeliveryDirect {
-		presigner, ok := managed.Store.(storage.Presigner)
-		if !ok {
+		directURL = presignDeliveryURL(ctx, managed, req.File.ObjectKey, ttl)
+		if directURL == "" {
 			mode = store.DeliveryProxy
-		} else {
-			presignTTL := ttl
-			if managed.Config.Object != nil && managed.Config.Object.PresignTTLSeconds > 0 {
-				presignTTL = time.Duration(managed.Config.Object.PresignTTLSeconds) * time.Second
-			}
-			u, err := presigner.PresignGet(ctx, req.File.ObjectKey, presignTTL, storage.PresignOptions{
-				ContentType: "application/octet-stream",
-			})
-			if err != nil {
-				mode = store.DeliveryProxy
-			} else {
-				directURL = u
-			}
 		}
 	}
 
-	ticket, err := s.DB.CreateDownloadTicket(ctx, store.DownloadTicket{
+	reserved, dayLimit, monthLimit := s.deliveryTrafficReservation(ctx, p, req.File.SizePlain)
+	now := time.Now()
+	ticket, err := s.DB.IssueDownloadTicket(ctx, store.DownloadTicket{
 		FileChecksum:  req.File.Checksum,
 		StorageID:     req.File.StorageID,
 		ActorType:     p.ActorType(),
@@ -306,13 +221,18 @@ func (s *Service) PrepareDelivery(ctx context.Context, p Principal, req Delivery
 		PickupCode:    req.PickupCode,
 		ReservedBytes: reserved,
 		MaxUses:       rt.Delivery.TicketMaxUses,
-		ExpiresAt:     exp,
-	})
+		ExpiresAt:     now.Add(ttl).Unix(),
+		CreatedAt:     now.Unix(),
+	}, dayLimit, monthLimit)
 	if err != nil {
-		if shareDownReserved {
-			_ = s.DB.DecrementShareDownloads(ctx, req.ShareID)
+		switch {
+		case errors.Is(err, store.ErrQuotaExceeded):
+			return DeliveryPlan{}, fmt.Errorf("%w: %v", ErrQuotaExceeded, err)
+		case errors.Is(err, store.ErrConflict):
+			return DeliveryPlan{}, fmt.Errorf("%w: 分享下载次数已达上限", ErrForbidden)
+		case errors.Is(err, store.ErrNotFound):
+			return DeliveryPlan{}, ErrNotFound
 		}
-		s.refundTraffic(ctx, p, reserved)
 		return DeliveryPlan{}, err
 	}
 
@@ -342,7 +262,7 @@ func (s *Service) PrepareDelivery(ctx context.Context, p Principal, req Delivery
 		SettleURL:            "/api/fs/settle",
 		KeyEnvelope:          keyEnvelope,
 		LocalDecryptMaxBytes: rt.Delivery.LocalDecryptMaxBytes,
-		ExpiresAt:            exp,
+		ExpiresAt:            ticket.ExpiresAt,
 	}
 	if mode == store.DeliveryDirect {
 		plan.StreamURL = ""

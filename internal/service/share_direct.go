@@ -855,19 +855,6 @@ func (s *Service) PreparePickupDelivery(ctx context.Context, p Principal, code, 
 	if err := s.validateShareAccess(sh, p, "", true); err != nil {
 		return DeliveryPlan{}, err
 	}
-	if purpose == store.PurposeDownload {
-		consumed, err := s.DB.ConsumePickupCode(ctx, normCode, time.Now().Unix())
-		if err != nil {
-			return DeliveryPlan{}, ErrNotFound
-		}
-		pc = consumed
-		plan, err := s.prepareShareTargetDelivery(ctx, p, sh, targetPath, relPath, purpose, preferMode, clientPublicKey, pc.Code)
-		if err != nil {
-			_ = s.DB.DecrementPickupCodeUses(ctx, pc.Code)
-			return DeliveryPlan{}, err
-		}
-		return plan, nil
-	}
 	return s.prepareShareTargetDelivery(ctx, p, sh, targetPath, relPath, purpose, preferMode, clientPublicKey, pc.Code)
 }
 

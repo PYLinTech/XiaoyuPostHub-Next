@@ -259,6 +259,52 @@ func TestRepositoriesCRUD(t *testing.T) {
 		t.Fatalf("expected second MarkTicketSettled to be idempotent, got newly=%v err=%v", newly, err)
 	}
 
+	t.Run("ticket issuance rolls back counters on insert failure", func(t *testing.T) {
+		const code = "123457"
+		if err := db.CreatePickupCode(ctx, PickupCode{Code: code, ShareID: sh.ID, UserID: u.ID, MaxUses: Int64Ptr(1)}); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		ticket := DownloadTicket{
+			ID: tkt.ID, FileChecksum: tkt.FileChecksum, StorageID: tkt.StorageID,
+			ActorType: ActorGuest, ActorID: "guest:test", OwnerUserID: u.ID,
+			Purpose: PurposeDownload, Mode: DeliveryProxyDecrypt, FileName: tkt.FileName,
+			ShareID: sh.ID, PickupCode: code, ReservedBytes: 100,
+			CreatedAt: now.Unix(), ExpiresAt: now.Add(time.Minute).Unix(),
+		}
+		if _, err := db.IssueDownloadTicket(ctx, ticket, Int64Ptr(100), Int64Ptr(100)); err == nil {
+			t.Fatal("expected duplicate ticket ID to fail")
+		}
+		getCounts := func(expected int64) {
+			t.Helper()
+			pickup, err := db.GetPickupCode(ctx, code)
+			if err != nil || pickup.Uses != expected {
+				t.Fatalf("pickup uses = %d, want %d, err = %v", pickup.Uses, expected, err)
+			}
+			share, err := db.GetShare(ctx, sh.ID)
+			if err != nil || share.Downloads != expected {
+				t.Fatalf("share downloads = %d, want %d, err = %v", share.Downloads, expected, err)
+			}
+		}
+		getCounts(0)
+
+		// The same limits permit a retry only if both reservations were rolled back.
+		ticket.ID = ""
+		if _, err := db.IssueDownloadTicket(ctx, ticket, Int64Ptr(100), Int64Ptr(100)); err != nil {
+			t.Fatalf("retry after failed issuance: %v", err)
+		}
+		getCounts(1)
+		for _, quota := range []struct{ metric, period string }{
+			{"traffic_daily", now.Format("2006-01-02")},
+			{"traffic_monthly", now.Format("2006-01")},
+		} {
+			used, err := db.GetQuotaUsage(ctx, ticket.ActorType, ticket.ActorID, quota.metric, quota.period)
+			if err != nil || used != ticket.ReservedBytes {
+				t.Fatalf("%s usage = %d, want %d, err = %v", quota.metric, used, ticket.ReservedBytes, err)
+			}
+		}
+	})
+
 	// Mail repositories
 	if err := db.CreateMailDomain(ctx, "pylin.cn"); err != nil {
 		t.Fatal(err)

@@ -209,8 +209,8 @@ func (db *DB) TryIncrementShareViews(ctx context.Context, id string) error {
 	return nil
 }
 
-func (db *DB) TryIncrementShareDownloads(ctx context.Context, id string) error {
-	res, err := db.write.ExecContext(ctx, `
+func incrementShareDownloads(ctx context.Context, tx *sql.Tx, id string) error {
+	res, err := tx.ExecContext(ctx, `
 		UPDATE shares SET downloads = downloads + 1
 		WHERE id = ? AND (max_downloads IS NULL OR downloads < max_downloads)`, id)
 	if err != nil {
@@ -220,12 +220,6 @@ func (db *DB) TryIncrementShareDownloads(ctx context.Context, id string) error {
 		return ErrConflict
 	}
 	return nil
-}
-
-func (db *DB) DecrementShareDownloads(ctx context.Context, id string) error {
-	_, err := db.write.ExecContext(ctx, `
-		UPDATE shares SET downloads = CASE WHEN downloads > 0 THEN downloads - 1 ELSE 0 END WHERE id = ?`, id)
-	return err
 }
 
 func (db *DB) RecordShareAccess(ctx context.Context, a ShareAccess) error {
@@ -327,14 +321,8 @@ func (db *DB) ConsumePickupCode(ctx context.Context, code string, now int64) (Pi
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.ExecContext(ctx, `
-		UPDATE pickup_codes SET uses = uses + 1
-		WHERE code = ? AND (expires_at IS NULL OR expires_at > ?) AND (max_uses IS NULL OR uses < max_uses)`, code, now)
-	if err != nil {
+	if err := incrementPickupCodeUses(ctx, tx, code, "", now); err != nil {
 		return PickupCode{}, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return PickupCode{}, ErrNotFound
 	}
 	p, err := scanPickupCode(tx.QueryRowContext(ctx, `
 		SELECT code, share_id, user_id, max_uses, uses, expires_at, created_at FROM pickup_codes WHERE code = ?`, code,
@@ -345,9 +333,18 @@ func (db *DB) ConsumePickupCode(ctx context.Context, code string, now int64) (Pi
 	return p, tx.Commit()
 }
 
-func (db *DB) DecrementPickupCodeUses(ctx context.Context, code string) error {
-	_, err := db.write.ExecContext(ctx, `UPDATE pickup_codes SET uses = MAX(0, uses - 1) WHERE code = ?`, code)
-	return err
+func incrementPickupCodeUses(ctx context.Context, tx *sql.Tx, code, shareID string, now int64) error {
+	res, err := tx.ExecContext(ctx, `
+		UPDATE pickup_codes SET uses = uses + 1
+		WHERE code = ? AND (? = '' OR share_id = ?)
+		  AND (expires_at IS NULL OR expires_at > ?) AND (max_uses IS NULL OR uses < max_uses)`, code, shareID, shareID, now)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (db *DB) DeletePickupCode(ctx context.Context, userID int64, code string) error {
@@ -643,6 +640,42 @@ func (db *DB) DeleteDirectLink(ctx context.Context, userID int64, id string) err
 }
 
 func (db *DB) CreateDownloadTicket(ctx context.Context, t DownloadTicket) (DownloadTicket, error) {
+	t = downloadTicketDefaults(t)
+	return t, insertDownloadTicket(ctx, db.write, t)
+}
+
+// IssueDownloadTicket 将票据、流量预占和本次下载占用的次数一起提交。
+func (db *DB) IssueDownloadTicket(ctx context.Context, t DownloadTicket, dayLimit, monthLimit *int64) (DownloadTicket, error) {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return DownloadTicket{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	t = downloadTicketDefaults(t)
+	if t.Purpose == PurposeDownload && t.PickupCode != "" {
+		if err := incrementPickupCodeUses(ctx, tx, t.PickupCode, t.ShareID, time.Now().Unix()); err != nil {
+			return DownloadTicket{}, err
+		}
+	}
+	if err := reserveDownloadTraffic(ctx, tx, t, dayLimit, monthLimit); err != nil {
+		return DownloadTicket{}, err
+	}
+	if t.Purpose == PurposeDownload && t.ShareID != "" {
+		if err := incrementShareDownloads(ctx, tx, t.ShareID); err != nil {
+			return DownloadTicket{}, err
+		}
+	}
+	if err := insertDownloadTicket(ctx, tx, t); err != nil {
+		return DownloadTicket{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return DownloadTicket{}, err
+	}
+	return t, nil
+}
+
+func downloadTicketDefaults(t DownloadTicket) DownloadTicket {
 	if t.ID == "" {
 		t.ID = NewID("tkt")
 	}
@@ -652,7 +685,13 @@ func (db *DB) CreateDownloadTicket(ctx context.Context, t DownloadTicket) (Downl
 	if t.MaxUses <= 0 {
 		t.MaxUses = 128
 	}
-	_, err := db.write.ExecContext(ctx, `
+	return t
+}
+
+func insertDownloadTicket(ctx context.Context, exec interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, t DownloadTicket) error {
+	_, err := exec.ExecContext(ctx, `
 		INSERT INTO download_tickets (
 			id, file_checksum, storage_id, actor_type, actor_id, owner_user_id, billing_user_id,
 			purpose, mode, file_name, mime_type, ip_prefix, share_id, pickup_code, direct_link_id,
@@ -662,7 +701,7 @@ func (db *DB) CreateDownloadTicket(ctx context.Context, t DownloadTicket) (Downl
 		string(t.Purpose), string(t.Mode), t.FileName, t.MimeType, t.IPPrefix, t.ShareID, t.PickupCode, "",
 		t.ReservedBytes, t.MaxUses, t.ExpiresAt, t.CreatedAt,
 	)
-	return t, err
+	return err
 }
 
 const downloadTicketCols = `

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -304,16 +305,19 @@ func (db *DB) GetQuotaUsage(ctx context.Context, actorType ActorType, actorID, m
 	return used, err
 }
 
-// ReserveTrafficQuotaTx 在单写事务内原子校检并扣减日/月流量配额，防止并发请求超额。
-func (db *DB) ReserveTrafficQuotaTx(ctx context.Context, actorType ActorType, actorID, dayPeriod, monthPeriod string, dayLimit, monthLimit *int64, size int64) error {
+// reserveDownloadTraffic 在票据事务内校验并预占日/月流量配额。
+func reserveDownloadTraffic(ctx context.Context, tx *sql.Tx, ticket DownloadTicket, dayLimit, monthLimit *int64) error {
+	size := ticket.ReservedBytes
 	if size <= 0 {
 		return nil
 	}
-	tx, err := db.write.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	actorType, actorID := ticket.ActorType, ticket.ActorID
+	if ticket.BillingUserID > 0 {
+		actorType, actorID = ActorUser, strconv.FormatInt(ticket.BillingUserID, 10)
 	}
-	defer func() { _ = tx.Rollback() }()
+	createdAt := time.Unix(ticket.CreatedAt, 0).UTC()
+	dayPeriod := createdAt.Format("2006-01-02")
+	monthPeriod := createdAt.Format("2006-01")
 
 	queryUsed := func(metric, period string) (int64, error) {
 		var used int64
@@ -345,7 +349,6 @@ func (db *DB) ReserveTrafficQuotaTx(ctx context.Context, actorType ActorType, ac
 		}
 	}
 
-	now := time.Now().Unix()
 	for _, pair := range [2][2]string{{"traffic_daily", dayPeriod}, {"traffic_monthly", monthPeriod}} {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO quota_counters (actor_type, actor_id, metric, period, used_bytes, updated_at)
@@ -353,12 +356,12 @@ func (db *DB) ReserveTrafficQuotaTx(ctx context.Context, actorType ActorType, ac
 			ON CONFLICT(actor_type, actor_id, metric, period) DO UPDATE SET
 				used_bytes = MAX(0, quota_counters.used_bytes + ?),
 				updated_at = excluded.updated_at`,
-			string(actorType), actorID, pair[0], pair[1], size, now, size,
+			string(actorType), actorID, pair[0], pair[1], size, ticket.CreatedAt, size,
 		); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // ReserveDirectTrafficMonthlyTx 在单写事务内原子校验并扣减用户的直链月流量配额（direct_traffic_monthly），
