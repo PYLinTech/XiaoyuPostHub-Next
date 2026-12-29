@@ -297,7 +297,7 @@ async function download(): Promise<void> {
         if (!current || !activePickup) {
           throw new Error('分享信息已失效')
         }
-        return api.post<DeliveryPlan>(
+        const plan = await api.post<DeliveryPlan>(
           `/api/p/${encodeURIComponent(activePickup.code)}/download`,
           {
             targetPath: primaryNode.value?.path ?? '',
@@ -305,14 +305,11 @@ async function download(): Promise<void> {
           },
           false,
         )
+        if (meta.value?.id === shareId) meta.value.downloads += 1
+        if (pickup.value?.code === pickupCode) pickup.value.usedCount += 1
+        return plan
       },
     })
-    if (meta.value?.id === shareId) {
-      meta.value.downloads += 1
-    }
-    if (pickup.value?.code === pickupCode) {
-      pickup.value.usedCount += 1
-    }
   } catch (err) {
     logError('pickup-download', err)
     toasts.error(describeError(err))

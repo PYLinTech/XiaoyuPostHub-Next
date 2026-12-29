@@ -6,7 +6,10 @@ export interface ByteStreamReader {
 /**
  * 为 ReadableStreamDefaultReader 提供精确字节读取与安全释放封装。
  */
-export function createStreamReader(reader: ReadableStreamDefaultReader<Uint8Array>): ByteStreamReader {
+export function createStreamReader(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  onChunk?: (bytes: number) => void,
+): ByteStreamReader {
   const queue: Uint8Array[] = []
   let queueHeadOffset = 0
   let buffered = 0
@@ -23,6 +26,7 @@ export function createStreamReader(reader: ReadableStreamDefaultReader<Uint8Arra
       if (value && value.byteLength > 0) {
         queue.push(value)
         buffered += value.byteLength
+        onChunk?.(value.byteLength)
       }
     }
     if (buffered < n) return null

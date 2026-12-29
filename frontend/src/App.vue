@@ -7,7 +7,7 @@ import AppSideNav from '@/components/AppSideNav.vue'
 import AppTickerBar from '@/components/AppTickerBar.vue'
 import AppToast from '@/components/AppToast.vue'
 import ProfileSettingsModal from '@/components/ProfileSettingsModal.vue'
-import UploadDock from '@/components/UploadDock.vue'
+import TransferDock from '@/components/TransferDock.vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import { applyDocumentTitle } from '@/router'
 import { useAnnouncements } from '@/stores/announcements'
@@ -122,7 +122,9 @@ watch(
     </div>
   </div>
 
-  <UploadDock v-if="session.state.ready && session.state.authenticated" />
+  <TransferDock
+    v-if="session.state.ready && (session.state.authenticated || route.name === 'share-public' || route.name === 'pickup')"
+  />
   <AnnouncementsModal />
   <ProfileSettingsModal />
   <AppToast />

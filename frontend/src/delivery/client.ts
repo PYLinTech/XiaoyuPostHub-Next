@@ -2,9 +2,11 @@ import { api } from '@/api/client'
 import type { DeliveryPlan } from '@/api/types'
 import { getClientPublicKey, hasWebCrypto, unwrapDEK } from '@/crypto/clientkey'
 import { decryptXphStream, fetchAndDecryptStream } from '@/crypto/xph'
+import { describeError } from '@/lib/async'
 import { toArrayBufferBytes } from '@/lib/binary'
 import { resolvePlanLocalDecryptLimit } from '@/lib/deliveryLimits'
 import { formatBytes } from '@/lib/format'
+import { startDownload } from '@/stores/downloads'
 import { registerSwStream, unregisterSwStream, waitForSwController } from './sw'
 
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024
@@ -295,7 +297,7 @@ export async function resolvePreviewStream(
 
 export interface DownloadDeliveryOptions {
   fileName: string
-  /** 调用方已知的明文大小（保留兼容；通道选择由服务端 delivery.local_decrypt_max_bytes 配置与交付计划 localDecryptMaxBytes 决定） */
+  /** 在交付计划返回前用于展示文件大小。 */
   plainSize?: number
   clearSessionOn401?: boolean
   requestPlan: (params: DeliveryRequestParams) => Promise<DeliveryPlan>
@@ -309,56 +311,71 @@ function triggerPlainPlanDownload(plan: DeliveryPlan, fallbackName: string): voi
   triggerAnchorDownload(url, plan.fileName || fallbackName)
 }
 
-async function requestProxyDecryptDownload(
-  options: DownloadDeliveryOptions,
-  fallbackName: string,
-): Promise<void> {
-  const fallback = await options.requestPlan({ preferMode: 'proxy_decrypt' })
-  triggerPlainPlanDownload(fallback, fallbackName)
-}
-
 // 本地解密上限由服务端 delivery.local_decrypt_max_bytes 配置与交付计划 localDecryptMaxBytes 决定：
 // 未超限时本地解密 Blob 原生下载；超限或无 WebCrypto 时走 proxy_decrypt 服务端明文流原生下载。
-export async function downloadDelivery(options: DownloadDeliveryOptions): Promise<void> {
-  const plan = await options.requestPlan(await buildDeliveryParams())
-  const name = plan.fileName || options.fileName || 'download'
+export async function downloadDelivery(options: DownloadDeliveryOptions): Promise<boolean> {
+  const { item, signal, finish } = startDownload(options.fileName || 'download', options.plainSize)
+  try {
+    const params = await buildDeliveryParams()
+    signal.throwIfAborted()
+    let plan = await options.requestPlan(params)
+    signal.throwIfAborted()
+    if (plan.mode !== 'proxy_decrypt' && plan.plainSize > resolvePlanLocalDecryptLimit(plan)) {
+      plan = await options.requestPlan({ preferMode: 'proxy_decrypt' })
+      signal.throwIfAborted()
+      if (plan.mode !== 'proxy_decrypt') {
+        throw new Error('服务端未返回可用的明文下载计划')
+      }
+    }
 
-  if (plan.mode === 'proxy_decrypt') {
-    triggerPlainPlanDownload(plan, name)
-    return
-  }
+    item.fileName = plan.fileName || item.fileName
+    item.size = plan.plainSize
+    if (plan.mode === 'proxy_decrypt') {
+      triggerPlainPlanDownload(plan, item.fileName)
+      item.status = 'browser'
+      return true
+    }
 
-  if (plan.plainSize > resolvePlanLocalDecryptLimit(plan)) {
-    await requestProxyDecryptDownload(options, name)
-    return
-  }
+    const src = cipherSourceOf(plan)
+    if (!src) {
+      throw new Error('交付计划缺少下载链接或密钥信封')
+    }
 
-  const src = cipherSourceOf(plan)
-  if (!src) {
-    throw new Error('交付计划缺少下载链接或密钥信封')
-  }
-
-  const dek = await unwrapDEK(src.keyEnvelope)
-  const mime = plan.mimeType || 'application/octet-stream'
-  const sameOrigin = isSameOriginUrl(src.sourceUrl)
-  const clearSessionOn401 = options.clearSessionOn401 ?? false
-  const chunks: BlobPart[] = []
-  await decryptXphStream(
-    src.sourceUrl,
-    dek,
-    {
-      expectedPlainSize: plan.plainSize,
-      expectedCipherSize: plan.encryption?.cipherSize,
-      sameOrigin,
-    },
-    {
-      async write(chunk) {
-        chunks.push(toArrayBufferBytes(chunk))
+    const dek = await unwrapDEK(src.keyEnvelope)
+    const chunks: BlobPart[] = []
+    item.status = 'running'
+    await decryptXphStream(
+      src.sourceUrl,
+      dek,
+      {
+        expectedPlainSize: plan.plainSize,
+        expectedCipherSize: plan.encryption?.cipherSize,
+        sameOrigin: isSameOriginUrl(src.sourceUrl),
+        signal,
+        onReceive: (bytes) => { item.received = bytes },
       },
-    },
-  )
-  downloadBlob(new Blob(chunks, { type: mime }), name)
-  settleDeliveryPlan(plan, clearSessionOn401)
+      {
+        async write(chunk) {
+          chunks.push(toArrayBufferBytes(chunk))
+        },
+      },
+    )
+    signal.throwIfAborted()
+    downloadBlob(new Blob(chunks, { type: plan.mimeType || 'application/octet-stream' }), item.fileName)
+    item.status = 'done'
+    settleDeliveryPlan(plan, options.clearSessionOn401 ?? false)
+    return true
+  } catch (err) {
+    if (signal.aborted) {
+      item.status = 'canceled'
+      return false
+    }
+    item.status = 'error'
+    item.errorMessage = describeError(err)
+    throw err
+  } finally {
+    finish()
+  }
 }
 
 export async function resolveInlineImageUrl(

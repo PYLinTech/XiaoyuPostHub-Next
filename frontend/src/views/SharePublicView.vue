@@ -423,11 +423,11 @@ async function deliver(targetPath: string, fileName: string, plainSize?: number)
   }
   deliveringKey.value = `download:${targetPath}`
   try {
-    await downloadDelivery({
+    const started = await downloadDelivery({
       fileName: fileName || 'download',
       plainSize,
       clearSessionOn401: session.state.authenticated,
-      requestPlan: (params) => {
+      requestPlan: async (params) => {
         const payload: Record<string, unknown> = { ...params }
         if (verifiedPassword.value) {
           payload.password = verifiedPassword.value
@@ -435,17 +435,16 @@ async function deliver(targetPath: string, fileName: string, plainSize?: number)
         if (current.kind === 'folder') {
           payload.targetPath = targetPath
         }
-        return api.post<DeliveryPlan>(
+        const plan = await api.post<DeliveryPlan>(
           `/api/s/${encodeURIComponent(shareId.value)}/download`,
           payload,
           session.state.authenticated,
         )
+        if (meta.value?.id === current.id) meta.value.downloads += 1
+        return plan
       },
     })
-    if (meta.value?.id === current.id) {
-      meta.value.downloads += 1
-    }
-    return true
+    return started
   } catch (err) {
     logError('share-delivery', err)
     toasts.error(describeError(err))

@@ -805,7 +805,7 @@ async function downloadSelected(): Promise<void> {
     for (const file of files) {
       if (unmounted) break
       try {
-        await downloadDelivery({
+        const started = await downloadDelivery({
           fileName: file.name,
           plainSize: file.size,
           clearSessionOn401: true,
@@ -815,7 +815,7 @@ async function downloadSelected(): Promise<void> {
               ...params,
             }),
         })
-        okCount += 1
+        if (started) okCount += 1
       } catch (err) {
         logError('downloadSelected', err)
         toasts.error(`下载失败：${file.name}`, describeError(err))
@@ -1435,9 +1435,6 @@ const canvasScroll = useOverlayScroll(canvasEl, 'y')
       </span>
       <span v-else>
         {{ stats.folders }} 个文件夹 · {{ stats.files }} 个文件 · 共 {{ formatBytes(stats.bytes) }}
-      </span>
-      <span v-if="uploads.activeCount.value > 0" class="badge badge--accent">
-        {{ uploads.activeCount.value }} 个上传进行中
       </span>
     </footer>
 
@@ -2087,8 +2084,6 @@ const canvasScroll = useOverlayScroll(canvasEl, 'y')
   flex: none;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-3);
   padding: 0 var(--sp-4);
   border-top: 1px solid var(--c-border-line);
   background: var(--c-surface-2);
@@ -2097,15 +2092,11 @@ const canvasScroll = useOverlayScroll(canvasEl, 'y')
   color: var(--c-text-faint);
 }
 
-.drive-status > span:first-child {
+.drive-status > span {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.drive-status > .badge {
-  flex: none;
 }
 
 .popover-anchor {

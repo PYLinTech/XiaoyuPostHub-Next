@@ -172,7 +172,8 @@ export interface DecryptXphStreamOptions {
   expectedCipherSize?: number
   sameOrigin?: boolean
   signal?: AbortSignal
-  onProgress?: (decryptedBytes: number) => void
+  /** 已收到的文件内容字节数，扣除头部和块标签，可在完整加密块到达前上报。 */
+  onReceive?: (receivedBytes: number) => void
 }
 
 function assertHeaderExpectations(hdr: XphHeader, options: DecryptXphStreamOptions): void {
@@ -197,7 +198,7 @@ export async function decryptXphStream(
   options: DecryptXphStreamOptions,
   sink: XphStreamSink,
 ): Promise<number> {
-  const { sameOrigin = true, signal, onProgress } = options
+  const { sameOrigin = true, signal, onReceive } = options
   if (signal?.aborted) {
     throw new DOMException('已取消', 'AbortError')
   }
@@ -218,6 +219,7 @@ export async function decryptXphStream(
     if (raw.byteLength !== hdr.cipherSize) {
       throw new Error(`xph: 密文长度不一致 (期望 ${hdr.cipherSize}, 实际 ${raw.byteLength})`)
     }
+    onReceive?.(hdr.plainSize)
     await sink.prepare?.(hdr)
     if (hdr.plainSize === 0) {
       return 0
@@ -230,11 +232,22 @@ export async function decryptXphStream(
       throw new DOMException('已取消', 'AbortError')
     }
     await sink.write(plain)
-    onProgress?.(plain.byteLength)
     return plain.byteLength
   }
 
-  const stream = createStreamReader(resp.body.getReader())
+  let receivedCipherBytes = 0
+  let header: XphHeader | undefined
+  function reportReceived(hdr: XphHeader): void {
+    const received = Math.max(0, receivedCipherBytes - HEADER_SIZE)
+    const cipherBlockSize = hdr.blockSize + TAG_SIZE
+    const wholeBlocks = Math.floor(received / cipherBlockSize)
+    const partialBlock = Math.min(hdr.blockSize, received % cipherBlockSize)
+    onReceive?.(Math.min(hdr.plainSize, wholeBlocks * hdr.blockSize + partialBlock))
+  }
+  const stream = createStreamReader(resp.body.getReader(), onReceive && ((bytes) => {
+    receivedCipherBytes += bytes
+    if (header) reportReceived(header)
+  }))
   let succeeded = false
   try {
     if (signal?.aborted) {
@@ -246,6 +259,8 @@ export async function decryptXphStream(
     }
     const hdr = parseHeader(hdrBuf)
     assertHeaderExpectations(hdr, options)
+    header = hdr
+    if (onReceive) reportReceived(hdr)
     await sink.prepare?.(hdr)
     if (hdr.plainSize === 0) {
       succeeded = true
@@ -281,7 +296,6 @@ export async function decryptXphStream(
         }
         await sink.write(orderedPlain)
         decryptedBytes += orderedPlain.byteLength
-        onProgress?.(decryptedBytes)
       }
     }
 
@@ -292,7 +306,6 @@ export async function decryptXphStream(
       }
       await sink.write(orderedPlain)
       decryptedBytes += orderedPlain.byteLength
-      onProgress?.(decryptedBytes)
     }
 
     if (signal?.aborted) {
